@@ -39,8 +39,8 @@ use super::router::{
     rendezvous_score, usable_candidates,
 };
 use super::usage::{
-    QuotaWindows, agy_quota_group_for_model, cached_quota_windows_for_model, exhausted_accounts,
-    fresh_quota_scores_for_model, fresh_quota_windows_for_model,
+    QuotaWindows, cached_quota_windows_for_model, exhausted_accounts, fresh_quota_scores_for_model,
+    fresh_quota_windows_for_model,
 };
 use super::{Account, AccountBackend, AccountStore, STATE_FILE, State};
 
@@ -557,10 +557,10 @@ pub struct CandidateQuotaEval {
 
 /// Canonical quota bucket label for `(family, model_hint)`.
 pub fn quota_bucket_label(family: AccountBackend, model_hint: Option<&str>) -> String {
-    match family {
-        AccountBackend::Agy => format!("agy/{}", agy_quota_group_for_model(model_hint)),
-        AccountBackend::Claude => "claude".to_string(),
-        AccountBackend::Chatgpt => "chatgpt".to_string(),
+    let fam = super::family_for(family);
+    match fam.quota_group_for_model(model_hint) {
+        Some(group) => format!("{}/{group}", fam.spec().id),
+        None => fam.spec().id.to_string(),
     }
 }
 

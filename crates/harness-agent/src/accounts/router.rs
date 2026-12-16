@@ -11,8 +11,8 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use super::usage::{
-    QuotaWindows, agy_quota_group_for_model, exhausted_accounts, fresh_quota_scores_for_model,
-    fresh_quota_windows_for_model, windows_at,
+    QuotaWindows, exhausted_accounts, fresh_quota_scores_for_model, fresh_quota_windows_for_model,
+    windows_at,
 };
 use super::weight::{
     CacheRobinSettings, account_weight, build_pool_view, is_reserve, weighted_cap,
@@ -430,34 +430,38 @@ pub(super) fn active_cooldown_for_model(
         .get(&account.name)
         .copied()
         .filter(|&t| t > now);
-    if account.backend != AccountBackend::Agy {
+    let family = super::family_for(account.backend);
+    let groups = family.spec().quota_groups;
+    if groups.is_empty() {
         return account_cd;
     }
     let group_cd = match model_hint.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(m) => {
-            let group = agy_quota_group_for_model(Some(m));
+        Some(m) => family.quota_group_for_model(Some(m)).and_then(|group| {
             let key = format!("{}:{group}", account.name);
             state
                 .model_cooldowns
                 .get(&key)
                 .copied()
                 .filter(|&t| t > now)
-        }
+        }),
         None => {
-            let gem = state
-                .model_cooldowns
-                .get(&format!("{}:gemini", account.name))
-                .copied()
-                .filter(|&t| t > now);
-            let cg = state
-                .model_cooldowns
-                .get(&format!("{}:claude/gpt", account.name))
-                .copied()
-                .filter(|&t| t > now);
-            match (gem, cg) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                _ => None,
+            let mut min_cd: Option<u64> = None;
+            for group in groups {
+                let key = format!("{}:{}", account.name, group.id);
+                match state
+                    .model_cooldowns
+                    .get(&key)
+                    .copied()
+                    .filter(|&t| t > now)
+                {
+                    Some(t) => min_cd = Some(min_cd.map_or(t, |cur| cur.min(t))),
+                    None => {
+                        min_cd = None;
+                        break;
+                    }
+                }
             }
+            min_cd
         }
     };
     match (account_cd, group_cd) {

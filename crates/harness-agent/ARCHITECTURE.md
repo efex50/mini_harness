@@ -47,7 +47,7 @@ Tree-wide pool/budget (`max_depth` 2, `max_tasks`/`max_tokens` 0=unlimited, `max
 ### 4.6 Accounts & routing
 `AccountStore` keeps `registry.json`, `state.json`, `usage.json` and `quota.json` under `<data>/accounts` (**human-only mutations**). Strategies: `failover`, `least_loaded`, `round_robin`, `highest_quota`, `cache_robin` (default, sticky per `"{family}:{model_class}:{fnv1a64(cwd)}"`). Weighted uses rendezvous hashing (`priority_factor × quota_factor × urgency_boost`); reserves (`priority ≥ reserve_priority`) run last. Role candidates resolve `main_agent/role_candidates.json` → `settings.role_candidates` → defaults. In-band agy quota errors set cooldown and exit 75 in `-p`.
 
-**Isolation:** `settings/account_isolation.rs` builds a bwrap prefix from `AccountIsolationMode` (`dotfiles` default / `strict`) and `ConfigTarget` (fail-closed without bwrap/paths; `strict` masks account root and `~/.claude`/`~/.codex`). `backends::codex::confine_codex` also wraps local Codex (`src/accounts/ARCH.md`).
+**Isolation:** `settings/account_isolation.rs` builds a bwrap prefix from `AccountIsolationMode` (`dotfiles` default / `strict`) and `Option<ConfigMountKind>` (from `accounts::family`; fail-closed without bwrap/paths; `strict` masks account root and `~/.claude`/`~/.codex`). `backends::codex::confine_codex` also wraps local Codex (`src/accounts/ARCH.md`).
 
 ### 4.7 Settings schema
 `settings::schema::SETTINGS_DESCRIPTORS` drives `settings.json` keys, validation and redacted display for Neovim, Telegram, Admin `PATCH /api/main/config` and CLI; `patch_json_setting_in_file` writes atomically via `private_file` (`RenameMode::KeepOpen`, unknown keys kept). Options come from `backends::selection`.

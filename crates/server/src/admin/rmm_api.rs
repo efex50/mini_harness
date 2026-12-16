@@ -1247,4 +1247,67 @@ mod tests {
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(body["source"], "default");
     }
+
+    #[tokio::test]
+    async fn sanitize_accounts_strips_native_from_serialized_account_usage_and_no_mutation_routes()
+    {
+        use crate::admin::api::{test_app, test_req};
+        use harness_agent::accounts::{
+            AccountBackend, AccountUsage, DEFAULT_PRIORITY, UsageWindow,
+        };
+
+        let usage = AccountUsage {
+            name: "acct-a1".to_string(),
+            backend: AccountBackend::Claude,
+            enabled: true,
+            tags: std::collections::BTreeSet::new(),
+            last_5h: UsageWindow::default(),
+            day: UsageWindow::default(),
+            week: UsageWindow::default(),
+            cooldown_until: None,
+            native: Some("user@example.com sk-ant-api03-SECRET1234567890".to_string()),
+            quotas: Vec::new(),
+            provider_label: None,
+            priority: DEFAULT_PRIORITY,
+            quota_note: None,
+        };
+        let mut val = json!({
+            "accounts": [serde_json::to_value(&usage).unwrap()],
+            "account_strategy": "cache_robin",
+            "account_strategies": [],
+        });
+        assert!(val["accounts"][0].get("native").is_some());
+        sanitize_accounts(&mut val);
+
+        let text = val.to_string();
+        assert!(val["accounts"][0].get("native").is_none(), "{text}");
+        assert!(!text.contains("native"), "{text}");
+        assert!(!text.contains("user@example.com"), "{text}");
+        assert!(!text.contains("sk-ant-api03-SECRET1234567890"), "{text}");
+        assert_eq!(val["accounts"][0]["name"], "acct-a1");
+        assert_eq!(val["accounts"][0]["backend"], "claude");
+        assert_eq!(val["accounts"][0]["enabled"], true);
+        assert_eq!(val["accounts"][0]["priority"], DEFAULT_PRIORITY);
+
+        let app = test_app();
+        let admin = bearer_identity(AdminLevel::Admin, "root");
+        let actor = AuditActor::new("admin_bearer")
+            .token(&admin.principal.token_id, &admin.principal.token_name)
+            .admin_level(admin.principal.level.as_str());
+        for (method, path) in [
+            ("POST", "/api/accounts"),
+            ("PUT", "/api/accounts"),
+            ("DELETE", "/api/accounts"),
+            ("POST", "/api/accounts/a1"),
+            ("DELETE", "/api/accounts/a1"),
+            ("POST", "/api/accounts/a1/login"),
+        ] {
+            assert!(
+                dispatch(&app, &test_req(method, path, Value::Null), &admin, &actor)
+                    .await
+                    .is_none(),
+                "{method} {path} must not be routed"
+            );
+        }
+    }
 }

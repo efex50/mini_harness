@@ -7,10 +7,10 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::Serialize;
 
-use super::{Account, AccountBackend, AccountStore, validate_name};
+use super::family::{ConfigMountKind, all_named_env_remove, family_for};
+use super::{Account, AccountStore, validate_name};
 use crate::settings::{
-    AccountIsolationMode, ConfigTarget, account_isolation_from, default_settings_path,
-    isolation_prefix,
+    AccountIsolationMode, account_isolation_from, default_settings_path, isolation_prefix,
 };
 
 const MAX_DETAIL_BYTES: usize = 8 * 1024;
@@ -75,7 +75,10 @@ pub async fn launch_plan(
             .context("failed to read account isolation mode")??
     };
     let needs_bwrap = mode == AccountIsolationMode::Strict
-        || matches!(account.map(|a| a.backend), Some(AccountBackend::Agy));
+        || matches!(
+            account.map(|a| family_for(a.backend).spec().isolation),
+            Some(ConfigMountKind::BindOverHostDotdir { .. })
+        );
     let bwrap = if needs_bwrap {
         harness_core::tools::shell::bwrap_caps().await.available
     } else {
@@ -98,42 +101,19 @@ pub async fn launch_plan(
 
 /// Plan for an interactive login into `account`.
 pub async fn login_plan(store: &AccountStore, account: &Account) -> anyhow::Result<LaunchPlan> {
-    let (program, args) = match account.backend {
-        AccountBackend::Claude => ("claude", vec!["auth".to_string(), "login".to_string()]),
-        AccountBackend::Agy => ("agy", Vec::new()),
-        AccountBackend::Chatgpt => (
-            "codex",
-            vec!["login".to_string(), "--device-auth".to_string()],
-        ),
-    };
-    launch_plan(store, Some(account), program.to_string(), args).await
+    let spec = family_for(account.backend).spec();
+    let args = spec.login_args.iter().map(|s| (*s).to_string()).collect();
+    launch_plan(store, Some(account), spec.cli_program.to_string(), args).await
 }
 
 /// Runs a login-independent status command under `account` and reports whether it is logged in.
 pub async fn check(store: &AccountStore, account: &Account) -> anyhow::Result<CheckReport> {
-    let (program, args) = match account.backend {
-        AccountBackend::Claude => ("claude", vec!["auth".to_string(), "status".to_string()]),
-        AccountBackend::Agy => ("agy", vec!["usage".to_string()]),
-        AccountBackend::Chatgpt => {
-            let plan = launch_plan(
-                store,
-                Some(account),
-                "codex".to_string(),
-                vec!["login".to_string(), "status".to_string()],
-            )
-            .await?;
-            // `codex login status` prints its verdict on stderr, so read the combined output.
-            let (success, output) = run_isolated(&plan).await?;
-            return Ok(chatgpt_status(success, &output));
-        }
-    };
-    let plan = launch_plan(store, Some(account), program.to_string(), args).await?;
-    let (success, detail) = run_isolated(&plan).await?;
-    let logged_out = account.backend == AccountBackend::Claude && reports_logged_out(&detail);
-    Ok(CheckReport {
-        logged_in: success && !logged_out,
-        detail,
-    })
+    let family = family_for(account.backend);
+    let spec = family.spec();
+    let args = spec.status_args.iter().map(|s| (*s).to_string()).collect();
+    let plan = launch_plan(store, Some(account), spec.cli_program.to_string(), args).await?;
+    let (success, output) = run_isolated(&plan).await?;
+    Ok(family.parse_status(success, &output))
 }
 
 /// Parses `codex login status` exit status and stdout into a fixed-detail [`CheckReport`].
@@ -187,39 +167,39 @@ pub(super) fn build_plan(
                 AccountIsolationMode::Dotfiles => false,
                 AccountIsolationMode::Strict => !store.list()?.is_empty(),
             };
-            (
-                ConfigTarget::Host,
-                None,
-                has_accounts,
-                Vec::new(),
-                Vec::new(),
-            )
+            (None, None, has_accounts, Vec::new(), Vec::new())
         }
         Some(account) => {
             validate_name(&account.name)?;
             let home = store.home(&account.name);
             super::check_private_dir(&home)?;
             let name_env = ("MH_ACCOUNT".to_string(), account.name.clone());
-            let (target, env_set) = match account.backend {
-                AccountBackend::Claude => {
-                    let home_str = path_str(&home)?;
-                    (
-                        ConfigTarget::Claude,
-                        vec![("CLAUDE_CONFIG_DIR".to_string(), home_str), name_env],
-                    )
+            let isolation = family_for(account.backend).spec().isolation;
+            let env_set = match isolation {
+                ConfigMountKind::EnvDir {
+                    env_var,
+                    home_subdir,
+                    ..
+                } => {
+                    let cfg_dir = match home_subdir {
+                        Some(sub) => {
+                            let sub_dir = home.join(sub);
+                            super::check_private_dir(&sub_dir)?;
+                            sub_dir
+                        }
+                        None => home.clone(),
+                    };
+                    vec![(env_var.to_string(), path_str(&cfg_dir)?), name_env]
                 }
-                AccountBackend::Agy => (ConfigTarget::Gemini, vec![name_env]),
-                AccountBackend::Chatgpt => {
-                    let codex_home = home.join("codex");
-                    super::check_private_dir(&codex_home)?;
-                    let codex_str = path_str(&codex_home)?;
-                    (
-                        ConfigTarget::Codex,
-                        vec![("CODEX_HOME".to_string(), codex_str), name_env],
-                    )
-                }
+                ConfigMountKind::BindOverHostDotdir { .. } => vec![name_env],
             };
-            (target, Some(home), true, env_set, NAMED_ENV_REMOVE.to_vec())
+            (
+                Some(isolation),
+                Some(home),
+                true,
+                env_set,
+                all_named_env_remove().to_vec(),
+            )
         }
     };
 

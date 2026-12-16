@@ -1983,7 +1983,7 @@ impl AcpSession {
         // An agy quota warning arrives as a normal, successful turn: record the cooldown so the
         // next launch (a fresh process too) avoids this account, and surface it as an error.
         if accounts::AccountBackend::from_preset(self.backend)
-            == Some(accounts::AccountBackend::Agy)
+            .is_some_and(|family| accounts::family_for(family).spec().in_band_quota_warnings)
             && let Some(warning) = accounts::in_band_quota_warning_text(&assistant_text)
         {
             if !is_remote
@@ -3146,6 +3146,23 @@ mod plan_tests {
         ] {
             assert!(!confines_codex(backend), "{backend}");
             assert!(pool_reuse_allowed(backend), "{backend}");
+        }
+    }
+
+    #[test]
+    fn pool_reuse_allowed_and_confines_codex_frozen_for_all_presets() {
+        use BackendPreset::*;
+        use clap::ValueEnum;
+
+        let all = [Agy, Gemini, Claude, ClaudeAdapter, OpenCode, Codex, Custom];
+        assert_eq!(BackendPreset::value_variants(), &all);
+        for preset in all {
+            let (want_confine, want_pool_reuse) = match preset {
+                Codex => (true, false),
+                Agy | Gemini | Claude | ClaudeAdapter | OpenCode | Custom => (false, true),
+            };
+            assert_eq!(confines_codex(preset), want_confine, "{preset}");
+            assert_eq!(pool_reuse_allowed(preset), want_pool_reuse, "{preset}");
         }
     }
 

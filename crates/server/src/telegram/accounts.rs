@@ -33,8 +33,6 @@ const LOGIN_TTL: Duration = Duration::from_secs(600);
 const LOGIN_URL_WAIT: Duration = Duration::from_secs(8);
 /// How long to wait for the login process to exit after the code was written.
 const LOGIN_EXIT_WAIT: Duration = Duration::from_secs(20);
-/// Exact hosts a login link may point at (https only, no userinfo, no port).
-const LOGIN_HOSTS: [&str; 3] = ["claude.ai", "console.anthropic.com", "accounts.google.com"];
 const MAX_NAME_LEN: usize = 64;
 const MAX_TAGS: usize = 16;
 /// Login output scanned for a link is capped to this window.
@@ -334,8 +332,8 @@ const PRIORITY_AUDIT_EVENT: &str = "tg.account.priority";
 
 // ---------------------------------------------------------------- login links (pure)
 
-/// The first allowlisted login link in `text`, if any.
-pub(crate) fn find_login_url(text: &str) -> Option<String> {
+/// The first allowlisted login link for `backend` in `text`, if any.
+pub(crate) fn find_login_url(backend: AccountBackend, text: &str) -> Option<String> {
     const SCHEME: &str = "https://";
     let lower = text.to_ascii_lowercase();
     let mut from = 0;
@@ -363,15 +361,16 @@ pub(crate) fn find_login_url(text: &str) -> Option<String> {
         // Skip the whole candidate, so a URL nested inside a rejected one is never picked up.
         from = start + end.max(SCHEME.len());
         let candidate = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if allowed_login_url(candidate) {
+        if allowed_login_url(backend, candidate) {
             return Some(candidate.to_string());
         }
     }
     None
 }
 
-/// `https` only, exact host from [`LOGIN_HOSTS`], no userinfo, no port, no lookalike suffixes.
-pub(crate) fn allowed_login_url(candidate: &str) -> bool {
+/// `https` only, exact host from `backend`'s `remote_login_hosts`, no userinfo, no port, no
+/// lookalike suffixes.
+pub(crate) fn allowed_login_url(backend: AccountBackend, candidate: &str) -> bool {
     let Some(rest) = candidate.strip_prefix("https://") else {
         return false;
     };
@@ -386,24 +385,29 @@ pub(crate) fn allowed_login_url(candidate: &str) -> bool {
     if authority.contains(['@', ':', '\\', '%']) {
         return false;
     }
-    LOGIN_HOSTS
+    harness_agent::accounts::family_for(backend)
+        .spec()
+        .remote_login_hosts
         .iter()
         .any(|host| authority.eq_ignore_ascii_case(host))
 }
 
 /// Scans accumulated login output for a link. Only text followed by whitespace is considered,
 /// so a link split across two reads is never cut short.
-fn scan_output_window(window: &str) -> Option<String> {
+fn scan_output_window(backend: AccountBackend, window: &str) -> Option<String> {
     let end = window.rfind(char::is_whitespace)?;
-    find_login_url(&window[..end])
+    find_login_url(backend, &window[..end])
 }
 
 /// Reads output chunks until an allowlisted login link appears or the channel closes.
-async fn wait_for_login_url(rx: &mut mpsc::UnboundedReceiver<String>) -> Option<String> {
+async fn wait_for_login_url(
+    backend: AccountBackend,
+    rx: &mut mpsc::UnboundedReceiver<String>,
+) -> Option<String> {
     let mut window = String::new();
     while let Some(chunk) = rx.recv().await {
         window.push_str(&chunk);
-        if let Some(url) = scan_output_window(&window) {
+        if let Some(url) = scan_output_window(backend, &window) {
             return Some(url);
         }
         if window.len() > OUTPUT_WINDOW_MAX {
@@ -845,7 +849,7 @@ async fn add_account(
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(drain_output::<ChildStdout>(stdout, tx.clone()));
     tokio::spawn(drain_output::<ChildStderr>(stderr, tx));
-    let url = tokio::time::timeout(LOGIN_URL_WAIT, wait_for_login_url(&mut rx))
+    let url = tokio::time::timeout(LOGIN_URL_WAIT, wait_for_login_url(backend, &mut rx))
         .await
         .ok()
         .flatten();
@@ -1411,27 +1415,79 @@ mod tests {
 
     #[test]
     fn login_url_allowlist_accepts_exact_hosts_only() {
-        for good in [
-            "https://claude.ai/oauth/authorize?code=true",
-            "https://console.anthropic.com/login",
-            "https://accounts.google.com/o/oauth2/auth?x=1",
+        for (backend, good) in [
+            (
+                AccountBackend::Claude,
+                "https://claude.ai/oauth/authorize?code=true",
+            ),
+            (
+                AccountBackend::Claude,
+                "https://console.anthropic.com/login",
+            ),
+            (
+                AccountBackend::Agy,
+                "https://accounts.google.com/o/oauth2/auth?x=1",
+            ),
         ] {
-            assert!(allowed_login_url(good), "{good}");
+            assert!(allowed_login_url(backend, good), "{backend:?}: {good}");
         }
-        for bad in [
-            "http://claude.ai/login",
-            "https://claude.ai.evil.com/login",
-            "https://evil-claude.ai/",
-            "https://claude.ai@evil.com/",
-            "https://user@console.anthropic.com/",
-            "https://evil.com/?https://claude.ai",
-            "https://claude.ai:8443/",
-            "https://accounts.google.com.attacker.net/",
-            "https://claude.ai\\@evil.com",
-            "HTTPS://claude.ai/",
-            "https://claude.ai%2e.evil.com/",
+        for backend in [
+            AccountBackend::Claude,
+            AccountBackend::Agy,
+            AccountBackend::Chatgpt,
         ] {
-            assert!(!allowed_login_url(bad), "{bad}");
+            for bad in [
+                "http://claude.ai/login",
+                "https://claude.ai.evil.com/login",
+                "https://evil-claude.ai/",
+                "https://claude.ai@evil.com/",
+                "https://user@console.anthropic.com/",
+                "https://evil.com/?https://claude.ai",
+                "https://claude.ai:8443/",
+                "https://accounts.google.com.attacker.net/",
+                "https://claude.ai\\@evil.com",
+                "HTTPS://claude.ai/",
+                "https://claude.ai%2e.evil.com/",
+            ] {
+                assert!(!allowed_login_url(backend, bad), "{backend:?}: {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn allowed_login_url_is_scoped_per_family() {
+        assert!(allowed_login_url(
+            AccountBackend::Claude,
+            "https://claude.ai/login"
+        ));
+        assert!(allowed_login_url(
+            AccountBackend::Claude,
+            "https://console.anthropic.com/oauth"
+        ));
+        assert!(!allowed_login_url(
+            AccountBackend::Claude,
+            "https://accounts.google.com/o/oauth2/auth"
+        ));
+
+        assert!(allowed_login_url(
+            AccountBackend::Agy,
+            "https://accounts.google.com/o/oauth2/auth"
+        ));
+        assert!(!allowed_login_url(
+            AccountBackend::Agy,
+            "https://claude.ai/login"
+        ));
+        assert!(!allowed_login_url(
+            AccountBackend::Agy,
+            "https://console.anthropic.com/oauth"
+        ));
+
+        for url in [
+            "https://claude.ai/login",
+            "https://console.anthropic.com/oauth",
+            "https://accounts.google.com/o/oauth2/auth",
+        ] {
+            assert!(!allowed_login_url(AccountBackend::Chatgpt, url), "{url}");
         }
     }
 
@@ -1439,21 +1495,36 @@ mod tests {
     fn find_login_url_extracts_only_allowlisted_links() {
         let text = "Visit: https://claude.ai/oauth/authorize?state=abc. Then paste the code.";
         assert_eq!(
-            find_login_url(text).as_deref(),
+            find_login_url(AccountBackend::Claude, text).as_deref(),
             Some("https://claude.ai/oauth/authorize?state=abc")
         );
-        assert_eq!(find_login_url("see http://claude.ai/x"), None);
-        assert_eq!(find_login_url("https://claude.ai.evil.com/x"), None);
-        assert_eq!(find_login_url("https://evil.com/?https://claude.ai"), None);
-        assert_eq!(find_login_url("no link here"), None);
+        assert_eq!(
+            find_login_url(AccountBackend::Claude, "see http://claude.ai/x"),
+            None
+        );
+        assert_eq!(
+            find_login_url(AccountBackend::Claude, "https://claude.ai.evil.com/x"),
+            None
+        );
+        assert_eq!(
+            find_login_url(
+                AccountBackend::Claude,
+                "https://evil.com/?https://claude.ai"
+            ),
+            None
+        );
+        assert_eq!(find_login_url(AccountBackend::Claude, "no link here"), None);
     }
 
     #[test]
     fn output_window_waits_for_a_complete_token() {
         // A link still being written (no trailing whitespace yet) is not accepted.
-        assert_eq!(scan_output_window("https://claude.ai/oauth/aut"), None);
         assert_eq!(
-            scan_output_window("https://claude.ai/oauth/auth?x=1 "),
+            scan_output_window(AccountBackend::Claude, "https://claude.ai/oauth/aut"),
+            None
+        );
+        assert_eq!(
+            scan_output_window(AccountBackend::Claude, "https://claude.ai/oauth/auth?x=1 "),
             Some("https://claude.ai/oauth/auth?x=1".to_string())
         );
     }
@@ -1530,5 +1601,110 @@ mod tests {
             priority: 7,
         });
         assert!(text.contains("`a`") && text.contains('7'), "{text}");
+    }
+
+    #[tokio::test]
+    async fn telegram_accounts_enforces_local_device_login_and_private_dm_for_mutations() {
+        use crate::admin::agent::AdminAgentConfig;
+        use crate::fleet::proto::FleetServerConfig;
+        use crate::fleet::server::FleetState;
+        use crate::fleet::tokens::AdminLevel;
+        use crate::telegram::config::{
+            ChatRole, TelegramChatRule, TelegramConfig, TelegramUserRule,
+        };
+
+        for raw in ["add oai chatgpt", "add oai codex"] {
+            let err = parse_accounts_args(raw, true).unwrap_err();
+            assert!(err.contains("require local device login"), "{raw}: {err}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TelegramConfig {
+            enabled: false,
+            bot_token: None,
+            data_dir: Some(dir.path().to_path_buf()),
+            users: vec![TelegramUserRule {
+                id: 42,
+                name: "alice".to_string(),
+            }],
+            chats: vec![TelegramChatRule {
+                id: 42,
+                thread_id: None,
+                role: ChatRole::Admin,
+                users: Vec::new(),
+                events: Vec::new(),
+                approvals: true,
+            }],
+            ..TelegramConfig::default()
+        };
+        let core = Arc::new(FleetState::new(FleetServerConfig::default(), None)).admin_core();
+        let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+        let admin_dm = TgPrincipal {
+            user_id: 42,
+            user_name: "alice".to_string(),
+            chat_id: 42,
+            thread_id: None,
+            level: AdminLevel::Admin,
+            toolset: harness_core::tools::Toolset::Admin,
+            static_admin: true,
+        };
+
+        let prep_err = prepare_add(&hub, &admin_dm, "oai", &AccountBackend::Chatgpt, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            prep_err.contains("require local device login"),
+            "{prep_err}"
+        );
+        assert!(prep_err.contains("--backend chatgpt"), "{prep_err}");
+
+        let add_msg = add_account(
+            &hub,
+            &admin_dm,
+            "oai".to_string(),
+            AccountBackend::Chatgpt,
+            Vec::new(),
+        )
+        .await;
+        assert!(add_msg.contains("require local device login"), "{add_msg}");
+        assert!(add_msg.contains("--backend chatgpt"), "{add_msg}");
+
+        for mutation in [
+            "add work claude",
+            "add oai chatgpt",
+            "enable work",
+            "disable work",
+            "remove work",
+            "tag work alpha",
+            "priority work 10",
+        ] {
+            let err = parse_accounts_args(mutation, false).unwrap_err();
+            assert!(
+                err.contains("only available in a private chat"),
+                "{mutation}: {err}"
+            );
+        }
+
+        // URL rejection checks that hold both before and after per-family LOGIN_HOSTS (D1).
+        for backend in [
+            AccountBackend::Claude,
+            AccountBackend::Agy,
+            AccountBackend::Chatgpt,
+        ] {
+            for bad_url in [
+                "http://claude.ai/login",
+                "https://user@claude.ai/login",
+                "https://claude.ai@evil.com/login",
+                "https://claude.ai:443/login",
+                "https://claude.ai.evil.com/login",
+                "https://accounts.google.com.evil.com/login",
+                "https://evil-claude.ai/login",
+            ] {
+                assert!(
+                    !allowed_login_url(backend, bad_url),
+                    "{backend:?}: {bad_url}"
+                );
+            }
+        }
     }
 }

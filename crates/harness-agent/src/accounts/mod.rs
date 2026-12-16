@@ -1,6 +1,8 @@
 //! Named provider accounts: a private registry, one home directory per account, routing and usage.
 
 mod chatgpt;
+mod families;
+mod family;
 mod isolation;
 mod launch;
 mod router;
@@ -9,6 +11,7 @@ mod tests;
 mod usage;
 mod weight;
 
+pub use family::*;
 pub use isolation::*;
 pub use launch::*;
 pub use router::*;
@@ -27,8 +30,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-
-use crate::config::BackendPreset;
 
 const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE: &str = "registry.json";
@@ -60,49 +61,6 @@ pub fn validate_priority(priority: i32) -> anyhow::Result<()> {
 const RESERVED_NAMES: [&str; 3] = ["default", "tag", "all"];
 const MAX_NAME_LEN: usize = 32;
 const MAX_TAGS: usize = 16;
-
-/// Provider family an account belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum AccountBackend {
-    Claude,
-    Agy,
-    Chatgpt,
-}
-
-impl AccountBackend {
-    /// Account family for a backend preset; `None` when accounts do not apply to it.
-    pub fn from_preset(preset: BackendPreset) -> Option<Self> {
-        match preset {
-            BackendPreset::Claude | BackendPreset::ClaudeAdapter => Some(Self::Claude),
-            BackendPreset::Agy | BackendPreset::Gemini => Some(Self::Agy),
-            BackendPreset::Codex => Some(Self::Chatgpt),
-            BackendPreset::OpenCode | BackendPreset::Custom => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-            Self::Chatgpt => "chatgpt",
-        }
-    }
-
-    /// Maximum age of cached quota snapshots before a pre-launch refresh is triggered.
-    pub fn quota_max_age(self) -> std::time::Duration {
-        match self {
-            Self::Claude | Self::Chatgpt => std::time::Duration::from_secs(120),
-            Self::Agy => std::time::Duration::from_secs(300),
-        }
-    }
-
-    /// Whether adding an account of this family requires local interactive device login
-    /// (and therefore cannot be completed remotely, e.g. via Telegram).
-    pub fn requires_local_device_login(self) -> bool {
-        matches!(self, Self::Chatgpt)
-    }
-}
 
 /// One registered account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,10 +232,14 @@ impl AccountStore {
         }
         create_private_dir(&home)
             .with_context(|| format!("failed to create `{}`", home.display()))?;
-        let codex_home = (backend == AccountBackend::Chatgpt).then(|| home.join("codex"));
-        if let Some(ref codex_home) = codex_home
-            && let Err(err) = create_private_dir(codex_home)
-                .with_context(|| format!("failed to create `{}`", codex_home.display()))
+        let config_subdir = family_for(backend)
+            .spec()
+            .isolation
+            .home_subdir()
+            .map(|sub| home.join(sub));
+        if let Some(ref config_subdir) = config_subdir
+            && let Err(err) = create_private_dir(config_subdir)
+                .with_context(|| format!("failed to create `{}`", config_subdir.display()))
         {
             let _ = fs::remove_dir(&home);
             return Err(err);
@@ -292,8 +254,8 @@ impl AccountStore {
         };
         registry.accounts.push(account.clone());
         if let Err(err) = self.save(REGISTRY_FILE, &registry) {
-            if let Some(ref codex_home) = codex_home {
-                let _ = fs::remove_dir(codex_home);
+            if let Some(ref config_subdir) = config_subdir {
+                let _ = fs::remove_dir(config_subdir);
             }
             let _ = fs::remove_dir(&home);
             return Err(err);

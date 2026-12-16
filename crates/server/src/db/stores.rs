@@ -76,15 +76,8 @@ fn parse_token_status(raw: &str) -> rusqlite::Result<TokenStatus> {
 }
 
 fn parse_account_backend(raw: &str) -> rusqlite::Result<AccountBackend> {
-    match raw {
-        "claude" => Ok(AccountBackend::Claude),
-        "agy" => Ok(AccountBackend::Agy),
-        "chatgpt" => Ok(AccountBackend::Chatgpt),
-        other => Err(invalid_text_col(
-            1,
-            format!("unknown account backend `{other}`"),
-        )),
-    }
+    AccountBackend::from_db_str(raw)
+        .ok_or_else(|| invalid_text_col(1, format!("unknown account backend `{raw}`")))
 }
 
 fn invalid_text_col(col: usize, msg: String) -> rusqlite::Error {
@@ -474,7 +467,7 @@ pub(crate) fn upsert_account_mirror_tx(
         sql,
         params![
             account.name,
-            account.backend.label(),
+            account.backend.as_db_str(),
             tags_json,
             i64::from(account.enabled),
             created_at,

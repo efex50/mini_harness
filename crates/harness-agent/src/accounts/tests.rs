@@ -4278,3 +4278,566 @@ async fn cross_backend_resume_of_bound_session_selects_target_family_for_replay(
     assert_eq!(host_planned.rebound_from.as_deref(), Some("murat-agy"));
     assert!(host_planned.rebound_cross_backend);
 }
+
+// ---- S11 Slice 0A freeze tests ----
+
+#[test]
+fn family_registry_ids_match_serde_clap_and_db_codec_without_collisions() {
+    use clap::ValueEnum;
+
+    let families = [Claude, Agy, Chatgpt];
+    // Canonical IDs shared with `crates/server/src/db/stores.rs::parse_account_backend`.
+    let expected_ids = ["claude", "agy", "chatgpt"];
+    assert_eq!(AccountBackend::value_variants(), families.as_slice());
+
+    let mut seen = BTreeSet::new();
+    for (backend, expected) in families.into_iter().zip(expected_ids) {
+        let label = backend.label();
+        assert_eq!(label, expected);
+        assert!(!label.is_empty());
+        assert!(label.bytes().all(|b| b.is_ascii_lowercase()));
+        assert!(seen.insert(label), "duplicate family label `{label}`");
+
+        let serialized = serde_json::to_string(&backend).expect("serialize");
+        let unquoted = serialized
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("quoted json string");
+        assert_eq!(unquoted, label);
+        assert_eq!(
+            serde_json::from_str::<AccountBackend>(&serialized).expect("deserialize"),
+            backend
+        );
+
+        let pv = backend.to_possible_value().expect("clap possible value");
+        assert_eq!(pv.get_name(), label);
+        assert_eq!(
+            AccountBackend::from_str(label, false).expect("clap parse"),
+            backend
+        );
+    }
+    assert_eq!(seen.len(), families.len());
+}
+
+#[test]
+fn named_env_remove_is_complete_and_applied_cross_family() {
+    let expected: BTreeSet<&str> = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "OPENAI_ORG_ID",
+        "OPENAI_ORGANIZATION",
+        "OPENAI_PROJECT",
+        "OPENAI_PROJECT_ID",
+        "OPENAI_ACCESS_TOKEN",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_AUTH_TOKEN",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(NAMED_ENV_REMOVE.len(), 20);
+    assert_eq!(expected.len(), 20);
+    let actual: BTreeSet<&str> = NAMED_ENV_REMOVE.iter().copied().collect();
+    assert_eq!(actual, expected);
+
+    let (dir, store) = temp_store();
+    let user_home = dir.path().join("home");
+    for (name, backend) in [("c1", Claude), ("a1", Agy), ("o1", Chatgpt)] {
+        let acct = enabled(&store, name, backend);
+        for mode in [AccountIsolationMode::Dotfiles, AccountIsolationMode::Strict] {
+            let plan = build_plan(
+                &store,
+                Some(&acct),
+                Some(&user_home),
+                "prog".to_string(),
+                Vec::new(),
+                true,
+                mode,
+            )
+            .expect("build plan");
+            assert_eq!(plan.env_remove.len(), 20, "{name} {mode:?}");
+            let removed: BTreeSet<&str> = plan.env_remove.iter().copied().collect();
+            assert_eq!(removed, expected, "{name} {mode:?}");
+        }
+    }
+}
+
+#[test]
+fn all_families_isolation_plans_preserve_strict_and_dotfiles_invariants() {
+    let has_pair = |args: &[String], flag: &str, val: &str| {
+        args.windows(2).any(|w| w[0] == flag && w[1] == val)
+    };
+    let has_triple = |args: &[String], flag: &str, a: &str, b: &str| {
+        args.windows(3)
+            .any(|w| w[0] == flag && w[1] == a && w[2] == b)
+    };
+    let has_env = |env: &[(String, String)], key: &str, val: &str| {
+        env.iter().any(|(k, v)| k == key && v == val)
+    };
+
+    let (dir, store) = temp_store();
+    let claude = enabled(&store, "c1", Claude);
+    let agy = enabled(&store, "a1", Agy);
+    let chatgpt = enabled(&store, "o1", Chatgpt);
+    let user_home = dir.path().join("home");
+    let root_str = store.root().to_str().expect("utf8").to_string();
+
+    let subjects: [Option<&Account>; 4] = [None, Some(&claude), Some(&agy), Some(&chatgpt)];
+    for subject in subjects {
+        for mode in [AccountIsolationMode::Dotfiles, AccountIsolationMode::Strict] {
+            for bwrap in [false, true] {
+                let res = build_plan(
+                    &store,
+                    subject,
+                    Some(&user_home),
+                    "prog".to_string(),
+                    Vec::new(),
+                    bwrap,
+                    mode,
+                );
+                let label = format!("{:?}/{mode:?}/bwrap={bwrap}", subject.map(|a| a.backend));
+                let must_fail = matches!(
+                    (subject.map(|a| a.backend), mode, bwrap),
+                    (_, AccountIsolationMode::Strict, false)
+                        | (Some(Agy), AccountIsolationMode::Dotfiles, false)
+                );
+                if must_fail {
+                    assert!(res.is_err(), "expected fail-closed error for {label}");
+                    continue;
+                }
+                let plan = res.unwrap_or_else(|e| panic!("unexpected err for {label}: {e:#}"));
+                match (subject, mode) {
+                    (None, AccountIsolationMode::Dotfiles) => {
+                        assert_eq!(plan.program, "prog", "{label}");
+                        assert!(plan.args.is_empty(), "{label}");
+                        assert!(plan.env_set.is_empty(), "{label}");
+                        assert!(plan.env_remove.is_empty(), "{label}");
+                    }
+                    (None, AccountIsolationMode::Strict) => {
+                        assert_eq!(plan.program, "bwrap", "{label}");
+                        assert!(has_pair(&plan.args, "--tmpfs", &root_str), "{label}");
+                        assert!(plan.env_set.is_empty(), "{label}");
+                        assert!(plan.env_remove.is_empty(), "{label}");
+                    }
+                    (Some(acct), AccountIsolationMode::Dotfiles) => {
+                        assert_eq!(plan.env_remove, NAMED_ENV_REMOVE, "{label}");
+                        assert!(has_env(&plan.env_set, "MH_ACCOUNT", &acct.name), "{label}");
+                        let home = store.home(&acct.name);
+                        let home_str = home.to_str().expect("utf8");
+                        match acct.backend {
+                            Claude => {
+                                assert_eq!(plan.program, "prog", "{label}");
+                                assert!(
+                                    has_env(&plan.env_set, "CLAUDE_CONFIG_DIR", home_str),
+                                    "{label}"
+                                );
+                            }
+                            Chatgpt => {
+                                let codex = home.join("codex");
+                                let codex_str = codex.to_str().expect("utf8");
+                                assert_eq!(plan.program, "prog", "{label}");
+                                assert!(has_env(&plan.env_set, "CODEX_HOME", codex_str), "{label}");
+                            }
+                            Agy => {
+                                let gemini = user_home.join(".gemini");
+                                let gemini_str = gemini.to_str().expect("utf8");
+                                assert_eq!(plan.program, "bwrap", "{label}");
+                                assert!(!has_pair(&plan.args, "--tmpfs", &root_str), "{label}");
+                                assert!(
+                                    has_triple(&plan.args, "--bind", home_str, gemini_str),
+                                    "{label}"
+                                );
+                            }
+                        }
+                    }
+                    (Some(acct), AccountIsolationMode::Strict) => {
+                        assert_eq!(plan.program, "bwrap", "{label}");
+                        assert_eq!(plan.env_remove, NAMED_ENV_REMOVE, "{label}");
+                        assert!(has_pair(&plan.args, "--tmpfs", &root_str), "{label}");
+                        assert!(has_env(&plan.env_set, "MH_ACCOUNT", &acct.name), "{label}");
+                        let home = store.home(&acct.name);
+                        let home_str = home.to_str().expect("utf8");
+                        match acct.backend {
+                            Claude => {
+                                let user_claude = user_home.join(".claude");
+                                let user_claude_str = user_claude.to_str().expect("utf8");
+                                assert!(
+                                    has_triple(&plan.args, "--bind", home_str, home_str),
+                                    "{label}"
+                                );
+                                assert!(
+                                    has_pair(&plan.args, "--tmpfs", user_claude_str),
+                                    "{label}"
+                                );
+                                assert!(
+                                    has_env(&plan.env_set, "CLAUDE_CONFIG_DIR", home_str),
+                                    "{label}"
+                                );
+                            }
+                            Agy => {
+                                let gemini = user_home.join(".gemini");
+                                let gemini_str = gemini.to_str().expect("utf8");
+                                assert!(
+                                    has_triple(&plan.args, "--bind", home_str, gemini_str),
+                                    "{label}"
+                                );
+                            }
+                            Chatgpt => {
+                                let codex = home.join("codex");
+                                let codex_str = codex.to_str().expect("utf8");
+                                let user_codex = user_home.join(".codex");
+                                let user_codex_str = user_codex.to_str().expect("utf8");
+                                assert!(
+                                    has_triple(&plan.args, "--bind", codex_str, codex_str),
+                                    "{label}"
+                                );
+                                assert!(has_pair(&plan.args, "--tmpfs", user_codex_str), "{label}");
+                                assert!(has_env(&plan.env_set, "CODEX_HOME", codex_str), "{label}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for acct in [&claude, &agy, &chatgpt] {
+            let home = store.home(&acct.name);
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+            for mode in [AccountIsolationMode::Dotfiles, AccountIsolationMode::Strict] {
+                assert!(
+                    build_plan(
+                        &store,
+                        Some(acct),
+                        Some(&user_home),
+                        "prog".to_string(),
+                        Vec::new(),
+                        true,
+                        mode,
+                    )
+                    .is_err(),
+                    "expected mode check error for {} in {mode:?}",
+                    acct.name
+                );
+            }
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        }
+        let codex_home = store.home(&chatgpt.name).join("codex");
+        fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        for mode in [AccountIsolationMode::Dotfiles, AccountIsolationMode::Strict] {
+            assert!(
+                build_plan(
+                    &store,
+                    Some(&chatgpt),
+                    Some(&user_home),
+                    "prog".to_string(),
+                    Vec::new(),
+                    true,
+                    mode,
+                )
+                .is_err(),
+                "expected codex subdir mode check error in {mode:?}"
+            );
+        }
+        fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    }
+}
+
+#[test]
+fn status_and_quota_errors_never_leak_tokens_or_raw_pii() {
+    use harness_core::error::SkipReason;
+
+    let secrets = [
+        "sk-ant-api03-SECRET1234567890",
+        "Bearer eyJSECRETTOKEN",
+        "eyJSECRETTOKEN",
+        "user@example.com",
+        "org_SECRET_99",
+    ];
+    let assert_clean = |text: &str, ctx: &str| {
+        for s in secrets {
+            assert!(!text.contains(s), "leaked `{s}` in {ctx}: {text}");
+        }
+    };
+
+    let status_cases = [
+        (
+            true,
+            "Logged in using ChatGPT\nBearer eyJSECRETTOKEN user@example.com org_SECRET_99",
+            true,
+            "Logged in using ChatGPT",
+        ),
+        (
+            false,
+            "Logged in using ChatGPT\nBearer eyJSECRETTOKEN user@example.com",
+            false,
+            "codex login status failed",
+        ),
+        (
+            true,
+            "Not logged in\nsk-ant-api03-SECRET1234567890 user@example.com",
+            false,
+            "not logged in",
+        ),
+        (
+            false,
+            "Not logged in\nsk-ant-api03-SECRET1234567890",
+            false,
+            "not logged in",
+        ),
+        (
+            true,
+            "Logged in using sk-ant-api03-SECRET1234567890",
+            false,
+            "not logged in using ChatGPT",
+        ),
+        (
+            true,
+            "sk-ant-api03-SECRET1234567890 Bearer eyJSECRETTOKEN user@example.com org_SECRET_99",
+            false,
+            "unexpected codex login status",
+        ),
+        (
+            false,
+            "sk-ant-api03-SECRET1234567890 Bearer eyJSECRETTOKEN user@example.com org_SECRET_99",
+            false,
+            "codex login status failed",
+        ),
+    ];
+    for (success, raw, exp_logged_in, exp_detail) in status_cases {
+        let rep = chatgpt_status(success, raw);
+        assert_eq!(rep.logged_in, exp_logged_in, "raw={raw:?}");
+        assert_eq!(rep.detail, exp_detail, "raw={raw:?}");
+        assert_clean(&rep.detail, "chatgpt_status");
+    }
+
+    let claude_json_ok = r#"{
+        "loggedIn": true,
+        "email": "user@example.com",
+        "orgId": "org_SECRET_99",
+        "token": "sk-ant-api03-SECRET1234567890",
+        "auth": "Bearer eyJSECRETTOKEN",
+        "loginExpiresAt": "2027-01-08T05:13:30.941Z"
+    }"#;
+    let claude_json_out = r#"{
+        "loggedIn": false,
+        "email": "user@example.com",
+        "orgId": "org_SECRET_99",
+        "token": "sk-ant-api03-SECRET1234567890",
+        "auth": "Bearer eyJSECRETTOKEN"
+    }"#;
+    let raw_secret =
+        "sk-ant-api03-SECRET1234567890 Bearer eyJSECRETTOKEN user@example.com org_SECRET_99";
+    let classify_cases = [
+        (Claude, true, claude_json_ok, (true, Some(1_799_385_210))),
+        (Claude, true, claude_json_out, (false, None)),
+        (Claude, true, raw_secret, (true, None)),
+        (Claude, false, raw_secret, (false, None)),
+        (Agy, true, raw_secret, (true, None)),
+        (Agy, false, raw_secret, (false, None)),
+        (Chatgpt, true, raw_secret, (true, None)),
+        (Chatgpt, false, raw_secret, (false, None)),
+    ];
+    for (backend, success, input, expected) in classify_cases {
+        let got = classify_check(backend, success, input);
+        assert_eq!(got, expected, "{backend:?}/{success}");
+        assert_clean(&format!("{got:?}"), "classify_check");
+    }
+
+    let failures = [
+        FetchFailure::Unauthorized,
+        FetchFailure::RateLimited {
+            retry_after_secs: None,
+        },
+        FetchFailure::RateLimited {
+            retry_after_secs: Some(60),
+        },
+        FetchFailure::Timeout,
+        FetchFailure::Network,
+        FetchFailure::Http(500),
+        FetchFailure::Parse,
+    ];
+    for failure in failures {
+        let expected_code = match failure {
+            FetchFailure::Unauthorized => "unauthorized".to_string(),
+            FetchFailure::RateLimited { .. } => "rate_limited".to_string(),
+            FetchFailure::Timeout => "timeout".to_string(),
+            FetchFailure::Network => "network".to_string(),
+            FetchFailure::Http(code) => format!("http_{code}"),
+            FetchFailure::Parse => "parse".to_string(),
+        };
+        let (empty, unavail_note) = quota_view(FetchOutcome::Unavailable(failure));
+        assert!(empty.is_empty());
+        let unavail_note = unavail_note.expect("unavailable note");
+        assert_eq!(unavail_note, format!("unavailable ({expected_code})"));
+        assert_clean(&unavail_note, "quota_view unavailable");
+
+        let cached = vec![qb("5h", Some(42.0))];
+        let (stale_buckets, stale_note) = quota_view(FetchOutcome::Stale {
+            value: cached.clone(),
+            age_secs: 600,
+            why: failure,
+        });
+        assert_eq!(stale_buckets, cached);
+        let stale_note = stale_note.expect("stale note");
+        assert_eq!(stale_note, format!("stale (10m · {expected_code})"));
+        assert_clean(&stale_note, "quota_view stale");
+    }
+
+    let (nc_buckets, nc_note) = quota_view(FetchOutcome::Skipped(SkipReason::NoCredentials));
+    assert!(nc_buckets.is_empty());
+    assert_eq!(
+        nc_note.as_deref(),
+        Some("quota unavailable: no_credentials")
+    );
+    assert_eq!(
+        quota_view(FetchOutcome::Skipped(SkipReason::Test)),
+        (Vec::new(), None)
+    );
+    assert_eq!(
+        quota_view(FetchOutcome::Skipped(SkipReason::Disabled)),
+        (Vec::new(), None)
+    );
+}
+
+#[tokio::test]
+async fn usage_report_is_hermetic_under_cfg_test_for_claude_and_chatgpt() {
+    // AGY is excluded here per S11 D4 (`agy_usage` does not have a `cfg!(test)` guard yet).
+    let (_dir, store) = temp_store();
+    enabled(&store, "claude-creds", Claude);
+    let creds_path = store.home("claude-creds").join(".credentials.json");
+    fs::write(
+        &creds_path,
+        r#"{"claudeAiOauth":{"accessToken":"dummy-not-a-real-token"}}"#,
+    )
+    .expect("write synthetic credentials");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&creds_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    }
+    enabled(&store, "claude-no-creds", Claude);
+    enabled(&store, "oai", Chatgpt);
+
+    let report = usage_report(&store, None).await.expect("usage report");
+    assert_eq!(report.len(), 3);
+
+    assert_eq!(report[0].name, "claude-creds");
+    assert_eq!(report[0].backend, Claude);
+    assert!(report[0].quotas.is_empty());
+    assert_eq!(report[0].native, None);
+    assert_eq!(report[0].quota_note, None);
+    assert!(!format!("{:?}", report[0]).contains("dummy-not-a-real-token"));
+
+    assert_eq!(report[1].name, "claude-no-creds");
+    assert_eq!(report[1].backend, Claude);
+    assert!(report[1].quotas.is_empty());
+    assert_eq!(report[1].native, None);
+    assert_eq!(
+        report[1].quota_note.as_deref(),
+        Some("quota unavailable: no_credentials")
+    );
+
+    assert_eq!(report[2].name, "oai");
+    assert_eq!(report[2].backend, Chatgpt);
+    assert!(report[2].quotas.is_empty());
+    assert_eq!(report[2].native, None);
+    assert_eq!(report[2].quota_note, None);
+}
+
+#[test]
+fn agy_dual_quota_groups_isolated_in_exhausted_cooldown_and_labels() {
+    use super::router::active_cooldown_for_model;
+    use super::usage::note_failure_for_model;
+    use super::weight::quota_bucket_label;
+
+    assert_eq!(quota_bucket_label(Agy, Some("gemini")), "agy/gemini");
+    assert_eq!(
+        quota_bucket_label(Agy, Some("gemini-4-hydrogen")),
+        "agy/gemini"
+    );
+    assert_eq!(quota_bucket_label(Agy, Some("sonnet")), "agy/claude/gpt");
+    assert_eq!(quota_bucket_label(Agy, None), "agy/claude/gpt");
+    assert_eq!(quota_bucket_label(Claude, Some("gemini")), "claude");
+    assert_eq!(quota_bucket_label(Chatgpt, Some("sonnet")), "chatgpt");
+
+    let (_dir, store) = temp_store();
+    let agy = enabled(&store, "agy-dual", Agy);
+
+    // Exhausted-account isolation between Gemini and Claude/GPT groups.
+    seed_quota(
+        &store,
+        "agy-dual",
+        NOW,
+        vec![qb("Gemini 5h", Some(0.0)), qb("Claude/GPT 5h", Some(80.0))],
+    );
+    assert!(exhausted_accounts(&store, NOW, Some("gemini")).contains("agy-dual"));
+    assert!(!exhausted_accounts(&store, NOW, Some("sonnet")).contains("agy-dual"));
+    assert!(exhausted_accounts(&store, NOW, None).contains("agy-dual"));
+
+    seed_quota(
+        &store,
+        "agy-dual",
+        NOW,
+        vec![qb("Gemini 5h", Some(80.0)), qb("Claude/GPT 5h", Some(0.0))],
+    );
+    assert!(!exhausted_accounts(&store, NOW, Some("gemini")).contains("agy-dual"));
+    assert!(exhausted_accounts(&store, NOW, Some("sonnet")).contains("agy-dual"));
+    assert!(exhausted_accounts(&store, NOW, None).contains("agy-dual"));
+
+    seed_quota(
+        &store,
+        "agy-dual",
+        NOW,
+        vec![qb("Gemini 5h", Some(80.0)), qb("Claude/GPT 5h", Some(80.0))],
+    );
+    assert!(!exhausted_accounts(&store, NOW, Some("gemini")).contains("agy-dual"));
+    assert!(!exhausted_accounts(&store, NOW, Some("sonnet")).contains("agy-dual"));
+    assert!(!exhausted_accounts(&store, NOW, None).contains("agy-dual"));
+
+    // Per-group cooldown isolation: cooling one group leaves the other group and `None` usable.
+    note_failure_for_model(
+        &store,
+        "agy-dual",
+        Some("gemini-4-hydrogen"),
+        "quota reached; Resets in 30m",
+    );
+    let check_at = now_secs();
+    let state: super::State = store.load(super::STATE_FILE).expect("load state");
+    assert!(!state.cooldowns.contains_key("agy-dual"));
+    assert!(state.model_cooldowns.contains_key("agy-dual:gemini"));
+    assert!(!state.model_cooldowns.contains_key("agy-dual:claude/gpt"));
+    assert!(active_cooldown_for_model(&agy, &state, check_at, Some("gemini")).is_some());
+    assert!(active_cooldown_for_model(&agy, &state, check_at, Some("sonnet")).is_none());
+    assert!(active_cooldown_for_model(&agy, &state, check_at, None).is_none());
+
+    // Cooling both groups sets distinct expiries; `None` reports the earlier expiry.
+    note_failure_for_model(
+        &store,
+        "agy-dual",
+        Some("sonnet"),
+        "quota reached; Resets in 60m",
+    );
+    let state: super::State = store.load(super::STATE_FILE).expect("load state");
+    let gem_cd =
+        active_cooldown_for_model(&agy, &state, check_at, Some("gemini")).expect("gemini cooldown");
+    let cg_cd = active_cooldown_for_model(&agy, &state, check_at, Some("sonnet"))
+        .expect("claude/gpt cooldown");
+    let none_cd =
+        active_cooldown_for_model(&agy, &state, check_at, None).expect("both groups cooling");
+    assert!(cg_cd > gem_cd);
+    assert_eq!(none_cd, gem_cd.min(cg_cd));
+}

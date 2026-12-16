@@ -1519,8 +1519,9 @@ impl Bridge {
                     );
                 } else {
                     accounts::record_turn(store, account, ev.turn_usage, ev.cost_delta_usd);
-                    if AccountBackend::from_preset(self.launch.backend) == Some(AccountBackend::Agy)
-                        && ev.turn_usage.is_none()
+                    if AccountBackend::from_preset(self.launch.backend).is_some_and(|family| {
+                        accounts::family_for(family).spec().in_band_quota_warnings
+                    }) && ev.turn_usage.is_none()
                         && let Some(warning) =
                             accounts::in_band_quota_warning_text(&ev.assistant_text)
                     {

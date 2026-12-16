@@ -12,10 +12,11 @@ struct Registration {
     provider: &'static dyn BackendProvider,
     role: Role,
     picker: bool,
+    family: Option<AccountBackend>,
 }
 
 macro_rules! register_backends {
-    ($($(#[$attr:meta])* $preset:ident => ($provider:path, $role:expr, $picker:literal),)*) => {
+    ($($(#[$attr:meta])* $preset:ident => ($provider:path, $role:expr, $picker:literal, $family:expr),)*) => {
         #[derive(
             Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
         )]
@@ -31,6 +32,7 @@ macro_rules! register_backends {
                 provider: &$provider,
                 role: $role,
                 picker: $picker,
+                family: $family,
             },)*
         ];
     };
@@ -38,13 +40,13 @@ macro_rules! register_backends {
 
 // Row order defines registration and primary order. Primary ranks define automatic order.
 register_backends! {
-    Agy => (gemini::AGY_BACKEND, Role::Primary(1), true),
-    Gemini => (gemini::GEMINI_BACKEND, Role::Adapter(BackendPreset::Agy), false),
-    Claude => (claude::CLAUDE_BACKEND, Role::Primary(0), true),
-    ClaudeAdapter => (claude::CLAUDE_ADAPTER_BACKEND, Role::Adapter(BackendPreset::Claude), false),
-    OpenCode => (opencode::OPENCODE_BACKEND, Role::Primary(2), false),
+    Agy => (gemini::AGY_BACKEND, Role::Primary(1), true, Some(AccountBackend::Agy)),
+    Gemini => (gemini::GEMINI_BACKEND, Role::Adapter(BackendPreset::Agy), false, Some(AccountBackend::Agy)),
+    Claude => (claude::CLAUDE_BACKEND, Role::Primary(0), true, Some(AccountBackend::Claude)),
+    ClaudeAdapter => (claude::CLAUDE_ADAPTER_BACKEND, Role::Adapter(BackendPreset::Claude), false, Some(AccountBackend::Claude)),
+    OpenCode => (opencode::OPENCODE_BACKEND, Role::Primary(2), false, None),
     #[value(name = "codex", alias = "codex-acp")]
-    Codex => (codex::CODEX_BACKEND, Role::Primary(3), true),
+    Codex => (codex::CODEX_BACKEND, Role::Primary(3), true, Some(AccountBackend::Chatgpt)),
 }
 
 const CUSTOM_ID: &str = "custom";
@@ -119,7 +121,7 @@ pub fn auto_backends() -> Vec<&'static dyn BackendProvider> {
 }
 
 pub fn account_family(preset: BackendPreset) -> Option<AccountBackend> {
-    AccountBackend::from_preset(preset)
+    registration(preset).and_then(|entry| entry.family)
 }
 
 pub fn cli_ids() -> Vec<&'static str> {
@@ -268,5 +270,27 @@ mod tests {
                 "agy, gemini, claude, claude-adapter, opencode, codex, custom)"
             )
         );
+    }
+
+    #[test]
+    fn preset_to_account_family_mapping_matches_frozen_table() {
+        use BackendPreset::*;
+
+        let all = [Agy, Gemini, Claude, ClaudeAdapter, OpenCode, Codex, Custom];
+        assert_eq!(BackendPreset::value_variants(), &all);
+        for preset in all {
+            let expected = match preset {
+                Claude | ClaudeAdapter => Some(AccountBackend::Claude),
+                Agy | Gemini => Some(AccountBackend::Agy),
+                Codex => Some(AccountBackend::Chatgpt),
+                OpenCode | Custom => None,
+            };
+            assert_eq!(account_family(preset), expected, "{preset}");
+            assert_eq!(
+                account_family(preset),
+                AccountBackend::from_preset(preset),
+                "{preset}"
+            );
+        }
     }
 }

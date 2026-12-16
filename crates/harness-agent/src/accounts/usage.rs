@@ -10,7 +10,6 @@ use harness_core::error::{FetchFailure, FetchOutcome, SkipReason};
 use harness_core::sync::lock_or_recover;
 use serde::{Deserialize, Serialize};
 
-use super::isolation::{launch_plan, run_isolated_stdout_raw};
 use super::router::is_account_usable;
 use super::{
     Account, AccountBackend, AccountStore, DEFAULT_PRIORITY, QUOTA_FILE, STATE_FILE, State,
@@ -249,12 +248,16 @@ pub(super) fn exhausted_accounts(
                 Some(m) => bucket_group_exhausted_at(&snap.buckets, Some(m), snap.fetched_at, now),
                 None => {
                     bucket_group_exhausted_at(&snap.buckets, None, snap.fetched_at, now)
-                        || bucket_group_exhausted_at(
-                            &snap.buckets,
-                            Some("gemini"),
-                            snap.fetched_at,
-                            now,
-                        )
+                        || super::all_families().iter().any(|family| {
+                            family.spec().quota_groups.iter().any(|group| {
+                                bucket_group_exhausted_at(
+                                    &snap.buckets,
+                                    Some(group.id),
+                                    snap.fetched_at,
+                                    now,
+                                )
+                            })
+                        })
                 }
             };
             is_exhausted.then_some(name)
@@ -352,7 +355,7 @@ fn find_iso(bytes: &[u8], now: u64) -> Option<u64> {
 }
 
 /// Parses `YYYY-MM-DDTHH:MM[:SS[.fff]]` followed by `Z` or a `+HH:MM` / `-HH:MM` offset.
-fn iso_at(s: &[u8]) -> Option<u64> {
+pub(super) fn iso_at(s: &[u8]) -> Option<u64> {
     let year = digits(s, 0, 4)?;
     expect(s, 4, b'-')?;
     let month = digits(s, 5, 2)?;
@@ -498,7 +501,7 @@ pub fn note_failure_for_model_capped(
     let model_trimmed = model.map(str::trim).filter(|m| !m.is_empty());
     let agy_group = model_trimmed.and_then(|m| {
         let acct = store.get(account).ok().flatten()?;
-        (acct.backend == AccountBackend::Agy).then(|| agy_quota_group_for_model(Some(m)))
+        super::family_for(acct.backend).quota_group_for_model(Some(m))
     });
     let res = match agy_group {
         Some(group) => set_model_cooldown(store, account, group, until),
@@ -912,18 +915,15 @@ pub async fn refresh_quota_cache(store: &AccountStore, family: AccountBackend, m
         let store = store.clone();
         set.spawn(async move {
             let _claim = claim;
-            let buckets = match account.backend {
-                AccountBackend::Claude => fetch_claude_oauth_usage(&store, &account).await,
-                AccountBackend::Chatgpt => {
-                    match super::chatgpt::fetch_chatgpt_usage(&store, &account).await {
-                        FetchOutcome::Fresh(buckets) => buckets,
-                        _ => Vec::new(),
-                    }
+            let buckets = match super::family_for(account.backend)
+                .fetch_quota(&store, &account)
+                .await
+                .outcome
+            {
+                FetchOutcome::Fresh(buckets) | FetchOutcome::Stale { value: buckets, .. } => {
+                    buckets
                 }
-                AccountBackend::Agy => agy_usage(&store, &account)
-                    .await
-                    .map(|(quotas, _)| quotas)
-                    .unwrap_or_default(),
+                FetchOutcome::Unavailable(_) | FetchOutcome::Skipped(_) => Vec::new(),
             };
             (account.name, buckets)
         });
@@ -983,30 +983,23 @@ pub async fn usage_report(
         let store = store.clone();
         set.spawn(async move {
             // `live` holds only freshly fetched buckets: cached ones must not be re-stamped.
-            let (native, quotas, quota_note, live) = match account.backend {
-                AccountBackend::Claude | AccountBackend::Chatgpt => {
-                    let outcome = if account.backend == AccountBackend::Claude {
-                        fetch_claude_oauth_usage_outcome(&store, &account).await
-                    } else {
-                        super::chatgpt::fetch_chatgpt_usage(&store, &account).await
-                    };
-                    let live = match &outcome {
-                        FetchOutcome::Fresh(buckets) => buckets.clone(),
-                        _ => Vec::new(),
-                    };
-                    let outcome = with_cached_fallback(outcome, cached.as_ref(), now);
-                    let (quotas, note) = quota_view(outcome);
-                    (None, quotas, note, live)
-                }
-                AccountBackend::Agy => match agy_usage(&store, &account).await {
-                    Ok((quotas, native)) => (Some(native), quotas.clone(), None, quotas),
-                    Err(err) => (
-                        Some(format!("unavailable: {err:#}")),
-                        Vec::new(),
-                        None,
-                        Vec::new(),
-                    ),
-                },
+            let result = super::family_for(account.backend)
+                .fetch_quota(&store, &account)
+                .await;
+            let (native, quotas, quota_note, live) = if let Some(native) = result.native {
+                let live = match result.outcome {
+                    FetchOutcome::Fresh(buckets) => buckets,
+                    _ => Vec::new(),
+                };
+                (Some(native), live.clone(), None, live)
+            } else {
+                let live = match &result.outcome {
+                    FetchOutcome::Fresh(buckets) => buckets.clone(),
+                    _ => Vec::new(),
+                };
+                let outcome = with_cached_fallback(result.outcome, cached.as_ref(), now);
+                let (quotas, note) = quota_view(outcome);
+                (None, quotas, note, live)
             };
             let name = account.name.clone();
             let usage = AccountUsage {
@@ -1187,31 +1180,6 @@ fn json_amount(val: Option<&serde_json::Value>) -> String {
         Some(serde_json::Value::Number(n)) => n.to_string(),
         _ => "?".to_string(),
     }
-}
-
-/// Quota buckets and the redacted human-readable text from `agy usage --json`.
-///
-/// The JSON is parsed from the raw stdout: `redact_secrets` would corrupt it (it masks token-count
-/// fields), so only the human `response` text (or the raw text when it is not JSON) is redacted
-/// and returned for display.
-async fn agy_usage(
-    store: &AccountStore,
-    account: &Account,
-) -> anyhow::Result<(Vec<QuotaBucket>, String)> {
-    let plan = launch_plan(
-        store,
-        Some(account),
-        "agy".to_string(),
-        vec!["usage".to_string(), "--json".to_string()],
-    )
-    .await?;
-    let (_, raw) = run_isolated_stdout_raw(&plan).await?;
-    let quotas = parse_agy_usage_json(&raw).unwrap_or_else(|| parse_agy_usage_tsv(&raw));
-    let human = match serde_json::from_str::<serde_json::Value>(&raw) {
-        Ok(json) => json["response"].as_str().unwrap_or_default().to_owned(),
-        Err(_) => raw,
-    };
-    Ok((quotas, harness_core::fleet::redact::redact_secrets(&human)))
 }
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
@@ -1425,57 +1393,11 @@ pub struct AccountHealth {
     pub login_expires_at: Option<u64>,
 }
 
-fn extract_claude_json(detail: &str) -> Option<serde_json::Value> {
-    let trimmed = detail.trim();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && v.is_object()
-    {
-        return Some(v);
-    }
-    let mut fallback = None;
-    for (idx, _) in detail.match_indices('{') {
-        let mut stream =
-            serde_json::Deserializer::from_str(&detail[idx..]).into_iter::<serde_json::Value>();
-        if let Some(Ok(v)) = stream.next()
-            && v.is_object()
-        {
-            if v.get("loggedIn").is_some() || v.get("loginExpiresAt").is_some() {
-                return Some(v);
-            }
-            if fallback.is_none() {
-                fallback = Some(v);
-            }
-        }
-    }
-    fallback
-}
-
 /// Classifies the output of an `isolation::check` command (`claude auth status` / `agy usage` /
 /// `codex login status`) into `(logged_in, login_expires_at)`. Never retains or returns the raw
 /// `detail` string.
 pub fn classify_check(backend: AccountBackend, success: bool, detail: &str) -> (bool, Option<u64>) {
-    match backend {
-        AccountBackend::Agy | AccountBackend::Chatgpt => (success, None),
-        AccountBackend::Claude => {
-            let json = extract_claude_json(detail);
-            let json_logged_out = json
-                .as_ref()
-                .and_then(|v| v.get("loggedIn"))
-                .and_then(serde_json::Value::as_bool)
-                == Some(false);
-            let logged_in =
-                success && !super::isolation::reports_logged_out(detail) && !json_logged_out;
-            let login_expires_at = if logged_in {
-                json.as_ref()
-                    .and_then(|v| v.get("loginExpiresAt"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| iso_at(s.trim().as_bytes()))
-            } else {
-                None
-            };
-            (logged_in, login_expires_at)
-        }
-    }
+    super::family_for(backend).classify_health(success, detail)
 }
 
 /// Probes every enabled account with the zero-LLM-token [`super::isolation::check`], extracts

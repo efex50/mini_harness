@@ -188,7 +188,8 @@ fn target_accounts(store: &AccountStore, name: Option<&str>) -> Result<Vec<Accou
 async fn add(name: &str, backend: AccountBackend, tags: &[String], no_login: bool) -> Result<()> {
     let store = open_store()?;
     let tag_set: BTreeSet<String> = tags.iter().cloned().collect();
-    let is_agy = matches!(backend, AccountBackend::Agy);
+    let poll_repl =
+        accounts::family_for(backend).spec().login_mode == accounts::LoginMode::InteractiveReplPoll;
     let account = store.add(name, backend, tag_set)?;
 
     if no_login {
@@ -199,7 +200,7 @@ async fn add(name: &str, backend: AccountBackend, tags: &[String], no_login: boo
     let plan = accounts::login_plan(&store, &account).await?;
     let mut cmd =
         command_with_inherited_stdio(&plan.program, &plan.args, &plan.env_remove, &plan.env_set);
-    if is_agy {
+    if poll_repl {
         // `agy` stays in an interactive REPL after sign-in, so waiting on its exit would hang.
         match cmd.spawn() {
             Ok(mut child) => wait_for_agy_login(&store, &account, &mut child, name).await,
@@ -365,14 +366,16 @@ fn print_cache_robin_weights(store: &AccountStore, rows: &[accounts::AccountUsag
         }
     }
     for family in families {
-        let groups: &[(&str, Option<&str>)] = match family {
-            AccountBackend::Agy => &[
-                ("agy / gemini", Some("gemini-4-hydrogen")),
-                ("agy / claude/gpt", Some("sonnet")),
-            ],
-            _ => &[(family.label(), None)],
+        let quota_groups = accounts::family_for(family).spec().quota_groups;
+        let groups: Vec<(&str, Option<&str>)> = if quota_groups.is_empty() {
+            vec![(family.label(), None)]
+        } else {
+            quota_groups
+                .iter()
+                .map(|g| (g.display_title, Some(g.sample_model)))
+                .collect()
         };
-        for &(title, model_hint) in groups {
+        for (title, model_hint) in groups {
             if let Ok(weights) =
                 accounts::explain_cache_robin(store, family, model_hint, now_unix, tuning)
                 && !weights.is_empty()
@@ -439,53 +442,40 @@ fn build_cli_launch_plan(
     if account_dir.as_os_str().is_empty() {
         bail!("account directory path cannot be empty");
     }
-    let account_dir_str = path_str(account_dir)?;
-    match backend {
-        AccountBackend::Claude => Ok(CliLaunchPlan {
-            program: "claude".to_string(),
-            args: extra_args.to_vec(),
-            env_set: vec![("CLAUDE_CONFIG_DIR".to_string(), account_dir_str)],
-            env_remove: vec![
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ],
-        }),
-        AccountBackend::Chatgpt => {
-            let codex_home = path_str(&account_dir.join("codex"))?;
+    let spec = accounts::family_for(backend).spec();
+    match spec.isolation {
+        accounts::ConfigMountKind::EnvDir { env_var, .. } => {
+            let cfg_dir = spec.isolation.config_dir(account_dir);
+            let cfg_dir_str = path_str(&cfg_dir)?;
             Ok(CliLaunchPlan {
-                program: "codex".to_string(),
+                program: spec.cli_program.to_string(),
                 args: extra_args.to_vec(),
-                env_set: vec![("CODEX_HOME".to_string(), codex_home)],
-                env_remove: accounts::NAMED_ENV_REMOVE.to_vec(),
+                env_set: vec![(env_var.to_string(), cfg_dir_str)],
+                env_remove: accounts::all_named_env_remove().to_vec(),
             })
         }
-        AccountBackend::Agy => {
+        accounts::ConfigMountKind::BindOverHostDotdir { host_dotdir } => {
             if user_home.as_os_str().is_empty() {
-                bail!("HOME must be set for agy accounts");
+                bail!("HOME must be set for {} accounts", spec.id);
             }
-            let gemini_dir = path_str(&user_home.join(".gemini"))?;
+            let account_dir_str = path_str(account_dir)?;
+            let host_target = path_str(&user_home.join(host_dotdir))?;
             let mut args = vec![
                 "--dev-bind".to_string(),
                 "/".to_string(),
                 "/".to_string(),
                 "--bind".to_string(),
                 account_dir_str,
-                gemini_dir,
+                host_target,
                 "--".to_string(),
-                "agy".to_string(),
+                spec.cli_program.to_string(),
             ];
             args.extend(extra_args.iter().cloned());
             Ok(CliLaunchPlan {
                 program: "bwrap".to_string(),
                 args,
                 env_set: Vec::new(),
-                env_remove: vec![
-                    "GEMINI_API_KEY",
-                    "GOOGLE_API_KEY",
-                    "GOOGLE_APPLICATION_CREDENTIALS",
-                    "GOOGLE_CLOUD_PROJECT",
-                ],
+                env_remove: accounts::all_named_env_remove().to_vec(),
             })
         }
     }
@@ -520,15 +510,23 @@ fn cli_cmd_with(
     accounts::validate_name(&account.name)?;
     let account_dir = store.home(&account.name);
     check_private_dir(&account_dir)?;
-    if account.backend == AccountBackend::Chatgpt {
-        check_private_dir(&account_dir.join("codex"))?;
+    let spec = accounts::family_for(account.backend).spec();
+    if let accounts::ConfigMountKind::EnvDir {
+        home_subdir: Some(sub),
+        ..
+    } = spec.isolation
+    {
+        check_private_dir(&account_dir.join(sub))?;
     }
 
     let user_home_path = user_home.unwrap_or_else(|| Path::new(""));
     let plan = build_cli_launch_plan(account.backend, &account_dir, user_home_path, args)?;
-    if matches!(account.backend, AccountBackend::Agy) && !has_binary_in_path("bwrap", path_env) {
+    if let accounts::ConfigMountKind::BindOverHostDotdir { host_dotdir } = spec.isolation
+        && !has_binary_in_path("bwrap", path_env)
+    {
         bail!(
-            "`bwrap` (bubblewrap) was not found in PATH; `bwrap` is required to bind `~/.gemini` for named `agy` accounts"
+            "`bwrap` (bubblewrap) was not found in PATH; `bwrap` is required to bind `~/{host_dotdir}` for named `{}` accounts",
+            spec.id
         );
     }
 
@@ -541,9 +539,13 @@ fn run_inherited_command(mut cmd: Command, program: &str, backend: AccountBacken
     let status = match cmd.status() {
         Ok(status) => status,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            if matches!(backend, AccountBackend::Agy) && program == "bwrap" {
+            let spec = accounts::family_for(backend).spec();
+            if let accounts::ConfigMountKind::BindOverHostDotdir { host_dotdir } = spec.isolation
+                && program == "bwrap"
+            {
                 bail!(
-                    "`bwrap` (bubblewrap) was not found in PATH; `bwrap` is required to bind `~/.gemini` for named `agy` accounts"
+                    "`bwrap` (bubblewrap) was not found in PATH; `bwrap` is required to bind `~/{host_dotdir}` for named `{}` accounts",
+                    spec.id
                 );
             }
             bail!("`{program}` was not found in PATH; install it or ensure it is on PATH");
@@ -956,5 +958,222 @@ mod tests {
         let err = cli_cmd_with(&store, Some(home_dir.path()), None, "oai", &[])
             .expect_err("missing codex subdir must fail");
         assert!(err.to_string().contains("codex"), "{err}");
+    }
+
+    #[test]
+    fn all_mutating_and_cli_subcommands_refuse_subagent_depth() {
+        refuse_if_subagent_depth(0).expect("depth 0 allowed");
+        assert!(refuse_if_subagent_depth(1).is_err());
+        assert!(refuse_if_subagent_depth(2).is_err());
+
+        const PROBE_ENV: &str = "MINI_HARNESS_ACCOUNT_CLI_SUBAGENT_PROBE";
+        if std::env::var_os(PROBE_ENV).as_deref() == Some(OsStr::new("1")) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("tokio runtime");
+            let commands = vec![
+                (
+                    "add",
+                    AccountCommand::Add {
+                        name: "probe".to_string(),
+                        backend: AccountBackend::Claude,
+                        tags: Vec::new(),
+                        no_login: true,
+                    },
+                ),
+                (
+                    "enable",
+                    AccountCommand::Enable {
+                        name: "probe".to_string(),
+                    },
+                ),
+                (
+                    "disable",
+                    AccountCommand::Disable {
+                        name: "probe".to_string(),
+                    },
+                ),
+                (
+                    "tag",
+                    AccountCommand::Tag {
+                        name: "probe".to_string(),
+                        tags: vec!["t".to_string()],
+                    },
+                ),
+                (
+                    "priority",
+                    AccountCommand::Priority {
+                        name: "probe".to_string(),
+                        priority: 10,
+                    },
+                ),
+                (
+                    "remove",
+                    AccountCommand::Remove {
+                        name: "probe".to_string(),
+                        yes: true,
+                    },
+                ),
+                (
+                    "cli",
+                    AccountCommand::Cli {
+                        name: "probe".to_string(),
+                        args: Vec::new(),
+                    },
+                ),
+            ];
+            for (label, cmd) in commands {
+                let err = match rt.block_on(run(cmd)) {
+                    Ok(()) => panic!("{label} must refuse inside a subagent"),
+                    Err(err) => err,
+                };
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("human-only") && msg.contains("subagent"),
+                    "{label} returned unexpected error: {msg}"
+                );
+            }
+            return;
+        }
+
+        let probe_dir = tempfile::tempdir().expect("probe dir");
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "account_cli::tests::all_mutating_and_cli_subcommands_refuse_subagent_depth",
+            ])
+            .env(PROBE_ENV, "1")
+            .env("MINI_HARNESS_SUBAGENT_DEPTH", "1")
+            .env(
+                "MINI_HARNESS_ACCOUNTS_DIR",
+                probe_dir.path().join("accounts"),
+            )
+            .env("MINI_HARNESS_CONFIG_DIR", probe_dir.path().join("config"))
+            .env("HOME", probe_dir.path().join("home"))
+            .env("XDG_DATA_HOME", probe_dir.path().join("xdg-data"))
+            .env("XDG_CONFIG_HOME", probe_dir.path().join("xdg-config"))
+            .env("PATH", "")
+            .output()
+            .expect("spawn subagent depth probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "subagent depth probe failed: status={}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            !probe_dir.path().join("accounts").exists(),
+            "probe must not create or touch the accounts directory"
+        );
+    }
+
+    #[test]
+    fn cli_launch_plan_scrubs_full_named_env_and_checks_private_subdir() {
+        assert_eq!(accounts::NAMED_ENV_REMOVE.len(), 20);
+
+        let account_dir = Path::new("/tmp/accounts/oai");
+        let extra = vec!["--model".to_string(), "gpt-5".to_string()];
+        let chatgpt =
+            build_cli_launch_plan(AccountBackend::Chatgpt, account_dir, Path::new(""), &extra)
+                .expect("chatgpt launch plan");
+        assert_eq!(chatgpt.program, "codex");
+        assert_eq!(chatgpt.args, extra);
+        assert_eq!(
+            chatgpt.env_set,
+            vec![(
+                "CODEX_HOME".to_string(),
+                account_dir.join("codex").to_string_lossy().into_owned(),
+            )]
+        );
+        assert_eq!(chatgpt.env_remove.len(), 20);
+        assert_eq!(chatgpt.env_remove.as_slice(), accounts::NAMED_ENV_REMOVE);
+
+        // D2-safe checks: assert required provider-specific keys without locking narrow lengths
+        // so Slice 4a can widen Claude/Agy `env_remove` to the full `NAMED_ENV_REMOVE`.
+        let claude = build_cli_launch_plan(
+            AccountBackend::Claude,
+            Path::new("/tmp/accounts/claude"),
+            Path::new("/home/efe"),
+            &[],
+        )
+        .expect("claude launch plan");
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert!(
+                claude.env_remove.contains(&key),
+                "claude missing env_remove key {key}"
+            );
+        }
+
+        let agy = build_cli_launch_plan(
+            AccountBackend::Agy,
+            Path::new("/tmp/accounts/agy"),
+            Path::new("/home/efe"),
+            &[],
+        )
+        .expect("agy launch plan");
+        assert_eq!(agy.program, "bwrap");
+        for key in [
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+        ] {
+            assert!(
+                agy.env_remove.contains(&key),
+                "agy missing env_remove key {key}"
+            );
+        }
+
+        // `build_cli_launch_plan` is pure path/arg construction; `cli_cmd_with` enforces
+        // `check_private_dir` on `<home>/codex`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let (_dir, store) = temp_store();
+            let home_dir = tempfile::tempdir().expect("home");
+            store
+                .add("oai", AccountBackend::Chatgpt, BTreeSet::new())
+                .expect("add chatgpt");
+            let codex_dir = store.home("oai").join("codex");
+            fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o755))
+                .expect("chmod 0755 codex subdir");
+            let err = cli_cmd_with(&store, Some(home_dir.path()), None, "oai", &[])
+                .expect_err("world-readable codex subdir must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("accessible to other users") && msg.contains("codex"),
+                "unexpected error: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_and_agy_cli_launch_plans_scrub_full_named_env_remove() {
+        let claude = build_cli_launch_plan(
+            AccountBackend::Claude,
+            Path::new("/tmp/accounts/claude"),
+            Path::new("/home/efe"),
+            &[],
+        )
+        .expect("claude launch plan");
+        assert_eq!(claude.env_remove.len(), 20);
+        assert_eq!(claude.env_remove.as_slice(), accounts::NAMED_ENV_REMOVE);
+
+        let agy = build_cli_launch_plan(
+            AccountBackend::Agy,
+            Path::new("/tmp/accounts/agy"),
+            Path::new("/home/efe"),
+            &[],
+        )
+        .expect("agy launch plan");
+        assert_eq!(agy.env_remove.len(), 20);
+        assert_eq!(agy.env_remove.as_slice(), accounts::NAMED_ENV_REMOVE);
     }
 }

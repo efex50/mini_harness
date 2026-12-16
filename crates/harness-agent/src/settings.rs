@@ -19,7 +19,7 @@ mod role_candidates;
 mod schema;
 
 pub use account_isolation::{
-    AccountIsolationMode, ConfigTarget, account_isolation_from, isolation_prefix,
+    AccountIsolationMode, ConfigMountKind, account_isolation_from, isolation_prefix,
 };
 pub use role_candidates::{
     LoadedRoleCandidates, RoleCandidatesSource, apply_role_candidates_file_command,

@@ -3,6 +3,8 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+pub use crate::accounts::ConfigMountKind;
+
 const BWRAP_BASE: [&str; 10] = [
     "--die-with-parent",
     "--unshare-pid",
@@ -22,14 +24,6 @@ pub enum AccountIsolationMode {
     #[default]
     Dotfiles,
     Strict,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigTarget {
-    Host,
-    Claude,
-    Gemini,
-    Codex,
 }
 
 #[derive(Deserialize)]
@@ -59,13 +53,13 @@ pub fn account_isolation_from(path: &Path) -> anyhow::Result<AccountIsolationMod
 }
 
 /// bwrap argv PREFIX (without the trailing "--" and program), or None when the program runs directly.
-/// root = account store root, home = selected account home (None for Host), user_home = $HOME.
+/// root = account store root, home = selected account home (None for Host / `target == None`), user_home = $HOME.
 /// has_accounts = whether any account is registered (only used for strict Host).
 /// bwrap = whether bubblewrap is available. Returns Err (fail closed) when a wrapped row needs bwrap
 /// and it is unavailable, or a required path (home / user_home) is missing or not valid UTF-8.
 pub fn isolation_prefix(
     mode: AccountIsolationMode,
-    target: ConfigTarget,
+    target: Option<ConfigMountKind>,
     root: &Path,
     home: Option<&Path>,
     user_home: Option<&Path>,
@@ -73,12 +67,15 @@ pub fn isolation_prefix(
     bwrap: bool,
 ) -> anyhow::Result<Option<Vec<String>>> {
     use AccountIsolationMode::{Dotfiles, Strict};
-    use ConfigTarget::{Claude, Codex, Gemini, Host};
 
     let needs_wrap = match (mode, target) {
-        (Dotfiles, Host | Claude | Codex) => false,
-        (Strict, Host) => has_accounts,
-        (Dotfiles, Gemini) | (Strict, Claude | Gemini | Codex) => true,
+        (Dotfiles, None | Some(ConfigMountKind::EnvDir { .. })) => false,
+        (Strict, None) => has_accounts,
+        (Dotfiles, Some(ConfigMountKind::BindOverHostDotdir { .. }))
+        | (
+            Strict,
+            Some(ConfigMountKind::EnvDir { .. } | ConfigMountKind::BindOverHostDotdir { .. }),
+        ) => true,
     };
     if !needs_wrap {
         return Ok(None);
@@ -95,23 +92,24 @@ pub fn isolation_prefix(
     }
 
     match target {
-        Host => {}
-        Gemini => {
+        None => {}
+        Some(ConfigMountKind::BindOverHostDotdir { host_dotdir }) => {
             let hm = require_path_str(home, "account home")?;
-            let gemini_dir = require_subdir_str(user_home, ".gemini", "HOME")?;
-            argv.extend(["--bind".to_string(), hm, gemini_dir]);
+            let dotdir = require_subdir_str(user_home, host_dotdir, "HOME")?;
+            argv.extend(["--bind".to_string(), hm, dotdir]);
         }
-        Claude => {
-            let hm = require_path_str(home, "account home")?;
-            let claude_dir = require_subdir_str(user_home, ".claude", "HOME")?;
-            argv.extend(["--bind".to_string(), hm.clone(), hm]);
-            argv.extend(["--tmpfs".to_string(), claude_dir]);
-        }
-        Codex => {
-            let codex_home = require_subdir_str(home, "codex", "account home")?;
-            let codex_dir = require_subdir_str(user_home, ".codex", "HOME")?;
-            argv.extend(["--bind".to_string(), codex_home.clone(), codex_home]);
-            argv.extend(["--tmpfs".to_string(), codex_dir]);
+        Some(ConfigMountKind::EnvDir {
+            home_subdir,
+            host_dotdir,
+            ..
+        }) => {
+            let cfg = match home_subdir {
+                Some(sub) => require_subdir_str(home, sub, "account home")?,
+                None => require_path_str(home, "account home")?,
+            };
+            let dotdir = require_subdir_str(user_home, host_dotdir, "HOME")?;
+            argv.extend(["--bind".to_string(), cfg.clone(), cfg]);
+            argv.extend(["--tmpfs".to_string(), dotdir]);
         }
     }
 
@@ -141,8 +139,23 @@ fn require_subdir_str(base: Option<&Path>, child: &str, label: &str) -> anyhow::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accounts::{AccountBackend, family_for};
     use crate::settings::HarnessSettings;
     use tempfile::TempDir;
+
+    const HOST: Option<ConfigMountKind> = None;
+
+    fn claude_mount() -> Option<ConfigMountKind> {
+        Some(family_for(AccountBackend::Claude).spec().isolation)
+    }
+
+    fn agy_mount() -> Option<ConfigMountKind> {
+        Some(family_for(AccountBackend::Agy).spec().isolation)
+    }
+
+    fn chatgpt_mount() -> Option<ConfigMountKind> {
+        Some(family_for(AccountBackend::Chatgpt).spec().isolation)
+    }
 
     fn b0() -> Vec<String> {
         BWRAP_BASE.iter().map(|s| (*s).to_string()).collect()
@@ -267,7 +280,7 @@ mod tests {
             assert_eq!(
                 isolation_prefix(
                     AccountIsolationMode::Dotfiles,
-                    ConfigTarget::Host,
+                    HOST,
                     &root,
                     None,
                     Some(&user_home),
@@ -281,7 +294,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Host,
+                HOST,
                 &root,
                 None,
                 None,
@@ -294,7 +307,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Host,
+                HOST,
                 &root,
                 None,
                 None,
@@ -309,7 +322,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Dotfiles,
-                ConfigTarget::Claude,
+                claude_mount(),
                 &root,
                 Some(&home),
                 Some(&user_home),
@@ -322,7 +335,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Claude,
+                claude_mount(),
                 &root,
                 Some(&home),
                 Some(&user_home),
@@ -339,7 +352,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Dotfiles,
-                ConfigTarget::Gemini,
+                agy_mount(),
                 &root,
                 Some(&home),
                 Some(&user_home),
@@ -352,7 +365,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Gemini,
+                agy_mount(),
                 &root,
                 Some(&home),
                 Some(&user_home),
@@ -367,7 +380,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Dotfiles,
-                ConfigTarget::Codex,
+                chatgpt_mount(),
                 &root,
                 Some(&home),
                 Some(&user_home),
@@ -380,7 +393,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Codex,
+                chatgpt_mount(),
                 &root,
                 Some(&home),
                 Some(&user_home),
@@ -392,12 +405,7 @@ mod tests {
         );
 
         // Dotfiles never adds --tmpfs across any target.
-        for target in [
-            ConfigTarget::Host,
-            ConfigTarget::Claude,
-            ConfigTarget::Gemini,
-            ConfigTarget::Codex,
-        ] {
+        for target in [HOST, claude_mount(), agy_mount(), chatgpt_mount()] {
             for has_accounts in [false, true] {
                 let prefix = isolation_prefix(
                     AccountIsolationMode::Dotfiles,
@@ -427,11 +435,7 @@ mod tests {
         let user_home = dir.path().join("user");
 
         // Dotfiles Host/Claude/Codex and Strict Host without accounts need no bwrap.
-        for target in [
-            ConfigTarget::Host,
-            ConfigTarget::Claude,
-            ConfigTarget::Codex,
-        ] {
+        for target in [HOST, claude_mount(), chatgpt_mount()] {
             assert_eq!(
                 isolation_prefix(
                     AccountIsolationMode::Dotfiles,
@@ -449,7 +453,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Host,
+                HOST,
                 &root,
                 None,
                 None,
@@ -464,7 +468,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Dotfiles,
-                ConfigTarget::Gemini,
+                agy_mount(),
                 &root,
                 Some(&home),
                 Some(&user_home),
@@ -473,12 +477,7 @@ mod tests {
             )
             .is_err()
         );
-        for target in [
-            ConfigTarget::Host,
-            ConfigTarget::Claude,
-            ConfigTarget::Gemini,
-            ConfigTarget::Codex,
-        ] {
+        for target in [HOST, claude_mount(), agy_mount(), chatgpt_mount()] {
             assert!(
                 isolation_prefix(
                     AccountIsolationMode::Strict,
@@ -497,7 +496,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Claude,
+                claude_mount(),
                 &root,
                 Some(&home),
                 None,
@@ -509,7 +508,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Dotfiles,
-                ConfigTarget::Gemini,
+                agy_mount(),
                 &root,
                 Some(&home),
                 None,
@@ -521,7 +520,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Gemini,
+                agy_mount(),
                 &root,
                 Some(&home),
                 None,
@@ -533,7 +532,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Codex,
+                chatgpt_mount(),
                 &root,
                 Some(&home),
                 None,
@@ -545,10 +544,10 @@ mod tests {
 
         // Missing home fails for non-Host wrapped rows.
         for (mode, target) in [
-            (AccountIsolationMode::Strict, ConfigTarget::Claude),
-            (AccountIsolationMode::Dotfiles, ConfigTarget::Gemini),
-            (AccountIsolationMode::Strict, ConfigTarget::Gemini),
-            (AccountIsolationMode::Strict, ConfigTarget::Codex),
+            (AccountIsolationMode::Strict, claude_mount()),
+            (AccountIsolationMode::Dotfiles, agy_mount()),
+            (AccountIsolationMode::Strict, agy_mount()),
+            (AccountIsolationMode::Strict, chatgpt_mount()),
         ] {
             assert!(
                 isolation_prefix(mode, target, &root, None, Some(&user_home), true, true,).is_err()
@@ -559,7 +558,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Host,
+                HOST,
                 Path::new(""),
                 None,
                 None,
@@ -571,7 +570,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Claude,
+                claude_mount(),
                 &root,
                 Some(&home),
                 Some(Path::new("")),
@@ -584,7 +583,7 @@ mod tests {
         let literal_home = dir.path().join("~user dir");
         let literal_args = isolation_prefix(
             AccountIsolationMode::Dotfiles,
-            ConfigTarget::Gemini,
+            agy_mount(),
             &root,
             Some(&home),
             Some(&literal_home),
@@ -615,7 +614,7 @@ mod tests {
         assert_eq!(
             isolation_prefix(
                 AccountIsolationMode::Dotfiles,
-                ConfigTarget::Claude,
+                claude_mount(),
                 bad_path,
                 Some(bad_path),
                 Some(bad_path),
@@ -629,7 +628,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Host,
+                HOST,
                 bad_path,
                 None,
                 None,
@@ -641,7 +640,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Dotfiles,
-                ConfigTarget::Gemini,
+                agy_mount(),
                 &valid_root,
                 Some(bad_path),
                 Some(&valid_user),
@@ -653,7 +652,7 @@ mod tests {
         assert!(
             isolation_prefix(
                 AccountIsolationMode::Strict,
-                ConfigTarget::Codex,
+                chatgpt_mount(),
                 &valid_root,
                 Some(&valid_home),
                 Some(bad_path),

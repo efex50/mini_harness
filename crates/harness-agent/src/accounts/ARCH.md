@@ -7,12 +7,14 @@ Owns the named-account registry, routing, quota snapshots, per-account isolation
 
 | File | Responsibility |
 |---|---|
-| `mod.rs` | `AccountStore` (registry/state/usage/quota under `<data>/accounts`), `AccountBackend` (`from_preset`, `label`, `quota_max_age`, `requires_local_device_login`), `Account`, `AccountSummary`, `AffinityEntry`, name/priority validation. Mutations are human-only. |
+| `mod.rs` | `AccountStore` (registry/state/usage/quota under `<data>/accounts`), `Account`, `AccountSummary`, `AffinityEntry`, name/priority validation; re-exports `family::*` (incl. `AccountBackend`). `AccountStore::add` derives any private config subdir from `family_for(backend).spec().isolation.home_subdir()`. Mutations are human-only. |
+| `family.rs` | Read/plan/probe-only `AccountFamily` trait (no mutation APIs), `AccountFamilySpec`, `ConfigMountKind`, `LoginMode`, `QuotaGroupSpec`, `QuotaReadResult`, `BoxFuture`, `register_account_families!`, `AccountBackend` (`from_preset`, `label`, `as_db_str`, `from_db_str`, `quota_max_age`, `requires_local_device_login`), `all_families`, `family_for`, `parse_account_family_id`, `all_named_env_remove`. `backends::catalog::account_family` is the single source of truth for preset → family mapping. |
+| `families/{mod,claude,agy,chatgpt}.rs` | Static `AccountFamily` specs and read/status/health/quota implementations (`CLAUDE_FAMILY`, `AGY_FAMILY`, `CHATGPT_FAMILY`). |
 | `router.rs` | Strategies, session bindings, cooldown/health, `select*` entry points, affinity hints. |
 | `weight.rs` | Weighted `cache_robin`: weights, rendezvous score, caps, reserves, candidate tier/score evaluation, explanation tables. |
 | `usage.rs` | Quota buckets/snapshots, in-band quota detection, usage windows, provider fetchers, health probes, text formatting. |
 | `launch.rs` | One local/remote launch path: quota refresh, account selection, command wrapping, pinned-account validation. |
-| `isolation.rs` | bwrap launch plans per account backend and login/status probes. |
+| `isolation.rs` | bwrap launch plans and login/status probes driven by `family_for(...).spec()` and `AccountFamily::parse_status`; named launches scrub `all_named_env_remove()` (checked equal to `NAMED_ENV_REMOVE`). |
 | `chatgpt.rs` | Codex app-server quota fetch and `codex login status` parsing. |
 
 ## State files

@@ -489,10 +489,10 @@ pub struct RoleModel { pub model: String, pub reasoning: Option<String> }
 ### settings::account_isolation
 ```rust
 pub enum AccountIsolationMode { Dotfiles, Strict } // Default = Dotfiles
-pub enum ConfigTarget { Host, Claude, Gemini, Codex }
+pub use crate::accounts::ConfigMountKind;
 pub fn account_isolation_from(path: &Path) -> anyhow::Result<AccountIsolationMode>;
 pub fn isolation_prefix(
-    mode: AccountIsolationMode, target: ConfigTarget, root: &Path,
+    mode: AccountIsolationMode, target: Option<ConfigMountKind>, root: &Path,
     home: Option<&Path>, user_home: Option<&Path>, has_accounts: bool, bwrap: bool,
 ) -> anyhow::Result<Option<Vec<String>>>;
 ```
@@ -556,7 +556,7 @@ pub fn patch_json_setting_in_file(path: &Path, desc: &SettingDescriptor, surface
 
 ## accounts (`crate::accounts`)
 
-Re-exports `pub use {isolation::*, launch::*, router::*, usage::*, weight::*};`.
+Re-exports `pub use {family::*, isolation::*, launch::*, router::*, usage::*, weight::*};`.
 
 ### accounts (mod)
 ```rust
@@ -565,10 +565,12 @@ pub const PRIORITY_RANGE: std::ops::RangeInclusive<i32> = 0..=9999;
 pub fn validate_priority(priority: i32) -> anyhow::Result<()>;
 pub fn validate_name(name: &str) -> anyhow::Result<()>;
 
-pub enum AccountBackend { Claude, Agy, Chatgpt } // lowercase serde, ValueEnum
+pub enum AccountBackend { Claude, Agy, Chatgpt } // lowercase serde, ValueEnum; defined in `family.rs`
 impl AccountBackend {
     pub fn from_preset(preset: BackendPreset) -> Option<Self>;
     pub fn label(self) -> &'static str;
+    pub fn as_db_str(self) -> &'static str;
+    pub fn from_db_str(raw: &str) -> Option<Self>;
     pub fn quota_max_age(self) -> std::time::Duration;
     pub fn requires_local_device_login(self) -> bool;
 }
@@ -595,6 +597,50 @@ impl AccountStore {
 }
 ```
 Errors: duplicate/unknown names, invalid priority, symlinked home, existing home. `remove` keeps session bindings. `open_for_runtime` refuses the host store under `cfg!(test)` without a task-local sandbox.
+
+### accounts::family
+Read-, plan-, and probe-only family contract (no mutation APIs). `backends::catalog::account_family` is the single source of truth for preset → family mapping.
+```rust
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub enum ConfigMountKind {
+    EnvDir { env_var: &'static str, home_subdir: Option<&'static str>, host_dotdir: &'static str },
+    BindOverHostDotdir { host_dotdir: &'static str },
+}
+impl ConfigMountKind {
+    pub const fn host_dotdir(self) -> &'static str;
+    pub const fn home_subdir(self) -> Option<&'static str>;
+    pub const fn env_var(self) -> Option<&'static str>;
+    pub fn config_dir(self, account_home: &Path) -> PathBuf;
+}
+
+pub enum LoginMode { InteractiveExit, InteractiveReplPoll, LocalDeviceOnly }
+pub struct QuotaGroupSpec { pub id: &'static str, pub display_title: &'static str, pub sample_model: &'static str }
+pub struct AccountFamilySpec {
+    pub id: &'static str, pub cli_program: &'static str,
+    pub login_args: &'static [&'static str], pub status_args: &'static [&'static str],
+    pub login_mode: LoginMode, pub remote_login_hosts: &'static [&'static str],
+    pub isolation: ConfigMountKind, pub env_remove: &'static [&'static str],
+    pub quota_max_age: Duration, pub quota_groups: &'static [QuotaGroupSpec],
+    pub in_band_quota_warnings: bool,
+}
+pub struct QuotaReadResult { pub outcome: FetchOutcome<Vec<QuotaBucket>>, pub native: Option<String> }
+
+pub trait AccountFamily: Send + Sync {
+    fn kind(&self) -> AccountBackend;
+    fn spec(&self) -> &'static AccountFamilySpec;
+    fn quota_group_for_model(&self, _model_hint: Option<&str>) -> Option<&'static str>; // default None
+    fn parse_status(&self, success: bool, output: &str) -> CheckReport; // default { logged_in: success, detail: output }
+    fn classify_health(&self, logged_in: bool, _detail: &str) -> (bool, Option<u64>); // default (logged_in, None)
+    fn fetch_quota<'a>(&'a self, store: &'a AccountStore, account: &'a Account) -> BoxFuture<'a, QuotaReadResult>;
+}
+
+pub fn all_families() -> &'static [&'static dyn AccountFamily];
+pub fn family_for(backend: AccountBackend) -> &'static dyn AccountFamily;
+pub fn parse_account_family_id(raw: &str) -> Option<AccountBackend>;
+pub fn all_named_env_remove() -> &'static [&'static str];
+```
+`parse_account_family_id` / `AccountBackend::from_db_str` are strict case-sensitive ASCII matches against `spec.id` (`"claude"`, `"agy"`, `"chatgpt"`). `remote_login_hosts` is empty for `LocalDeviceOnly`.
 
 ### accounts::router
 ```rust

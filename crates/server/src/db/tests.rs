@@ -1103,3 +1103,92 @@ async fn stores_persist_round_trip_through_server_db() {
         .unwrap();
     assert!(!indexed.is_empty());
 }
+
+#[test]
+fn parse_account_backend_exact_roundtrip_and_rejects_unknown_or_mixed_case() {
+    let db = ServerDb::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let reg_path = dir.path().join("registry.json");
+
+    let expected = vec![
+        Account {
+            name: "acct-claude".into(),
+            backend: AccountBackend::Claude,
+            tags: BTreeSet::from(["t1".to_string()]),
+            enabled: true,
+            created_at: 1_700_000_001,
+            priority: 1,
+        },
+        Account {
+            name: "acct-agy".into(),
+            backend: AccountBackend::Agy,
+            tags: BTreeSet::new(),
+            enabled: false,
+            created_at: 1_700_000_002,
+            priority: 2,
+        },
+        Account {
+            name: "acct-chatgpt".into(),
+            backend: AccountBackend::Chatgpt,
+            tags: BTreeSet::from(["local".to_string()]),
+            enabled: true,
+            created_at: 1_700_000_003,
+            priority: 3,
+        },
+    ];
+    std::fs::write(
+        &reg_path,
+        serde_json::to_vec(&json!({ "version": 1, "accounts": &expected })).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(crate::db::sync_accounts_mirror(&db, &reg_path).unwrap(), 3);
+    assert_eq!(db.load_accounts_mirror().unwrap(), expected);
+
+    db.with_conn(|conn| {
+        let mut stmt =
+            conn.prepare("SELECT name, backend FROM accounts_mirror ORDER BY priority ASC")?;
+        let stored: Vec<(String, String)> = stmt
+            .query_map(rusqlite::params![], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            stored,
+            vec![
+                ("acct-claude".into(), AccountBackend::Claude.label().into()),
+                ("acct-agy".into(), AccountBackend::Agy.label().into()),
+                (
+                    "acct-chatgpt".into(),
+                    AccountBackend::Chatgpt.label().into()
+                ),
+            ]
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    for bad_backend in ["CLAUDE", "codex", "", "opencode", " agy "] {
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM accounts_mirror", rusqlite::params![])?;
+            conn.execute(
+                "INSERT INTO accounts_mirror (
+                    name, backend, tags_json, enabled, created_at, priority, synced_at
+                 ) VALUES (?1, ?2, '[]', 1, 1700000000, 100, 1700000000)",
+                rusqlite::params!["bad", bad_backend],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let err = db.load_accounts_mirror().unwrap_err();
+        let sql_err = err.downcast_ref::<rusqlite::Error>();
+        assert!(
+            matches!(
+                sql_err,
+                Some(rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    _
+                ))
+            ),
+            "expected FromSqlConversionFailure for {bad_backend:?}, got {err:?}"
+        );
+    }
+}

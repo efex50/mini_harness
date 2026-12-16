@@ -970,4 +970,135 @@ mod tests {
         assert_eq!(package_dir(&flat.join("bin/run"), &lib), Some(flat));
         assert_eq!(package_dir(&tmp.path().join("x/y"), &lib), None);
     }
+
+    #[tokio::test]
+    async fn chatgpt_build_plan_dotfiles_and_strict_feed_confine_codex_cleanly() {
+        use crate::accounts::{AccountBackend, AccountStore, family_for, launch_plan};
+        use crate::settings::{AccountIsolationMode, isolation_prefix};
+
+        fn env_get<'a>(plan: &'a LaunchPlan, key: &str) -> Option<&'a str> {
+            plan.env_set
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let workspace = home.join("work/ws");
+        let accounts_root = home.join(".local/share/mini_harness/accounts");
+        let store = AccountStore::open(accounts_root.clone());
+        let account = store
+            .add("a1", AccountBackend::Chatgpt, Default::default())
+            .unwrap();
+        let account_home = store.home(&account.name);
+        let codex_home = account_home.join("codex");
+        let codex_str = codex_home.to_str().unwrap();
+        let accounts_str = accounts_root.to_str().unwrap();
+
+        let dotfiles_plan = launch_plan(
+            &store,
+            Some(&account),
+            "codex-acp".to_string(),
+            vec!["--flag".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(dotfiles_plan.program, "codex-acp");
+        assert_eq!(dotfiles_plan.args, vec!["--flag".to_string()]);
+        assert_eq!(dotfiles_plan.label_program, "codex-acp");
+        assert_eq!(dotfiles_plan.label_args, vec!["--flag".to_string()]);
+        assert_eq!(env_get(&dotfiles_plan, "CODEX_HOME"), Some(codex_str));
+        assert_eq!(
+            env_get(&dotfiles_plan, "MH_ACCOUNT"),
+            Some(account.name.as_str())
+        );
+        assert_eq!(dotfiles_plan.env_remove, NAMED_ENV_REMOVE);
+
+        // `accounts::isolation::build_plan` is `pub(super)` inside `accounts`, so construct the
+        // strict-wrapped plan via the public `isolation_prefix` helper without changing visibility.
+        let mut strict_args = isolation_prefix(
+            AccountIsolationMode::Strict,
+            Some(family_for(AccountBackend::Chatgpt).spec().isolation),
+            store.root(),
+            Some(account_home.as_path()),
+            Some(home.as_path()),
+            true,
+            true,
+        )
+        .unwrap()
+        .expect("strict Codex isolation must produce a bwrap prefix");
+        strict_args.push("--".to_string());
+        strict_args.push(dotfiles_plan.label_program.clone());
+        strict_args.extend(dotfiles_plan.label_args.iter().cloned());
+        let strict_plan = LaunchPlan {
+            program: "bwrap".to_string(),
+            args: strict_args,
+            label_program: dotfiles_plan.label_program.clone(),
+            label_args: dotfiles_plan.label_args.clone(),
+            env_set: dotfiles_plan.env_set.clone(),
+            env_remove: dotfiles_plan.env_remove.clone(),
+        };
+        assert_eq!(strict_plan.program, "bwrap");
+        assert!(strict_plan.args.iter().any(|s| s == accounts_str));
+
+        let adapter = home.join(".local/bin/codex-acp");
+        let runtime_pkg = home.join(".local/lib/codex-acp");
+        let runtime_bin = runtime_pkg.join("bin/codex-acp");
+        let inputs = CodexSandboxInputs {
+            home: home.clone(),
+            workspace: workspace.clone(),
+            accounts_root: accounts_root.clone(),
+            codex_home: codex_home.clone(),
+            writable: false,
+            bwrap: PathBuf::from("/usr/bin/bwrap"),
+            adapter: adapter.clone(),
+            runtime_mounts: vec![(runtime_pkg.clone(), runtime_pkg)],
+            runtime_symlinks: vec![(runtime_bin, adapter.clone())],
+            system_paths: vec![PathBuf::from("/bin"), PathBuf::from("/etc/ssl")],
+            mcp_proxy_exe: PathBuf::from("/opt/mh/mini_harness"),
+            workspace_args: vec![
+                os("--ro-bind"),
+                workspace.as_os_str().to_owned(),
+                workspace.as_os_str().to_owned(),
+            ],
+            path_env: format!("{}/.local/bin:/usr/bin", home.display()),
+            locale_env: vec![("LANG".into(), "C.UTF-8".into())],
+        };
+
+        for (mode, plan) in [("dotfiles", dotfiles_plan), ("strict", strict_plan)] {
+            let out = build_codex_plan(plan, &inputs).unwrap();
+            let a = strs(&out);
+            assert_eq!(out.program, "/usr/bin/bwrap", "{mode}");
+            assert_eq!(out.label_program, "codex-acp", "{mode}");
+            assert_eq!(out.label_args, vec!["--flag".to_string()], "{mode}");
+            assert_eq!(env_get(&out, "CODEX_HOME"), Some(codex_str), "{mode}");
+            assert_eq!(
+                env_get(&out, "MH_ACCOUNT"),
+                Some(account.name.as_str()),
+                "{mode}"
+            );
+            assert_eq!(
+                a.iter().filter(|s| **s == "--die-with-parent").count(),
+                1,
+                "{mode}: expected single outer bwrap wrapper"
+            );
+            assert_eq!(a.iter().filter(|s| **s == "--").count(), 1, "{mode}");
+            assert!(
+                !a.iter().any(|s| *s == "bwrap" || s.ends_with("/bwrap")),
+                "{mode}: unexpected nested bwrap in {a:?}"
+            );
+            assert_eq!(
+                &a[a.len() - 3..],
+                ["--", adapter.to_str().unwrap(), "--flag"],
+                "{mode}"
+            );
+            pos(&a, &["--bind", codex_str, codex_str]);
+            assert!(!a.contains(&accounts_str), "{mode}");
+            for (k, _) in &out.env_set {
+                assert!(!NAMED_ENV_REMOVE.contains(&k.as_str()), "{mode}: {k}");
+            }
+            assert_eq!(out.env_remove, NAMED_ENV_REMOVE, "{mode}");
+        }
+    }
 }
