@@ -752,3 +752,889 @@ fn main_mode_config_and_schedule_routes_have_audit_names() {
         )
     );
 }
+
+// ---- S10(a3): freeze tests for the `sanitize_fleet_alert` projection (today's exact output) ----
+
+fn fa_rmm(event: &str, data: Value, ts_ms: u64) -> FleetEvent {
+    FleetEvent::RmmAlert {
+        event: event.to_string(),
+        data,
+        ts_ms,
+    }
+}
+
+fn fa_approval(approval_id: &str, worker_id: &str, created_ms: u64) -> FleetEvent {
+    FleetEvent::WorkerApprovalRequested {
+        approval_id: approval_id.to_string(),
+        worker_id: worker_id.to_string(),
+        task_id: Some("t-secret".to_string()),
+        owner: "owner-secret".to_string(),
+        title: "Bash: cat /etc/shadow".to_string(),
+        created_ms,
+    }
+}
+
+fn fa_enroll(worker_id: &str, ts_ms: u64) -> FleetEvent {
+    FleetEvent::EnrollmentPending {
+        worker_id: worker_id.to_string(),
+        hostname: "internal.corp".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        peer: "10.99.88.77:54321".to_string(),
+        tags: vec!["secret-tag".to_string()],
+        ts_ms,
+    }
+}
+
+fn fa_provision(id: &str, kind: crate::provision::ProvisionKind) -> FleetEvent {
+    FleetEvent::ProvisionRequested {
+        id: id.to_string(),
+        name: "name-secret".to_string(),
+        kind,
+        origin: "origin-secret".to_string(),
+        note: "note-secret".to_string(),
+        params_hash: "hash-secret".to_string(),
+        expires_at: 1_700_000_000,
+    }
+}
+
+fn fa_provision_worker(id: &str) -> FleetEvent {
+    fa_provision(
+        id,
+        crate::provision::ProvisionKind::Worker {
+            profile: crate::provision::Profile::Restricted,
+            tags: vec!["gpu".to_string()],
+        },
+    )
+}
+
+fn fa_pairing(pair_id: &str, fingerprint: &str, hostname: &str, ts_ms: u64) -> FleetEvent {
+    FleetEvent::PairingPending {
+        pair_id: pair_id.to_string(),
+        pair_code: "ABCD-EFGH".to_string(),
+        fingerprint: fingerprint.to_string(),
+        worker_name: Some("gpu-node".to_string()),
+        hostname: hostname.to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        peer: "10.99.88.77:54321".to_string(),
+        tags: vec!["gpu".to_string()],
+        expires_at: 1_700_000_600,
+        ts_ms,
+    }
+}
+
+#[test]
+fn fleet_alert_projection_exact_json_frozen() {
+    let w64 = "a".repeat(64);
+    let w100 = "a".repeat(100);
+    let long_noisy = format!("!!{w100}");
+
+    let cases: Vec<(&str, FleetEvent, Option<Value>)> = vec![
+        // ---- worker.offline ----
+        (
+            "worker.offline",
+            fa_rmm(
+                "worker.offline",
+                json!({"worker": "w1", "ip": "10.0.0.1"}),
+                1000,
+            ),
+            Some(json!({
+                "kind": "worker.offline",
+                "title": "Worker offline",
+                "body": "Worker w1 went offline",
+                "tag": "worker.offline:w1",
+                "worker_id": "w1",
+                "ts_ms": 1000,
+            })),
+        ),
+        (
+            "worker.offline without worker => dropped",
+            fa_rmm("worker.offline", json!({}), 1001),
+            None,
+        ),
+        (
+            "worker.offline non-string worker => dropped",
+            fa_rmm("worker.offline", json!({"worker": 5}), 1002),
+            None,
+        ),
+        // ---- safe_id ----
+        (
+            "safe_id strips weird chars",
+            fa_rmm("worker.offline", json!({"worker": "w 1<x>"}), 1003),
+            Some(json!({
+                "kind": "worker.offline",
+                "title": "Worker offline",
+                "body": "Worker w1x went offline",
+                "tag": "worker.offline:w1x",
+                "worker_id": "w1x",
+                "ts_ms": 1003,
+            })),
+        ),
+        (
+            "safe_id keeps - _ . : and drops non-ascii",
+            fa_rmm("worker.offline", json!({"worker": "a-b_c.d:e\u{e9}"}), 1004),
+            Some(json!({
+                "kind": "worker.offline",
+                "title": "Worker offline",
+                "body": "Worker a-b_c.d:e went offline",
+                "tag": "worker.offline:a-b_c.d:e",
+                "worker_id": "a-b_c.d:e",
+                "ts_ms": 1004,
+            })),
+        ),
+        (
+            "safe_id 64-char cap",
+            fa_rmm("worker.offline", json!({"worker": w100.clone()}), 1005),
+            Some(json!({
+                "kind": "worker.offline",
+                "title": "Worker offline",
+                "body": format!("Worker {w64} went offline"),
+                "tag": format!("worker.offline:{w64}"),
+                "worker_id": w64.clone(),
+                "ts_ms": 1005,
+            })),
+        ),
+        (
+            "safe_id cap applies after filtering",
+            fa_rmm("worker.offline", json!({"worker": long_noisy}), 1006),
+            Some(json!({
+                "kind": "worker.offline",
+                "title": "Worker offline",
+                "body": format!("Worker {w64} went offline"),
+                "tag": format!("worker.offline:{w64}"),
+                "worker_id": w64.clone(),
+                "ts_ms": 1006,
+            })),
+        ),
+        // ---- disk.high ----
+        (
+            "disk.high 91.6 rounds to 92%",
+            fa_rmm("disk.high", json!({"worker": "w1", "disk_pct": 91.6}), 2000),
+            Some(json!({
+                "kind": "disk.high",
+                "title": "High disk usage",
+                "body": "Worker w1 disk usage at 92%",
+                "tag": "disk.high:w1",
+                "worker_id": "w1",
+                "ts_ms": 2000,
+            })),
+        ),
+        (
+            "disk.high integer pct",
+            fa_rmm("disk.high", json!({"worker": "w1", "disk_pct": 91}), 2001),
+            Some(json!({
+                "kind": "disk.high",
+                "title": "High disk usage",
+                "body": "Worker w1 disk usage at 91%",
+                "tag": "disk.high:w1",
+                "worker_id": "w1",
+                "ts_ms": 2001,
+            })),
+        ),
+        (
+            "disk.high clamps above 100",
+            fa_rmm(
+                "disk.high",
+                json!({"worker": "w1", "disk_pct": 150.0}),
+                2002,
+            ),
+            Some(json!({
+                "kind": "disk.high",
+                "title": "High disk usage",
+                "body": "Worker w1 disk usage at 100%",
+                "tag": "disk.high:w1",
+                "worker_id": "w1",
+                "ts_ms": 2002,
+            })),
+        ),
+        (
+            "disk.high clamps below 0",
+            fa_rmm("disk.high", json!({"worker": "w1", "disk_pct": -5.0}), 2003),
+            Some(json!({
+                "kind": "disk.high",
+                "title": "High disk usage",
+                "body": "Worker w1 disk usage at 0%",
+                "tag": "disk.high:w1",
+                "worker_id": "w1",
+                "ts_ms": 2003,
+            })),
+        ),
+        (
+            "disk.high without disk_pct",
+            fa_rmm("disk.high", json!({"worker": "w1"}), 2004),
+            Some(json!({
+                "kind": "disk.high",
+                "title": "High disk usage",
+                "body": "Worker w1 disk usage high",
+                "tag": "disk.high:w1",
+                "worker_id": "w1",
+                "ts_ms": 2004,
+            })),
+        ),
+        (
+            "disk.high non-numeric disk_pct",
+            fa_rmm("disk.high", json!({"worker": "w1", "disk_pct": "91"}), 2005),
+            Some(json!({
+                "kind": "disk.high",
+                "title": "High disk usage",
+                "body": "Worker w1 disk usage high",
+                "tag": "disk.high:w1",
+                "worker_id": "w1",
+                "ts_ms": 2005,
+            })),
+        ),
+        (
+            "disk.high without worker => dropped",
+            fa_rmm("disk.high", json!({"disk_pct": 91.6}), 2006),
+            None,
+        ),
+        // ---- task.failed ----
+        (
+            "task.failed single worker + task_id",
+            fa_rmm(
+                "task.failed",
+                json!({"worker": "w1", "task_id": "t-9", "command": "curl SECRET", "stderr": "pw=1"}),
+                3000,
+            ),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task t-9 failed on worker w1",
+                "tag": "task.failed:t-9",
+                "worker_id": "w1",
+                "ts_ms": 3000,
+            })),
+        ),
+        (
+            "task.failed workers array + job_id",
+            fa_rmm(
+                "task.failed",
+                json!({"workers": ["w1", "w2"], "job_id": "j-7"}),
+                3001,
+            ),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task j-7 failed on worker w1",
+                "tag": "task.failed:j-7",
+                "worker_id": "w1",
+                "ts_ms": 3001,
+            })),
+        ),
+        (
+            "task.failed neither worker nor id (no worker_id key)",
+            fa_rmm("task.failed", json!({}), 3002),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task failed",
+                "tag": "task.failed",
+                "ts_ms": 3002,
+            })),
+        ),
+        (
+            "task.failed worker only",
+            fa_rmm("task.failed", json!({"worker": "w1"}), 3003),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task failed on worker w1",
+                "tag": "task.failed:w1",
+                "worker_id": "w1",
+                "ts_ms": 3003,
+            })),
+        ),
+        (
+            "task.failed task_id only (no worker_id key)",
+            fa_rmm("task.failed", json!({"task_id": "t-9"}), 3004),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task t-9 failed",
+                "tag": "task.failed:t-9",
+                "ts_ms": 3004,
+            })),
+        ),
+        (
+            "task.failed task_id wins over job_id",
+            fa_rmm(
+                "task.failed",
+                json!({"worker": "w1", "task_id": "t-1", "job_id": "j-1"}),
+                3005,
+            ),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task t-1 failed on worker w1",
+                "tag": "task.failed:t-1",
+                "worker_id": "w1",
+                "ts_ms": 3005,
+            })),
+        ),
+        (
+            "task.failed non-string task_id masks job_id (quirk)",
+            fa_rmm(
+                "task.failed",
+                json!({"worker": "w1", "task_id": 5, "job_id": "j-1"}),
+                3006,
+            ),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task failed on worker w1",
+                "tag": "task.failed:w1",
+                "worker_id": "w1",
+                "ts_ms": 3006,
+            })),
+        ),
+        (
+            "task.failed task_id empty after safe_id masks job_id (quirk)",
+            fa_rmm(
+                "task.failed",
+                json!({"worker": "w1", "task_id": "<>", "job_id": "j-1"}),
+                3007,
+            ),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task failed on worker w1",
+                "tag": "task.failed:w1",
+                "worker_id": "w1",
+                "ts_ms": 3007,
+            })),
+        ),
+        (
+            "task.failed single worker wins over workers array",
+            fa_rmm(
+                "task.failed",
+                json!({"worker": "w1", "workers": ["w2"]}),
+                3008,
+            ),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task failed on worker w1",
+                "tag": "task.failed:w1",
+                "worker_id": "w1",
+                "ts_ms": 3008,
+            })),
+        ),
+        (
+            "task.failed empty workers array (no worker_id key)",
+            fa_rmm("task.failed", json!({"workers": []}), 3009),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task failed",
+                "tag": "task.failed",
+                "ts_ms": 3009,
+            })),
+        ),
+        (
+            "task.failed worker empty after safe_id keeps empty worker_id (quirk)",
+            fa_rmm("task.failed", json!({"worker": "<>"}), 3010),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task failed on worker ",
+                "tag": "task.failed:",
+                "worker_id": "",
+                "ts_ms": 3010,
+            })),
+        ),
+        // ---- task.interrupted ----
+        (
+            "task.interrupted",
+            fa_rmm("task.interrupted", json!({"worker": "w1"}), 4000),
+            Some(json!({
+                "kind": "task.interrupted",
+                "title": "Task interrupted",
+                "body": "Task interrupted on worker w1",
+                "tag": "task.interrupted:w1",
+                "worker_id": "w1",
+                "ts_ms": 4000,
+            })),
+        ),
+        (
+            "task.interrupted without worker => dropped",
+            fa_rmm("task.interrupted", json!({}), 4001),
+            None,
+        ),
+        // ---- token.expiring ----
+        (
+            "token.expiring token_id + name",
+            fa_rmm(
+                "token.expiring",
+                json!({"token_id": "tk_1", "name": "ci-bot", "secret": "mht_nope"}),
+                5000,
+            ),
+            Some(json!({
+                "kind": "token.expiring",
+                "title": "Token expiring soon",
+                "body": "Token ci-bot (tk_1) is expiring soon",
+                "tag": "token.expiring:tk_1",
+                "ts_ms": 5000,
+            })),
+        ),
+        (
+            "token.expiring token_id only (name falls back to id)",
+            fa_rmm("token.expiring", json!({"token_id": "tk_1"}), 5001),
+            Some(json!({
+                "kind": "token.expiring",
+                "title": "Token expiring soon",
+                "body": "Token tk_1 (tk_1) is expiring soon",
+                "tag": "token.expiring:tk_1",
+                "ts_ms": 5001,
+            })),
+        ),
+        (
+            "token.expiring neither",
+            fa_rmm("token.expiring", json!({}), 5002),
+            Some(json!({
+                "kind": "token.expiring",
+                "title": "Token expiring soon",
+                "body": "An access token is expiring soon",
+                "tag": "token.expiring:",
+                "ts_ms": 5002,
+            })),
+        ),
+        (
+            "token.expiring name only is ignored for body",
+            fa_rmm("token.expiring", json!({"name": "ci-bot"}), 5003),
+            Some(json!({
+                "kind": "token.expiring",
+                "title": "Token expiring soon",
+                "body": "An access token is expiring soon",
+                "tag": "token.expiring:",
+                "ts_ms": 5003,
+            })),
+        ),
+        (
+            "token.expiring name sanitized",
+            fa_rmm(
+                "token.expiring",
+                json!({"token_id": "tk 1!", "name": "ci bot<x>"}),
+                5004,
+            ),
+            Some(json!({
+                "kind": "token.expiring",
+                "title": "Token expiring soon",
+                "body": "Token cibotx (tk1) is expiring soon",
+                "tag": "token.expiring:tk1",
+                "ts_ms": 5004,
+            })),
+        ),
+        // ---- unknown RMM events ----
+        (
+            "custom.thing with worker",
+            fa_rmm("custom.thing", json!({"worker": "w1", "x": "secret"}), 6000),
+            Some(json!({
+                "kind": "custom.thing",
+                "title": "Fleet alert",
+                "body": "Alert custom.thing on worker w1",
+                "tag": "alert:custom.thing",
+                "worker_id": "w1",
+                "ts_ms": 6000,
+            })),
+        ),
+        (
+            "custom.thing without worker (no worker_id key)",
+            fa_rmm("custom.thing", json!({"x": "secret"}), 6001),
+            Some(json!({
+                "kind": "custom.thing",
+                "title": "Fleet alert",
+                "body": "Fleet alert: custom.thing",
+                "tag": "alert:custom.thing",
+                "ts_ms": 6001,
+            })),
+        ),
+        (
+            "custom event name sanitized",
+            fa_rmm("my event/x<y>", json!({}), 6002),
+            Some(json!({
+                "kind": "myeventxy",
+                "title": "Fleet alert",
+                "body": "Fleet alert: myeventxy",
+                "tag": "alert:myeventxy",
+                "ts_ms": 6002,
+            })),
+        ),
+        (
+            "empty event name",
+            fa_rmm("", json!({}), 6003),
+            Some(json!({
+                "kind": "",
+                "title": "Fleet alert",
+                "body": "Fleet alert: ",
+                "tag": "alert:",
+                "ts_ms": 6003,
+            })),
+        ),
+        (
+            "custom.thing non-string worker treated as absent",
+            fa_rmm("custom.thing", json!({"worker": 5}), 6004),
+            Some(json!({
+                "kind": "custom.thing",
+                "title": "Fleet alert",
+                "body": "Fleet alert: custom.thing",
+                "tag": "alert:custom.thing",
+                "ts_ms": 6004,
+            })),
+        ),
+        // ---- typed (non-RMM) variants ----
+        (
+            "WorkerApprovalRequested (ts_ms = created_ms)",
+            fa_approval("ap-42", "w1", 7000),
+            Some(json!({
+                "kind": "approval.requested",
+                "title": "Approval requested",
+                "body": "Worker w1 is awaiting approval (ap-42)",
+                "tag": "approval:ap-42",
+                "worker_id": "w1",
+                "ts_ms": 7000,
+            })),
+        ),
+        (
+            "WorkerApprovalRequested ids sanitized",
+            fa_approval("ap 4/2", "w 1<x>", 7001),
+            Some(json!({
+                "kind": "approval.requested",
+                "title": "Approval requested",
+                "body": "Worker w1x is awaiting approval (ap42)",
+                "tag": "approval:ap42",
+                "worker_id": "w1x",
+                "ts_ms": 7001,
+            })),
+        ),
+        (
+            "EnrollmentPending",
+            fa_enroll("w-new", 8000),
+            Some(json!({
+                "kind": "enrollment.pending",
+                "title": "Worker enrollment pending",
+                "body": "Worker w-new is awaiting enrollment approval",
+                "tag": "enrollment:w-new",
+                "worker_id": "w-new",
+                "ts_ms": 8000,
+            })),
+        ),
+        (
+            "ProvisionRequested Worker (NO ts_ms, NO worker_id)",
+            fa_provision_worker("pv-1"),
+            Some(json!({
+                "kind": "provision.requested",
+                "title": "Provision request",
+                "body": "Request pv-1 is awaiting approval",
+                "tag": "provision:pv-1",
+            })),
+        ),
+        (
+            "ProvisionRequested Reactivate (same shape, no worker_id)",
+            fa_provision(
+                "pv 2/x",
+                crate::provision::ProvisionKind::Reactivate {
+                    worker_id: "w-9".to_string(),
+                },
+            ),
+            Some(json!({
+                "kind": "provision.requested",
+                "title": "Provision request",
+                "body": "Request pv2x is awaiting approval",
+                "tag": "provision:pv2x",
+            })),
+        ),
+        (
+            "PairingPending (ts_ms present, NO worker_id)",
+            fa_pairing("pr_a1b2", "sha256:0123", "worker-host-1", 9000),
+            Some(json!({
+                "kind": "pairing.pending",
+                "title": "Worker pairing pending",
+                "body": "Host worker-host-1 (sha256:0123) is awaiting pairing approval",
+                "tag": "pairing:pr_a1b2",
+                "ts_ms": 9000,
+            })),
+        ),
+        (
+            "PairingPending fields sanitized",
+            fa_pairing("pr a/1", "sha256:ab cd", "my host<1>", 9001),
+            Some(json!({
+                "kind": "pairing.pending",
+                "title": "Worker pairing pending",
+                "body": "Host myhost1 (sha256:abcd) is awaiting pairing approval",
+                "tag": "pairing:pra1",
+                "ts_ms": 9001,
+            })),
+        ),
+        // ---- *Resolved => None ----
+        (
+            "WorkerApprovalResolved",
+            FleetEvent::WorkerApprovalResolved {
+                approval_id: "ap-42".to_string(),
+                worker_id: "w1".to_string(),
+                allowed: true,
+                by: "admin".to_string(),
+                source: "http".to_string(),
+            },
+            None,
+        ),
+        (
+            "EnrollmentResolved",
+            FleetEvent::EnrollmentResolved {
+                worker_id: "w-new".to_string(),
+                approved: true,
+                by: "admin".to_string(),
+            },
+            None,
+        ),
+        (
+            "ProvisionResolved",
+            FleetEvent::ProvisionResolved {
+                id: "pv-1".to_string(),
+                approved: true,
+                by: "admin".to_string(),
+                source: "http".to_string(),
+            },
+            None,
+        ),
+        (
+            "PairingResolved",
+            FleetEvent::PairingResolved {
+                pair_id: "pr_a1b2".to_string(),
+                worker_id: Some("w-paired".to_string()),
+                approved: true,
+                by: "admin".to_string(),
+                source: "http".to_string(),
+            },
+            None,
+        ),
+    ];
+
+    for (label, ev, expected) in cases {
+        assert_eq!(
+            sanitize_fleet_alert(&ev, None, AdminLevel::Admin),
+            expected,
+            "case: {label}"
+        );
+    }
+}
+
+#[test]
+fn fleet_alert_projection_audience_frozen() {
+    let scope: HashSet<String> = ["w1".to_string()].into_iter().collect();
+    let names = ["viewer", "operator", "admin"];
+    let levels = || [AdminLevel::Viewer, AdminLevel::Operator, AdminLevel::Admin];
+
+    const ALL: [bool; 6] = [true; 6];
+    // Worker-scoped kinds: visible to every level when unscoped; scoped only for in-scope workers.
+    const IN_SCOPE_ONLY: [bool; 6] = [false, false, false, true, true, true];
+    // Admin-only kinds: only unscoped Admin sees them.
+    const ADMIN_UNSCOPED_ONLY: [bool; 6] = [false, false, false, false, false, true];
+    const NEVER: [bool; 6] = [false; 6];
+
+    // Expected visibility order: [scoped Viewer, scoped Operator, scoped Admin,
+    //                             unscoped Viewer, unscoped Operator, unscoped Admin].
+    let rows: Vec<(&str, FleetEvent, [bool; 6])> = vec![
+        (
+            "worker.offline w1",
+            fa_rmm("worker.offline", json!({"worker": "w1"}), 1),
+            ALL,
+        ),
+        (
+            "worker.offline w2",
+            fa_rmm("worker.offline", json!({"worker": "w2"}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "worker.offline none",
+            fa_rmm("worker.offline", json!({}), 1),
+            NEVER,
+        ),
+        (
+            "disk.high w1",
+            fa_rmm("disk.high", json!({"worker": "w1"}), 1),
+            ALL,
+        ),
+        (
+            "disk.high w2",
+            fa_rmm("disk.high", json!({"worker": "w2"}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "task.interrupted w1",
+            fa_rmm("task.interrupted", json!({"worker": "w1"}), 1),
+            ALL,
+        ),
+        (
+            "task.interrupted w2",
+            fa_rmm("task.interrupted", json!({"worker": "w2"}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "task.failed single w1",
+            fa_rmm("task.failed", json!({"worker": "w1"}), 1),
+            ALL,
+        ),
+        (
+            "task.failed single w2",
+            fa_rmm("task.failed", json!({"worker": "w2"}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "task.failed workers [w2,w1] (partial)",
+            fa_rmm("task.failed", json!({"workers": ["w2", "w1"]}), 1),
+            ALL,
+        ),
+        (
+            "task.failed workers [w2,w3] (none visible)",
+            fa_rmm("task.failed", json!({"workers": ["w2", "w3"]}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "task.failed workers []",
+            fa_rmm("task.failed", json!({"workers": []}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "task.failed no worker",
+            fa_rmm("task.failed", json!({"task_id": "t-1"}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "token.expiring",
+            fa_rmm("token.expiring", json!({"token_id": "tk_1"}), 1),
+            ADMIN_UNSCOPED_ONLY,
+        ),
+        (
+            "custom.thing w1",
+            fa_rmm("custom.thing", json!({"worker": "w1"}), 1),
+            ALL,
+        ),
+        (
+            "custom.thing w2",
+            fa_rmm("custom.thing", json!({"worker": "w2"}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        (
+            "custom.thing no worker",
+            fa_rmm("custom.thing", json!({}), 1),
+            IN_SCOPE_ONLY,
+        ),
+        ("approval w1", fa_approval("ap-1", "w1", 1), ALL),
+        ("approval w2", fa_approval("ap-1", "w2", 1), IN_SCOPE_ONLY),
+        (
+            "enrollment.pending",
+            fa_enroll("w1", 1),
+            ADMIN_UNSCOPED_ONLY,
+        ),
+        (
+            "provision.requested",
+            fa_provision_worker("pv-1"),
+            ADMIN_UNSCOPED_ONLY,
+        ),
+        (
+            "pairing.pending",
+            fa_pairing("pr_1", "sha256:0", "h", 1),
+            ADMIN_UNSCOPED_ONLY,
+        ),
+        (
+            "WorkerApprovalResolved",
+            FleetEvent::WorkerApprovalResolved {
+                approval_id: "ap-1".to_string(),
+                worker_id: "w1".to_string(),
+                allowed: false,
+                by: "admin".to_string(),
+                source: "http".to_string(),
+            },
+            NEVER,
+        ),
+        (
+            "EnrollmentResolved",
+            FleetEvent::EnrollmentResolved {
+                worker_id: "w1".to_string(),
+                approved: false,
+                by: "admin".to_string(),
+            },
+            NEVER,
+        ),
+        (
+            "ProvisionResolved",
+            FleetEvent::ProvisionResolved {
+                id: "pv-1".to_string(),
+                approved: false,
+                by: "admin".to_string(),
+                source: "http".to_string(),
+            },
+            NEVER,
+        ),
+        (
+            "PairingResolved",
+            FleetEvent::PairingResolved {
+                pair_id: "pr_1".to_string(),
+                worker_id: None,
+                approved: false,
+                by: "admin".to_string(),
+                source: "http".to_string(),
+            },
+            NEVER,
+        ),
+    ];
+
+    for (label, ev, expected) in &rows {
+        for (i, level) in levels().into_iter().enumerate() {
+            let scoped = sanitize_fleet_alert(ev, Some(&scope), level).is_some();
+            assert_eq!(
+                scoped, expected[i],
+                "case: {label} scoped={{w1}} level={}",
+                names[i]
+            );
+            let unscoped = sanitize_fleet_alert(ev, None, level).is_some();
+            assert_eq!(
+                unscoped,
+                expected[3 + i],
+                "case: {label} unscoped level={}",
+                names[i]
+            );
+        }
+    }
+
+    // Partially in-scope `workers` array keeps the first VISIBLE worker (scoped), while the
+    // unscoped projection keeps the first listed worker. Level does not change the payload.
+    let partial = fa_rmm(
+        "task.failed",
+        json!({"workers": ["w2", "w1", "w3"], "job_id": "j-7"}),
+        3300,
+    );
+    for level in levels() {
+        assert_eq!(
+            sanitize_fleet_alert(&partial, Some(&scope), level),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task j-7 failed on worker w1",
+                "tag": "task.failed:j-7",
+                "worker_id": "w1",
+                "ts_ms": 3300,
+            }))
+        );
+        assert_eq!(
+            sanitize_fleet_alert(&partial, None, level),
+            Some(json!({
+                "kind": "task.failed",
+                "title": "Task failed",
+                "body": "Task j-7 failed on worker w2",
+                "tag": "task.failed:j-7",
+                "worker_id": "w2",
+                "ts_ms": 3300,
+            }))
+        );
+    }
+
+    // Scoped unknown alert for an in-scope worker keeps the worker_id; scoped payload equals
+    // the unscoped payload (scope only filters, never rewrites).
+    let custom = fa_rmm("custom.thing", json!({"worker": "w1"}), 6600);
+    assert_eq!(
+        sanitize_fleet_alert(&custom, Some(&scope), AdminLevel::Viewer),
+        sanitize_fleet_alert(&custom, None, AdminLevel::Admin)
+    );
+}

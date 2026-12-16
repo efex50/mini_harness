@@ -1,5 +1,6 @@
 use super::*;
 use harness_core::fleet::redact::redact_secrets;
+use harness_wire::fleet_alert::{FleetAlert, kinds};
 
 /// Authenticates an SSE request, charges 1 token on connect, and enforces the RBAC table.
 fn authorize_sse(
@@ -52,17 +53,28 @@ fn authorize_sse(
     rmm_api::scope_gate(app, req, identity)
 }
 
-/// Maps a [`FleetEvent`] to a strictly sanitized SSE `alert` JSON payload for fleet
-/// notifications: `{ kind, title, body, tag, worker_id?, ts_ms }`.
-///
-/// Contains NO command strings, file paths, stdout/stderr, prompt text, token secrets, or
-/// peer IPs. Enforces worker scope (`allowed_workers`) and drops `token.expiring` /
-/// `enrollment.pending` for scoped or non-Admin principals.
+/// JSON form of [`project_fleet_alert`] (`{ kind, title, body, tag, worker_id?, ts_ms? }`),
+/// used for the SSE `alert` frame. Going through a `Value` keeps the key order (sorted) that the
+/// frame has always had.
 pub(super) fn sanitize_fleet_alert(
     ev: &FleetEvent,
     allowed: Option<&HashSet<String>>,
     level: AdminLevel,
 ) -> Option<Value> {
+    project_fleet_alert(ev, allowed, level).and_then(|a| serde_json::to_value(a).ok())
+}
+
+/// Maps a [`FleetEvent`] to a strictly sanitized public [`FleetAlert`] for fleet
+/// notifications.
+///
+/// Contains NO command strings, file paths, stdout/stderr, prompt text, token secrets, or
+/// peer IPs. Enforces worker scope (`allowed_workers`) and drops `token.expiring` /
+/// `enrollment.pending` for scoped or non-Admin principals.
+pub(super) fn project_fleet_alert(
+    ev: &FleetEvent,
+    allowed: Option<&HashSet<String>>,
+    level: AdminLevel,
+) -> Option<FleetAlert> {
     let safe_id = |raw: &str| -> String {
         raw.chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
@@ -73,22 +85,22 @@ pub(super) fn sanitize_fleet_alert(
 
     match ev {
         FleetEvent::RmmAlert { event, data, ts_ms } => match event.as_str() {
-            "worker.offline" => {
+            kinds::WORKER_OFFLINE => {
                 let wid = data.get("worker").and_then(Value::as_str)?;
                 if !in_scope(wid) {
                     return None;
                 }
                 let sid = safe_id(wid);
-                Some(json!({
-                    "kind": "worker.offline",
-                    "title": "Worker offline",
-                    "body": format!("Worker {sid} went offline"),
-                    "tag": format!("worker.offline:{sid}"),
-                    "worker_id": sid,
-                    "ts_ms": ts_ms,
-                }))
+                Some(FleetAlert {
+                    kind: kinds::WORKER_OFFLINE.to_string(),
+                    title: "Worker offline".to_string(),
+                    body: format!("Worker {sid} went offline"),
+                    tag: format!("worker.offline:{sid}"),
+                    worker_id: Some(sid),
+                    ts_ms: Some(*ts_ms),
+                })
             }
-            "disk.high" => {
+            kinds::DISK_HIGH => {
                 let wid = data.get("worker").and_then(Value::as_str)?;
                 if !in_scope(wid) {
                     return None;
@@ -101,16 +113,16 @@ pub(super) fn sanitize_fleet_alert(
                     ),
                     _ => format!("Worker {sid} disk usage high"),
                 };
-                Some(json!({
-                    "kind": "disk.high",
-                    "title": "High disk usage",
-                    "body": body,
-                    "tag": format!("disk.high:{sid}"),
-                    "worker_id": sid,
-                    "ts_ms": ts_ms,
-                }))
+                Some(FleetAlert {
+                    kind: kinds::DISK_HIGH.to_string(),
+                    title: "High disk usage".to_string(),
+                    body,
+                    tag: format!("disk.high:{sid}"),
+                    worker_id: Some(sid),
+                    ts_ms: Some(*ts_ms),
+                })
             }
-            "task.failed" => {
+            kinds::TASK_FAILED => {
                 let single_wid = data.get("worker").and_then(Value::as_str);
                 let matched_wid: Option<String> = if let Some(w) = single_wid {
                     if !in_scope(w) {
@@ -150,34 +162,31 @@ pub(super) fn sanitize_fleet_alert(
                     .or(matched_wid.as_deref())
                     .map(|s| format!("task.failed:{s}"))
                     .unwrap_or_else(|| "task.failed".to_string());
-                let mut payload = json!({
-                    "kind": "task.failed",
-                    "title": "Task failed",
-                    "body": body,
-                    "tag": tag,
-                    "ts_ms": ts_ms,
-                });
-                if let Some(w) = matched_wid {
-                    payload["worker_id"] = Value::String(w);
-                }
-                Some(payload)
+                Some(FleetAlert {
+                    kind: kinds::TASK_FAILED.to_string(),
+                    title: "Task failed".to_string(),
+                    body,
+                    tag,
+                    worker_id: matched_wid,
+                    ts_ms: Some(*ts_ms),
+                })
             }
-            "task.interrupted" => {
+            kinds::TASK_INTERRUPTED => {
                 let wid = data.get("worker").and_then(Value::as_str)?;
                 if !in_scope(wid) {
                     return None;
                 }
                 let sid = safe_id(wid);
-                Some(json!({
-                    "kind": "task.interrupted",
-                    "title": "Task interrupted",
-                    "body": format!("Task interrupted on worker {sid}"),
-                    "tag": format!("task.interrupted:{sid}"),
-                    "worker_id": sid,
-                    "ts_ms": ts_ms,
-                }))
+                Some(FleetAlert {
+                    kind: kinds::TASK_INTERRUPTED.to_string(),
+                    title: "Task interrupted".to_string(),
+                    body: format!("Task interrupted on worker {sid}"),
+                    tag: format!("task.interrupted:{sid}"),
+                    worker_id: Some(sid),
+                    ts_ms: Some(*ts_ms),
+                })
             }
-            "token.expiring" => {
+            kinds::TOKEN_EXPIRING => {
                 if allowed.is_some() || level < AdminLevel::Admin {
                     return None;
                 }
@@ -196,13 +205,14 @@ pub(super) fn sanitize_fleet_alert(
                 } else {
                     format!("Token {name} ({tid}) is expiring soon")
                 };
-                Some(json!({
-                    "kind": "token.expiring",
-                    "title": "Token expiring soon",
-                    "body": body,
-                    "tag": format!("token.expiring:{tid}"),
-                    "ts_ms": ts_ms,
-                }))
+                Some(FleetAlert {
+                    kind: kinds::TOKEN_EXPIRING.to_string(),
+                    title: "Token expiring soon".to_string(),
+                    body,
+                    tag: format!("token.expiring:{tid}"),
+                    worker_id: None,
+                    ts_ms: Some(*ts_ms),
+                })
             }
             other => {
                 let wid = data.get("worker").and_then(Value::as_str);
@@ -215,17 +225,15 @@ pub(super) fn sanitize_fleet_alert(
                     Some(w) => format!("Alert {kind} on worker {w}"),
                     None => format!("Fleet alert: {kind}"),
                 };
-                let mut payload = json!({
-                    "kind": kind,
-                    "title": "Fleet alert",
-                    "body": body,
-                    "tag": format!("alert:{kind}"),
-                    "ts_ms": ts_ms,
-                });
-                if let Some(w) = sid {
-                    payload["worker_id"] = Value::String(w);
-                }
-                Some(payload)
+                let tag = format!("alert:{kind}");
+                Some(FleetAlert {
+                    kind,
+                    title: "Fleet alert".to_string(),
+                    body,
+                    tag,
+                    worker_id: sid,
+                    ts_ms: Some(*ts_ms),
+                })
             }
         },
         FleetEvent::WorkerApprovalRequested {
@@ -239,14 +247,14 @@ pub(super) fn sanitize_fleet_alert(
             }
             let wid = safe_id(worker_id);
             let aid = safe_id(approval_id);
-            Some(json!({
-                "kind": "approval.requested",
-                "title": "Approval requested",
-                "body": format!("Worker {wid} is awaiting approval ({aid})"),
-                "tag": format!("approval:{aid}"),
-                "worker_id": wid,
-                "ts_ms": created_ms,
-            }))
+            Some(FleetAlert {
+                kind: kinds::APPROVAL_REQUESTED.to_string(),
+                title: "Approval requested".to_string(),
+                body: format!("Worker {wid} is awaiting approval ({aid})"),
+                tag: format!("approval:{aid}"),
+                worker_id: Some(wid),
+                ts_ms: Some(*created_ms),
+            })
         }
         FleetEvent::EnrollmentPending {
             worker_id, ts_ms, ..
@@ -255,26 +263,28 @@ pub(super) fn sanitize_fleet_alert(
                 return None;
             }
             let wid = safe_id(worker_id);
-            Some(json!({
-                "kind": "enrollment.pending",
-                "title": "Worker enrollment pending",
-                "body": format!("Worker {wid} is awaiting enrollment approval"),
-                "tag": format!("enrollment:{wid}"),
-                "worker_id": wid,
-                "ts_ms": ts_ms,
-            }))
+            Some(FleetAlert {
+                kind: kinds::ENROLLMENT_PENDING.to_string(),
+                title: "Worker enrollment pending".to_string(),
+                body: format!("Worker {wid} is awaiting enrollment approval"),
+                tag: format!("enrollment:{wid}"),
+                worker_id: Some(wid),
+                ts_ms: Some(*ts_ms),
+            })
         }
         FleetEvent::ProvisionRequested { id, .. } => {
             if allowed.is_some() || level < AdminLevel::Admin {
                 return None;
             }
             let id = safe_id(id);
-            Some(json!({
-                "kind": "provision.requested",
-                "title": "Provision request",
-                "body": format!("Request {id} is awaiting approval"),
-                "tag": format!("provision:{id}"),
-            }))
+            Some(FleetAlert {
+                kind: kinds::PROVISION_REQUESTED.to_string(),
+                title: "Provision request".to_string(),
+                body: format!("Request {id} is awaiting approval"),
+                tag: format!("provision:{id}"),
+                worker_id: None,
+                ts_ms: None,
+            })
         }
         FleetEvent::PairingPending {
             pair_id,
@@ -289,13 +299,14 @@ pub(super) fn sanitize_fleet_alert(
             let pid = safe_id(pair_id);
             let fp = safe_id(fingerprint);
             let host = safe_id(hostname);
-            Some(json!({
-                "kind": "pairing.pending",
-                "title": "Worker pairing pending",
-                "body": format!("Host {host} ({fp}) is awaiting pairing approval"),
-                "tag": format!("pairing:{pid}"),
-                "ts_ms": ts_ms,
-            }))
+            Some(FleetAlert {
+                kind: kinds::PAIRING_PENDING.to_string(),
+                title: "Worker pairing pending".to_string(),
+                body: format!("Host {host} ({fp}) is awaiting pairing approval"),
+                tag: format!("pairing:{pid}"),
+                worker_id: None,
+                ts_ms: Some(*ts_ms),
+            })
         }
         FleetEvent::WorkerApprovalResolved { .. }
         | FleetEvent::EnrollmentResolved { .. }

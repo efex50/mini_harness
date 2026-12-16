@@ -289,6 +289,11 @@ impl AdminAgent {
         let _ = self.admin_events_tx.send(ev);
     }
 
+    #[cfg(test)]
+    pub(crate) fn emit_for_test(&self, payload: Value) {
+        self.emit(payload)
+    }
+
     /// Subscribes to the live SSE event stream for `level`, returning buffered events after `last_event_id`.
     ///
     /// Only `AdminLevel::Admin` subscribes to the privileged stream; `Viewer` and `Operator`

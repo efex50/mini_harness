@@ -36,6 +36,11 @@ use harness_agent::tools::roles::{
 use harness_core::error::sanitize_for_boundary;
 use harness_core::fleet::redact::redact_secrets;
 use harness_core::sync::lock_or_recover;
+use harness_wire::main_events::{
+    AskHumanPayload, AskResolvedPayload, AskView, CompactedPayload, MainEventBody,
+    ModeChangedPayload, ProvisionCardPayload, ProvisionResolvedPayload, QueueUpdatedPayload,
+    WorkerApprovalPayload, WorkerApprovalResolvedPayload,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
@@ -185,14 +190,8 @@ fn clip(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// One redacted event for every attached frontend.
-#[derive(Debug, Clone, Serialize)]
-pub struct MainEvent {
-    pub id: u64,
-    pub ts_ms: u64,
-    pub kind: String,
-    pub payload: Value,
-}
+/// One redacted frame for every attached frontend (`{id, ts_ms, kind, payload}`).
+pub type MainEvent = harness_wire::main_events::MainEventFrame;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -852,7 +851,9 @@ impl MainAgentHub {
                 "mode_enabled_by": enabled_by.as_ref().map(|p| p.token_name.as_str()),
             }),
         );
-        self.publish("mode_changed", json!({ "approval_mode": mode }));
+        self.publish(MainEventBody::ModeChanged(ModeChangedPayload {
+            approval_mode: mode.to_string(),
+        }));
         Ok(())
     }
 
@@ -945,13 +946,15 @@ impl MainAgentHub {
         (backlog, rx)
     }
 
-    pub(crate) fn publish(&self, kind: &str, mut payload: Value) {
+    /// Redacts the final payload of every event (typed or `Unknown`), then rings and broadcasts it.
+    pub(crate) fn publish(&self, body: MainEventBody) {
+        let mut payload = body.to_payload();
         redact_value(&mut payload);
         let mut ring = lock_or_recover(&self.ring, "main event ring");
         let event = MainEvent {
             id: self.next_event.fetch_add(1, Ordering::Relaxed),
             ts_ms: now_unix() * 1000,
-            kind: kind.to_string(),
+            kind: body.kind().to_owned(),
             payload,
         };
         if ring.len() >= EVENT_RING {
@@ -1006,7 +1009,7 @@ impl MainAgentHub {
                     }
                     _ => {}
                 }
-                hub.publish(&kind, ev.payload.clone());
+                hub.publish(MainEventBody::from_parts(&kind, ev.payload.clone()));
                 if kind == "turn_done" {
                     let cancelled = ev
                         .payload
@@ -1036,16 +1039,66 @@ impl MainAgentHub {
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
                 let Some(hub) = weak.upgrade() else { break };
-                let kind = match &ev {
-                    FleetEvent::ProvisionRequested { .. } => "provision_card",
-                    FleetEvent::ProvisionResolved { .. } => "provision_resolved",
-                    FleetEvent::WorkerApprovalRequested { .. } => "worker_approval",
-                    FleetEvent::WorkerApprovalResolved { .. } => "worker_approval_resolved",
+                let body = match ev {
+                    FleetEvent::ProvisionRequested {
+                        id,
+                        name,
+                        kind,
+                        origin,
+                        note,
+                        params_hash,
+                        expires_at,
+                    } => MainEventBody::ProvisionCard(ProvisionCardPayload {
+                        id,
+                        name,
+                        request: serde_json::to_value(&kind).unwrap_or(Value::Null),
+                        origin,
+                        note,
+                        params_hash,
+                        expires_at,
+                    }),
+                    FleetEvent::ProvisionResolved {
+                        id,
+                        approved,
+                        by,
+                        source,
+                    } => MainEventBody::ProvisionResolved(ProvisionResolvedPayload {
+                        id,
+                        approved,
+                        by,
+                        source,
+                    }),
+                    FleetEvent::WorkerApprovalRequested {
+                        approval_id,
+                        worker_id,
+                        task_id,
+                        owner,
+                        title,
+                        created_ms,
+                    } => MainEventBody::WorkerApproval(WorkerApprovalPayload {
+                        approval_id,
+                        worker_id,
+                        task_id,
+                        owner,
+                        title,
+                        created_ms,
+                    }),
+                    FleetEvent::WorkerApprovalResolved {
+                        approval_id,
+                        worker_id,
+                        allowed,
+                        by,
+                        source,
+                    } => MainEventBody::WorkerApprovalResolved(WorkerApprovalResolvedPayload {
+                        approval_id,
+                        worker_id,
+                        allowed,
+                        by,
+                        source,
+                    }),
                     _ => continue,
                 };
-                if let Ok(payload) = serde_json::to_value(&ev) {
-                    hub.publish(kind, payload);
-                }
+                hub.publish(body);
             }
         });
     }
@@ -1149,10 +1202,12 @@ impl MainAgentHub {
         let summary = build_checkpoint_summary(&entries, &extra_lines, CHECKPOINT_MAX_CHARS);
         self.record(|h, s| h.append_turn(s, "system", &summary, None));
         self.agent.recycle_session().await;
-        self.publish(
-            "compacted",
-            json!({ "turns": turns, "chars": chars, "reason": reason, "idle_secs": idle_secs }),
-        );
+        self.publish(MainEventBody::Compacted(CompactedPayload {
+            turns: turns as u64,
+            chars: chars as u64,
+            reason: reason.to_owned(),
+            idle_secs,
+        }));
         true
     }
 
@@ -1233,10 +1288,13 @@ impl MainAgentHub {
     pub(crate) fn on_inbox_changed(&self) {
         self.persist_inbox();
         let items = self.inbox.peek();
-        self.publish(
-            "queue_updated",
-            json!({ "queued": items.len(), "items": items }),
-        );
+        self.publish(MainEventBody::QueueUpdated(QueueUpdatedPayload {
+            queued: items.len() as u64,
+            items: items
+                .iter()
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect(),
+        }));
     }
 
     /// Starts one turn, or enqueues into the Main Agent inbox if a turn is already running.
@@ -1840,7 +1898,15 @@ impl MainAgentHub {
             .lock()
             .expect("asks lock poisoned")
             .insert(ask.ask_id.clone(), (ask.clone(), tx));
-        self.publish("ask_human", json!({ "ask": ask }));
+        self.publish(MainEventBody::AskHuman(AskHumanPayload {
+            handoff_id: None,
+            ask: AskView {
+                ask_id: ask.ask_id.clone(),
+                question: ask.question.clone(),
+                options: ask.options.clone(),
+                expires_at: ask.expires_at,
+            },
+        }));
 
         let telegram = self.core.telegram_hub();
         let question = ask.question.clone();
@@ -1873,7 +1939,9 @@ impl MainAgentHub {
             .lock()
             .expect("asks lock poisoned")
             .remove(&ask.ask_id);
-        self.publish("ask_resolved", json!({ "ask_id": ask.ask_id }));
+        self.publish(MainEventBody::AskResolved(AskResolvedPayload {
+            ask_id: ask.ask_id.clone(),
+        }));
         let choice = choice
             .ok()
             .flatten()
@@ -1948,6 +2016,9 @@ fn redact_value(value: &mut Value) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod event_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2340,7 +2411,7 @@ mod tests {
     use crate::fleet::proto::FleetServerConfig;
     use crate::fleet::server::FleetState;
 
-    fn hub_with_ttl(
+    pub(super) fn hub_with_ttl(
         root: &std::path::Path,
         ttl: Option<u64>,
     ) -> (Arc<FleetState>, Arc<MainAgentHub>) {

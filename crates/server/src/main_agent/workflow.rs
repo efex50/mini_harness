@@ -16,6 +16,11 @@ use harness_core::fleet::redact::redact_secrets;
 use harness_core::net_policy::{NetPolicy, PodmanLimits, PodmanPolicy};
 use harness_core::permission::PermissionMode;
 use harness_core::tools::{ToolGroup, WorkspaceGuard};
+use harness_wire::main_events::{
+    AskHumanPayload, AskResolvedPayload, AskView, HandoffDonePayload, HandoffErrorPayload,
+    HandoffNotePayload, HandoffPhasePayload, HandoffProgressPayload, HandoffStepPayload,
+    MainEventBody,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workflow_core::design_loop::{
@@ -993,7 +998,10 @@ impl MainAgentHub {
                     );
                 }
                 WorkflowStep::PromptMain(text) => {
-                    self.publish("handoff_note", json!({ "id": id, "text": text }));
+                    self.publish(MainEventBody::HandoffNote(HandoffNotePayload {
+                        id: id.to_string(),
+                        text: text.clone(),
+                    }));
                     if let Some(h) = self.handoff(id) {
                         let hub = Arc::clone(self);
                         let prompt = format!(
@@ -1029,7 +1037,15 @@ impl MainAgentHub {
                         h.state = HandoffState::AwaitingHuman;
                         h.asks.push(ask.clone());
                     });
-                    self.publish("ask_human", json!({ "handoff_id": id, "ask": ask }));
+                    self.publish(MainEventBody::AskHuman(AskHumanPayload {
+                        handoff_id: Some(id.to_string()),
+                        ask: AskView {
+                            ask_id: ask.ask_id.clone(),
+                            question: ask.question.clone(),
+                            options: ask.options.clone(),
+                            expires_at: ask.expires_at,
+                        },
+                    }));
                     self.spawn_ask(id.to_string(), ask);
                 }
                 WorkflowStep::RunAgents(calls) => {
@@ -1064,10 +1080,13 @@ impl MainAgentHub {
                             .is_ok();
                     queue.push_back(WorkflowEvent::ArtifactWritten { key, ok });
                 }
-                WorkflowStep::Emit(note) => self.publish(
-                    "handoff_progress",
-                    json!({ "id": id, "phase": note.phase, "summary": note.summary }),
-                ),
+                WorkflowStep::Emit(note) => self.publish(MainEventBody::HandoffProgress(
+                    HandoffProgressPayload::Phase(HandoffPhasePayload {
+                        id: id.to_string(),
+                        phase: note.phase,
+                        summary: note.summary,
+                    }),
+                )),
                 WorkflowStep::Wait => {}
                 WorkflowStep::Done(outcome) => self.finish(id, outcome),
             }
@@ -1086,10 +1105,11 @@ impl MainAgentHub {
             h.asks.clear();
             h.outstanding.clear();
         });
-        self.publish(
-            "handoff_done",
-            json!({ "id": id, "state": state, "outcome": outcome }),
-        );
+        self.publish(MainEventBody::HandoffDone(HandoffDonePayload {
+            id: id.to_string(),
+            state: serde_json::to_value(state).unwrap_or(Value::Null),
+            outcome: serde_json::to_value(&outcome).unwrap_or(Value::Null),
+        }));
         if let Some(h) = self.handoff(id) {
             if matches!(state, HandoffState::Done | HandoffState::Failed) {
                 self.ingest_handoff_to_kb(&h, &outcome);
@@ -1111,7 +1131,10 @@ impl MainAgentHub {
             let id = id.to_string();
             tokio::spawn(async move {
                 if let Err(err) = hub.adopt(&id, &sha256, &artifact_key).await {
-                    hub.publish("handoff_error", json!({ "id": id, "error": err }));
+                    hub.publish(MainEventBody::HandoffError(HandoffErrorPayload {
+                        id: id.clone(),
+                        error: Value::String(err),
+                    }));
                 }
             });
         }
@@ -1338,7 +1361,9 @@ impl MainAgentHub {
             Some(id.clone()),
             json!({ "ask_id": ask_id, "choice": choice }),
         );
-        self.publish("ask_resolved", json!({ "ask_id": ask_id }));
+        self.publish(MainEventBody::AskResolved(AskResolvedPayload {
+            ask_id: ask_id.to_string(),
+        }));
         self.deliver(
             &id,
             WorkflowEvent::HumanReply {
@@ -1527,10 +1552,13 @@ impl MainAgentHub {
                         last = tokio::time::Instant::now();
                         let kind = ev.get("type").or_else(|| ev.get("kind")).cloned();
                         let title = ev.get("title").cloned();
-                        self.publish(
-                            "handoff_progress",
-                            json!({ "id": id, "event": kind, "title": title }),
-                        );
+                        self.publish(MainEventBody::HandoffProgress(
+                            HandoffProgressPayload::Step(HandoffStepPayload {
+                                id: id.to_string(),
+                                event: kind,
+                                title,
+                            }),
+                        ));
                     }
                 }
                 done = &mut wait => match done {
@@ -2247,6 +2275,94 @@ fn settle_outstanding(h: &mut Handoff, event: &WorkflowEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_workflow_payloads_match_frozen_json() {
+        let note = MainEventBody::HandoffNote(HandoffNotePayload {
+            id: "h1".into(),
+            text: "step done".into(),
+        });
+        assert_eq!(note.kind(), "handoff_note");
+        assert_eq!(
+            note.to_payload(),
+            json!({ "id": "h1", "text": "step done" })
+        );
+
+        let ask = MainEventBody::AskHuman(AskHumanPayload {
+            handoff_id: Some("h1".into()),
+            ask: AskView {
+                ask_id: "a1".into(),
+                question: "proceed?".into(),
+                options: vec!["yes".into(), "no".into()],
+                expires_at: 1234,
+            },
+        });
+        assert_eq!(ask.kind(), "ask_human");
+        assert_eq!(
+            ask.to_payload(),
+            json!({
+                "handoff_id": "h1",
+                "ask": {
+                    "ask_id": "a1",
+                    "question": "proceed?",
+                    "options": ["yes", "no"],
+                    "expires_at": 1234,
+                },
+            })
+        );
+
+        let phase =
+            MainEventBody::HandoffProgress(HandoffProgressPayload::Phase(HandoffPhasePayload {
+                id: "h1".into(),
+                phase: "draft".into(),
+                summary: "drafting".into(),
+            }));
+        assert_eq!(phase.kind(), "handoff_progress");
+        assert_eq!(
+            phase.to_payload(),
+            json!({ "id": "h1", "phase": "draft", "summary": "drafting" })
+        );
+
+        let step =
+            MainEventBody::HandoffProgress(HandoffProgressPayload::Step(HandoffStepPayload {
+                id: "h1".into(),
+                event: Some(json!("tool_call")),
+                title: None,
+            }));
+        assert_eq!(step.kind(), "handoff_progress");
+        assert_eq!(
+            step.to_payload(),
+            json!({ "id": "h1", "event": "tool_call", "title": null })
+        );
+
+        let state = HandoffState::Cancelled;
+        let outcome = Outcome::Cancelled {
+            reason: "cancelled".into(),
+        };
+        let done = MainEventBody::HandoffDone(HandoffDonePayload {
+            id: "h1".into(),
+            state: serde_json::to_value(state).unwrap_or(Value::Null),
+            outcome: serde_json::to_value(&outcome).unwrap_or(Value::Null),
+        });
+        assert_eq!(done.kind(), "handoff_done");
+        assert_eq!(
+            done.to_payload(),
+            json!({ "id": "h1", "state": state, "outcome": outcome })
+        );
+
+        let err = MainEventBody::HandoffError(HandoffErrorPayload {
+            id: "h1".into(),
+            error: Value::String("boom".into()),
+        });
+        assert_eq!(err.kind(), "handoff_error");
+        assert_eq!(err.to_payload(), json!({ "id": "h1", "error": "boom" }));
+
+        let resolved = MainEventBody::AskResolved(AskResolvedPayload {
+            ask_id: "a1".into(),
+        });
+        assert_eq!(resolved.kind(), "ask_resolved");
+        assert_eq!(resolved.to_payload(), json!({ "ask_id": "a1" }));
+    }
 
     #[test]
     fn report_takes_the_last_block() {

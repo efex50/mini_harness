@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, bail};
+use harness_wire::main_events::MainEventBody;
 use repl_core::reducer::strip_controls;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -142,17 +143,24 @@ fn text_of(value: &Value, key: &str) -> String {
     }
 }
 
-fn line_of(value: &Value, key: &str) -> String {
-    text_of(value, key).replace(['\n', '\t'], " ")
+/// Strips control characters (multi-line text keeps `\n` and `\t`).
+fn clean(text: &str) -> String {
+    strip_controls(text)
+}
+
+/// Strips control characters and flattens `\n`/`\t` (single-line fields).
+fn clean_line(text: &str) -> String {
+    clean(text).replace(['\n', '\t'], " ")
 }
 
 fn parse_approval(value: &Value) -> Option<MainApproval> {
-    let req_id = line_of(value, "req_id");
+    let line_of = |key: &str| text_of(value, key).replace(['\n', '\t'], " ");
+    let req_id = line_of("req_id");
     (!req_id.is_empty()).then(|| MainApproval {
         req_id,
-        tool: line_of(value, "tool"),
+        tool: line_of("tool"),
         summary: text_of(value, "summary"),
-        required_level: line_of(value, "required_level"),
+        required_level: line_of("required_level"),
     })
 }
 
@@ -165,93 +173,106 @@ fn tool_finished(status: &str) -> Option<bool> {
 }
 
 /// Decodes the params of a `main/event` notification (or one replayed history entry): the
-/// `{id, ts_ms, turn, payload}` envelope, or the payload itself. Unknown kinds are ignored.
+/// `{id, ts_ms, kind, payload}` frame (optionally wrapped in `event`), or the payload itself.
+/// The frame `kind` wins; a bare payload falls back to its own `kind`. Unknown kinds (and known
+/// kinds whose payload does not decode) are ignored.
 pub fn parse_main_event(params: &Value) -> Vec<MainEvent> {
     let params = params.get("event").unwrap_or(params);
     let p = params.get("payload").unwrap_or(params);
+    let kind = [params, p]
+        .into_iter()
+        .filter_map(|v| v.get("kind").and_then(Value::as_str))
+        .find(|k| !k.is_empty())
+        .unwrap_or_default();
     let one = |event| vec![event];
-    match p.get("kind").and_then(Value::as_str).unwrap_or_default() {
-        "user" => one(MainEvent::User(text_of(p, "text"))),
-        "turn_start" => one(MainEvent::TurnStart),
-        "agent" => one(MainEvent::Text(text_of(p, "text"))),
-        "thought" => one(MainEvent::Thought(text_of(p, "text"))),
-        "tool_call" | "tool_update" => {
-            let call_id = line_of(p, "id");
+    match MainEventBody::from_parts(kind, p.clone()) {
+        MainEventBody::User(t) => one(MainEvent::User(clean(&t.text))),
+        MainEventBody::TurnStart(_) => one(MainEvent::TurnStart),
+        MainEventBody::Agent(t) => one(MainEvent::Text(clean(&t.text))),
+        MainEventBody::Thought(t) => one(MainEvent::Thought(clean(&t.text))),
+        MainEventBody::ToolCall(c) => {
+            let call_id = clean_line(&c.id);
             if call_id.is_empty() {
                 return Vec::new();
             }
-            let mut events = Vec::new();
-            if p["kind"] == "tool_call" {
-                events.push(MainEvent::ToolStart {
-                    call_id: call_id.clone(),
-                    title: line_of(p, "title"),
-                });
-            }
-            if let Some(ok) = tool_finished(&line_of(p, "status")) {
-                let output = text_of(p, "output");
+            let mut events = vec![MainEvent::ToolStart {
+                call_id: call_id.clone(),
+                title: clean_line(&c.title),
+            }];
+            if let Some(ok) = tool_finished(&clean_line(&c.status)) {
                 events.push(MainEvent::ToolEnd {
                     call_id,
                     ok,
-                    output: (!output.is_empty()).then_some(output),
+                    output: None,
                 });
             }
             events
         }
-        "turn_done" => {
-            let error = text_of(p, "error");
+        MainEventBody::ToolUpdate(u) => {
+            let call_id = clean_line(&u.id);
+            if call_id.is_empty() {
+                return Vec::new();
+            }
+            let Some(ok) = tool_finished(&clean_line(u.status.as_deref().unwrap_or_default()))
+            else {
+                return Vec::new();
+            };
+            let output = clean(u.output.as_deref().unwrap_or_default());
+            one(MainEvent::ToolEnd {
+                call_id,
+                ok,
+                output: (!output.is_empty()).then_some(output),
+            })
+        }
+        MainEventBody::TurnDone(d) => {
+            let error = clean(d.error.as_deref().unwrap_or_default());
             one(MainEvent::TurnDone {
-                ok: p
-                    .get("ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(error.is_empty()),
-                stop_reason: line_of(p, "stop_reason"),
+                ok: d.ok.unwrap_or(error.is_empty()),
+                stop_reason: clean_line(d.stop_reason.as_deref().unwrap_or_default()),
                 error: (!error.is_empty()).then_some(error),
             })
         }
-        "approval_request" => parse_approval(p)
-            .map(MainEvent::ApprovalRequest)
-            .into_iter()
-            .collect(),
-        "approval_resolved" => one(MainEvent::ApprovalResolved {
-            req_id: line_of(p, "req_id"),
-            allowed: p.get("allowed").and_then(Value::as_bool).unwrap_or(false),
-            by: line_of(p, "by"),
-        }),
-        "provision_card" | "provision" => {
-            let card = p.get("card").unwrap_or(p);
-            let tags = card
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|tags| {
-                    tags.iter()
-                        .filter_map(Value::as_str)
-                        .map(strip_controls)
-                        .collect()
-                })
-                .unwrap_or_default();
-            one(MainEvent::Provision(ProvisionCard {
-                id: line_of(card, "id"),
-                name: line_of(card, "name"),
-                profile: line_of(card, "profile"),
-                tags,
-                origin: line_of(card, "origin"),
-                status: line_of(card, "status"),
+        MainEventBody::ApprovalRequest(a) => {
+            let req_id = clean_line(&a.req_id);
+            if req_id.is_empty() {
+                return Vec::new();
+            }
+            one(MainEvent::ApprovalRequest(MainApproval {
+                req_id,
+                tool: clean_line(&a.tool),
+                summary: clean(&a.summary),
+                required_level: clean_line(&a.required_level),
             }))
         }
-        "status" | "tool" => {
-            let text = text_of(p, "text");
+        MainEventBody::ApprovalResolved(a) => one(MainEvent::ApprovalResolved {
+            req_id: clean_line(&a.req_id),
+            allowed: a.allowed,
+            by: clean_line(&a.by),
+        }),
+        MainEventBody::ProvisionCard(card) => one(MainEvent::Provision(ProvisionCard {
+            id: clean_line(&card.id),
+            name: clean_line(&card.name),
+            profile: clean_line(card.profile().unwrap_or_default()),
+            tags: card.tags().iter().map(|t| clean(t)).collect(),
+            origin: clean_line(&card.origin),
+            status: "pending".to_owned(),
+        })),
+        MainEventBody::Status(t) => {
+            let text = clean(&t.text);
             if text.is_empty() {
                 Vec::new()
             } else {
                 one(MainEvent::Notice(text))
             }
         }
-        "blocked" => one(MainEvent::Notice(format!(
+        MainEventBody::Blocked(b) => one(MainEvent::Notice(format!(
             "blocked: {}",
-            line_of(p, "title")
+            clean_line(&b.title)
         ))),
-        "error" => one(MainEvent::Error(text_of(p, "text"))),
-        "reset" => one(MainEvent::Reset),
+        MainEventBody::Error(t) => one(MainEvent::Error(clean(&t.text))),
+        MainEventBody::Reset(_) => one(MainEvent::Reset),
+        // `Tool` and every other typed kind (hub-native, fleet) have no client view yet;
+        // `Unknown` covers new kinds and payloads that did not decode.
         _ => Vec::new(),
     }
 }
@@ -550,5 +571,423 @@ mod tests {
         let pending = pending_approvals(&attach);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].req_id, "apr_1");
+    }
+
+    // ---- S10 freeze tests: pin today's decoder behaviour on real `main/event` frames. ----
+
+    /// The wire frame `{id, ts_ms, kind, payload}` exactly as the server sends it.
+    fn frame(kind: &str, payload: Value) -> Value {
+        json!({"id": 7, "ts_ms": 1000, "kind": kind, "payload": payload})
+    }
+
+    /// An AdminAgent-forwarded frame: the payload repeats the frame kind as `"kind"`.
+    fn fwd(kind: &str, mut payload: Value) -> Value {
+        payload["kind"] = json!(kind);
+        frame(kind, payload)
+    }
+
+    #[test]
+    fn frame_agent_kinds_decode() {
+        let one = |kind: &str, payload: Value| parse_main_event(&fwd(kind, payload));
+        assert_eq!(
+            one("user", json!({"text": "hi"})),
+            [MainEvent::User("hi".into())]
+        );
+        assert_eq!(
+            one("turn_start", json!({"backend": "claude"})),
+            [MainEvent::TurnStart]
+        );
+        assert_eq!(
+            one("agent", json!({"text": "hello"})),
+            [MainEvent::Text("hello".into())]
+        );
+        assert_eq!(
+            one("thought", json!({"text": "hmm"})),
+            [MainEvent::Thought("hmm".into())]
+        );
+        // tool_call: in_progress -> start only; completed -> start + end.
+        assert_eq!(
+            one(
+                "tool_call",
+                json!({"id": "c1", "title": "ls", "status": "in_progress"})
+            ),
+            [MainEvent::ToolStart {
+                call_id: "c1".into(),
+                title: "ls".into()
+            }]
+        );
+        assert_eq!(
+            one(
+                "tool_call",
+                json!({"id": "c1", "title": "ls", "status": "completed"})
+            ),
+            [
+                MainEvent::ToolStart {
+                    call_id: "c1".into(),
+                    title: "ls".into()
+                },
+                MainEvent::ToolEnd {
+                    call_id: "c1".into(),
+                    ok: true,
+                    output: None
+                }
+            ]
+        );
+        // tool_update never emits a start.
+        assert_eq!(
+            one(
+                "tool_update",
+                json!({"id": "c1", "status": "completed", "output": "done"})
+            ),
+            [MainEvent::ToolEnd {
+                call_id: "c1".into(),
+                ok: true,
+                output: Some("done".into())
+            }]
+        );
+        assert_eq!(
+            one(
+                "tool_update",
+                json!({"id": "c1", "status": "completed", "output": null})
+            ),
+            [MainEvent::ToolEnd {
+                call_id: "c1".into(),
+                ok: true,
+                output: None
+            }]
+        );
+        assert_eq!(
+            one("tool_update", json!({"id": "c1", "status": "failed"})),
+            [MainEvent::ToolEnd {
+                call_id: "c1".into(),
+                ok: false,
+                output: None
+            }]
+        );
+        assert!(one("tool_update", json!({"id": "c1", "status": "in_progress"})).is_empty());
+        assert_eq!(
+            one(
+                "turn_done",
+                json!({"ok": true, "stop_reason": "end_turn", "error": null})
+            ),
+            [MainEvent::TurnDone {
+                ok: true,
+                stop_reason: "end_turn".into(),
+                error: None
+            }]
+        );
+        assert_eq!(
+            one("turn_done", json!({"ok": false, "error": "boom"})),
+            [MainEvent::TurnDone {
+                ok: false,
+                stop_reason: String::new(),
+                error: Some("boom".into())
+            }]
+        );
+        // The raw approval `args` are not carried into `MainApproval`.
+        assert_eq!(
+            one(
+                "approval_request",
+                json!({"req_id": "apr_1", "tool": "fleet", "summary": "run x",
+                       "args": {"cmd": "rm -rf /tmp/x"}, "required_level": "operator"})
+            ),
+            [MainEvent::ApprovalRequest(MainApproval {
+                req_id: "apr_1".into(),
+                tool: "fleet".into(),
+                summary: "run x".into(),
+                required_level: "operator".into()
+            })]
+        );
+        assert_eq!(
+            one(
+                "approval_resolved",
+                json!({"req_id": "apr_1", "allowed": true, "by": "alice", "source": "web"})
+            ),
+            [MainEvent::ApprovalResolved {
+                req_id: "apr_1".into(),
+                allowed: true,
+                by: "alice".into()
+            }]
+        );
+        assert_eq!(
+            one("status", json!({"text": "compacting"})),
+            [MainEvent::Notice("compacting".into())]
+        );
+        // `tool` carries name/summary/is_error, no `text` -> nothing today.
+        assert!(
+            one(
+                "tool",
+                json!({"name": "ls", "summary": "s", "is_error": false})
+            )
+            .is_empty()
+        );
+        // `blocked.reason` is dropped; only the title is shown.
+        assert_eq!(
+            one("blocked", json!({"title": "rm", "reason": "policy"})),
+            [MainEvent::Notice("blocked: rm".into())]
+        );
+        assert_eq!(
+            one("error", json!({"text": "bad"})),
+            [MainEvent::Error("bad".into())]
+        );
+        assert_eq!(one("reset", json!({})), [MainEvent::Reset]);
+        assert!(one("config_updated", json!({"status": {"model": "m"}})).is_empty());
+    }
+
+    #[test]
+    fn frame_hub_native_and_fleet_kinds_are_ignored_today() {
+        // Hub-native payloads carry no `kind`; fleet-forwarded ones carry `type`. They decode
+        // (typed) but have no client view yet. `provision_card` has its own test.
+        let cases = [
+            ("mode_changed", json!({"approval_mode": "auto"})),
+            (
+                "compacted",
+                json!({"turns": 3, "chars": 100, "reason": "stale", "idle_secs": 9}),
+            ),
+            (
+                "queue_updated",
+                json!({"queued": 1, "items": [{"text": "x"}]}),
+            ),
+            (
+                "ask_human",
+                json!({"ask": {"ask_id": "a1", "question": "q?", "options": ["y", "n"],
+                               "expires_at": 1}}),
+            ),
+            (
+                "ask_human",
+                json!({"handoff_id": "h1", "ask": {"ask_id": "a1", "question": "q?",
+                                                   "options": [], "expires_at": 1}}),
+            ),
+            ("ask_resolved", json!({"ask_id": "a1"})),
+            ("handoff_note", json!({"id": "h1", "text": "t"})),
+            (
+                "handoff_progress",
+                json!({"id": "h1", "phase": "plan", "summary": "s"}),
+            ),
+            (
+                "handoff_progress",
+                json!({"id": "h1", "event": "tool_call", "title": "t"}),
+            ),
+            (
+                "handoff_done",
+                json!({"id": "h1", "state": "done", "outcome": {"ok": true}}),
+            ),
+            ("handoff_error", json!({"id": "h1", "error": "e"})),
+            (
+                "provision_resolved",
+                json!({"type": "provision_resolved", "id": "pr_1", "approved": true,
+                       "by": "alice", "source": "web"}),
+            ),
+            (
+                "worker_approval",
+                json!({"type": "worker_approval_requested", "approval_id": "ap-1",
+                       "worker_id": "w1", "task_id": null, "owner": "alice", "title": "t",
+                       "created_ms": 1}),
+            ),
+            (
+                "worker_approval_resolved",
+                json!({"type": "worker_approval_resolved", "approval_id": "ap-1",
+                       "worker_id": "w1", "allowed": true, "by": "alice", "source": "web"}),
+            ),
+        ];
+        for (kind, payload) in cases {
+            assert!(
+                parse_main_event(&frame(kind, payload)).is_empty(),
+                "{kind} must decode to nothing today"
+            );
+        }
+    }
+
+    #[test]
+    fn fleet_forwarded_provision_card_decodes_from_request() {
+        // S10 §7: dispatched on the frame kind; profile/tags live in `request`.
+        let card = json!({"type": "provision_requested", "id": "pr_1", "name": "w\u{1b}1\n",
+            "request": {"kind": "worker", "profile": "restri\u{1b}cted", "tags": ["a", "b\n", 3]},
+            "origin": "main", "note": "n", "params_hash": "h", "expires_at": 1});
+        assert_eq!(
+            parse_main_event(&frame("provision_card", card)),
+            [MainEvent::Provision(ProvisionCard {
+                id: "pr_1".into(),
+                name: "w1 ".into(),
+                profile: "restricted".into(),
+                tags: vec!["a".into(), "b\n".into()],
+                origin: "main".into(),
+                status: "pending".into(),
+            })]
+        );
+        // No request: empty profile/tags, still pending.
+        assert_eq!(
+            parse_main_event(&frame("provision_card", json!({"id": "pr_2"}))),
+            [MainEvent::Provision(ProvisionCard {
+                id: "pr_2".into(),
+                name: String::new(),
+                profile: String::new(),
+                tags: Vec::new(),
+                origin: String::new(),
+                status: "pending".into(),
+            })]
+        );
+        // The old `provision` kind / nested `card` alias is gone.
+        assert!(parse_main_event(&json!({"kind": "provision", "card": {"id": "x"}})).is_empty());
+    }
+
+    #[test]
+    fn frame_kind_takes_precedence_over_payload_kind() {
+        // Frame kind wins over a conflicting payload kind.
+        assert_eq!(
+            parse_main_event(&json!({"kind": "agent", "payload": {"kind": "error", "text": "x"}})),
+            [MainEvent::Text("x".into())]
+        );
+        // Unknown frame kind is ignored even if the payload kind is known.
+        assert!(
+            parse_main_event(
+                &json!({"kind": "brand_new", "payload": {"kind": "agent", "text": "x"}})
+            )
+            .is_empty()
+        );
+        // No frame kind (or an empty one): fall back to the payload kind.
+        assert_eq!(
+            parse_main_event(&json!({"payload": {"kind": "error", "text": "e"}})),
+            [MainEvent::Error("e".into())]
+        );
+        assert_eq!(
+            parse_main_event(&json!({"kind": "", "payload": {"kind": "reset"}})),
+            [MainEvent::Reset]
+        );
+    }
+
+    #[test]
+    fn unknown_kinds_and_undecodable_payloads_are_ignored() {
+        assert!(parse_main_event(&frame("brand_new_kind", json!({"x": 1}))).is_empty());
+        assert!(parse_main_event(&frame("brand_new_kind", json!(null))).is_empty());
+        assert!(parse_main_event(&frame("", json!({}))).is_empty());
+        // Known kind, payload not an object -> `Unknown` -> ignored, no panic.
+        assert!(parse_main_event(&frame("agent", json!([1, 2]))).is_empty());
+        assert!(parse_main_event(&frame("provision_card", json!("nope"))).is_empty());
+        assert!(parse_main_event(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn history_entries_decode_to_nothing() {
+        let result = json!({"entries": [
+            {"kind": "turn", "role": "user", "text": "hi", "model": null, "ts_secs": 1},
+            {"kind": "tool", "name": "x", "summary": "s", "is_error": false, "ts_secs": 1},
+            {"kind": "meta", "session_id": "s", "backend": "b", "agent_name": "a", "cwd": "/",
+             "model": null, "created_at_secs": 1}
+        ]});
+        assert!(history_events(&result).is_empty());
+    }
+
+    #[test]
+    fn unknown_fields_and_kinds_are_tolerated() {
+        assert_eq!(
+            parse_main_event(&fwd(
+                "agent",
+                json!({"text": "x", "extra": [1, 2], "n": null})
+            )),
+            [MainEvent::Text("x".into())]
+        );
+        assert!(parse_main_event(&fwd("brand_new_kind", json!({"text": "x"}))).is_empty());
+        // The frame kind alone is enough now (payload `kind` is only a fallback).
+        assert_eq!(
+            parse_main_event(&frame("agent", json!({"text": "x"}))),
+            [MainEvent::Text("x".into())]
+        );
+        // `text_of` stringifies non-string values; a missing text becomes "".
+        assert_eq!(
+            parse_main_event(&fwd("agent", json!({"text": 5}))),
+            [MainEvent::Text("5".into())]
+        );
+        assert_eq!(
+            parse_main_event(&fwd("agent", json!({"text": true}))),
+            [MainEvent::Text("true".into())]
+        );
+        assert_eq!(
+            parse_main_event(&fwd("agent", json!({"text": {"a": 1}}))),
+            [MainEvent::Text("{\"a\":1}".into())]
+        );
+        assert_eq!(
+            parse_main_event(&fwd("agent", json!({}))),
+            [MainEvent::Text(String::new())]
+        );
+        // Wrong-typed bools fall back: `ok` -> "no error", `allowed` -> false.
+        assert_eq!(
+            parse_main_event(&fwd("turn_done", json!({"ok": "yes"}))),
+            [MainEvent::TurnDone {
+                ok: true,
+                stop_reason: String::new(),
+                error: None
+            }]
+        );
+        assert_eq!(
+            parse_main_event(&fwd("turn_done", json!({"error": "e"}))),
+            [MainEvent::TurnDone {
+                ok: false,
+                stop_reason: String::new(),
+                error: Some("e".into())
+            }]
+        );
+        assert_eq!(
+            parse_main_event(&fwd(
+                "approval_resolved",
+                json!({"req_id": "a", "allowed": "yes"})
+            )),
+            [MainEvent::ApprovalResolved {
+                req_id: "a".into(),
+                allowed: false,
+                by: String::new()
+            }]
+        );
+        // Missing ids drop the event.
+        assert!(parse_main_event(&fwd("tool_call", json!({"title": "ls"}))).is_empty());
+        assert!(parse_main_event(&fwd("approval_request", json!({"tool": "t"}))).is_empty());
+    }
+
+    #[test]
+    fn control_characters_stripped_in_all_text_fields() {
+        // Single-line fields: controls dropped, `\n`/`\t` flattened to spaces.
+        assert_eq!(
+            parse_main_event(&fwd(
+                "tool_call",
+                json!({"id": "c\n1", "title": "a\u{1b}[2Jb\nc\td\u{7f}", "status": "x"})
+            )),
+            [MainEvent::ToolStart {
+                call_id: "c 1".into(),
+                title: "a[2Jb c d".into()
+            }]
+        );
+        // Multi-line fields (approval summary, tool output, agent text) keep `\n` and `\t`.
+        assert_eq!(
+            parse_main_event(&fwd(
+                "approval_request",
+                json!({"req_id": "r\u{0}1", "tool": "fl\u{1b}eet",
+                       "summary": "x\u{7}y\nz\u{85}w\t", "required_level": "op\u{8}"})
+            )),
+            [MainEvent::ApprovalRequest(MainApproval {
+                req_id: "r1".into(),
+                tool: "fleet".into(),
+                summary: "xy\nzw\t".into(),
+                required_level: "op".into()
+            })]
+        );
+        assert_eq!(
+            parse_main_event(&fwd(
+                "tool_update",
+                json!({"id": "c1", "status": "ok", "output": "o\u{1b}k\nline"})
+            )),
+            [MainEvent::ToolEnd {
+                call_id: "c1".into(),
+                ok: true,
+                output: Some("ok\nline".into())
+            }]
+        );
+        assert_eq!(
+            parse_main_event(&fwd("error", json!({"text": "e\u{1b}[0m\r\nx"}))),
+            [MainEvent::Error("e[0m\nx".into())]
+        );
+        assert_eq!(
+            parse_main_event(&fwd("blocked", json!({"title": "t\u{1b}\nu"}))),
+            [MainEvent::Notice("blocked: t u".into())]
+        );
     }
 }
