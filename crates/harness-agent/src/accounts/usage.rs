@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use harness_core::error::{FetchFailure, FetchOutcome, SkipReason};
+use harness_core::fleet::redact::redact_secrets;
 use harness_core::sync::lock_or_recover;
 use serde::{Deserialize, Serialize};
 
@@ -1511,8 +1512,12 @@ pub async fn probe_account_health(store: &AccountStore) -> Vec<AccountHealth> {
 /// Refreshes the credentials of enabled accounts that have been idle for `idle_secs`, using the
 /// zero-token `isolation::check` (`claude auth status` / `agy usage`). An account counts as active
 /// when it has a usage bucket or a refresh more recent than the window. Returns how many checks
-/// completed successfully. Never sends a prompt, and an unreadable store yields zero.
+/// completed successfully. Never sends a prompt, and an unreadable store yields zero. Never
+/// spawns host processes under `cfg!(test)`.
 pub async fn refresh_idle_accounts(store: &AccountStore, idle_secs: u64) -> usize {
+    if cfg!(test) {
+        return 0;
+    }
     let Ok(accounts) = store.list() else {
         return 0;
     };
@@ -1704,6 +1709,12 @@ pub fn parse_agy_usage_tsv(raw: &str) -> Vec<QuotaBucket> {
     }
     rows.sort_by_key(|(idx, rank, _)| (*idx, *rank));
     rows.into_iter().map(|(_, _, bucket)| bucket).collect()
+}
+
+/// Formats an AGY usage fetch failure for `AccountUsage.native`, redacting any secrets embedded
+/// in the error chain.
+pub(super) fn format_agy_unavailable_native(err: &anyhow::Error) -> String {
+    redact_secrets(&format!("unavailable: {err:#}"))
 }
 
 fn shorten_agy_group(name: &str) -> String {

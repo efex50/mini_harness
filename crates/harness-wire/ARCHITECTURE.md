@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # harness-wire crate architecture
 
 `harness-wire` holds the **public wire DTOs** that the server emits over its bearer Admin HTTP API (`GET /api/tokens`, `POST /api/tokens`, `GET /api/events`) and controller RPC (`main/event`) and that Rust consumers (`client::admin_http`, `client::main_client`, the Neovim bridge) decode. One Rust type is the single source of truth for each public JSON shape, so adding a public field is one edit instead of a server struct plus a hand-copied client struct (the old client `AdminToken` silently dropped `effective_status` / `expiring_soon`, and the old `main_client` failed to decode fleet-forwarded `provision_card` frames).
@@ -16,7 +16,7 @@
 ## Compatibility rules
 
 - Fields added after the first release carry `#[serde(default)]`; optional-and-omittable fields use `skip_serializing_if`. Unknown JSON fields are ignored (no `deny_unknown_fields`) so an older client decodes a newer server's output.
-- Enums use `snake_case` and are strict on decode: an unknown role/status/source/level is a decode error (pinned by a fixture). Adding a variant is a wire-compatible change for the server only after clients have been updated.
+- Enums use `snake_case`: `Role`, `TokenStatus`, and `AdminLevel` stay strict on decode because the server deserializes them in API inputs/persisted records (pinned by fixtures), whereas `TokenSource` includes `#[serde(other)] Unknown` for forward-compatible client `TokenView` decoding. Adding a strict variant is wire-compatible for the server only after clients have been updated.
 - `TokenView::effective_status` is a free-form string (`active`/`frozen`/`revoked`/`expired`/`exhausted`); do not map it onto `TokenStatus`. It is empty when the server is too old to send it.
 - `crates/harness-wire/tests/token_fixtures.rs` holds hand-written JSON fixtures (managed, CLI, all-optionals, legacy/older-server, absent vs `null`, enum spellings) and `crates/harness-wire/tests/main_event_fixtures.rs` holds frozen producer fixtures for all 28 Main event kinds plus fallback cases. They are the independent oracles: change them deliberately, never regenerate them from the types.
 - **Main events (`main_events`):** `MainEventBody::from_parts` never fails: an unknown kind, or a known kind whose payload is not an object / fails field decoding, becomes `MainEventBody::Unknown` carrying the raw payload unchanged. Structs use `#[serde(default)]`, lenient text/bool decoders, and no `deny_unknown_fields` (so re-encoding a known kind drops unknown fields; only `Unknown` re-encodes byte-for-byte). Frame `kind` is authoritative; `to_payload` re-inserts the inner tag (`"kind"` for forwarded AdminAgent events, `"type"` for fleet-forwarded events, none for hub-native events).

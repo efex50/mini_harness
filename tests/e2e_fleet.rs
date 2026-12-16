@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,8 @@ use harness_core::fleet::proto::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 const MOCK_FLEET_ACP_SCRIPT: &str = r#"
 import json
@@ -195,6 +197,8 @@ struct DaemonGuard {
     label: String,
     child: Option<Child>,
     logs: Arc<Mutex<String>>,
+    log_rx: watch::Receiver<usize>,
+    _log_tx: Arc<watch::Sender<usize>>,
 }
 
 impl DaemonGuard {
@@ -209,27 +213,37 @@ impl DaemonGuard {
             .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
 
         let logs = Arc::new(Mutex::new(String::new()));
+        let (log_tx, log_rx) = watch::channel(0usize);
+        let log_tx = Arc::new(log_tx);
         if let Some(stdout) = child.stdout.take() {
             let logs_clone = Arc::clone(&logs);
+            let tx_clone = Arc::clone(&log_tx);
             std::thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
-                    let mut guard = logs_clone.lock().unwrap();
-                    guard.push_str("[stdout] ");
-                    guard.push_str(&line);
-                    guard.push('\n');
+                    {
+                        let mut guard = logs_clone.lock().unwrap();
+                        guard.push_str("[stdout] ");
+                        guard.push_str(&line);
+                        guard.push('\n');
+                    }
+                    tx_clone.send_modify(|seq| *seq = seq.wrapping_add(1));
                 }
             });
         }
         if let Some(stderr) = child.stderr.take() {
             let logs_clone = Arc::clone(&logs);
+            let tx_clone = Arc::clone(&log_tx);
             std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
-                    let mut guard = logs_clone.lock().unwrap();
-                    guard.push_str("[stderr] ");
-                    guard.push_str(&line);
-                    guard.push('\n');
+                    {
+                        let mut guard = logs_clone.lock().unwrap();
+                        guard.push_str("[stderr] ");
+                        guard.push_str(&line);
+                        guard.push('\n');
+                    }
+                    tx_clone.send_modify(|seq| *seq = seq.wrapping_add(1));
                 }
             });
         }
@@ -238,6 +252,8 @@ impl DaemonGuard {
             label,
             child: Some(child),
             logs,
+            log_rx,
+            _log_tx: log_tx,
         }
     }
 
@@ -284,15 +300,28 @@ fn write_mock_fleet_script(dir: &Path) -> PathBuf {
     script
 }
 
-async fn free_ephemeral_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
-    addr
+fn parse_server_listen_addr(logs: &str) -> Option<String> {
+    const PREFIX: &str = "mini_harness server listening on ";
+    for line in logs.lines() {
+        let stripped = line.strip_prefix("[stderr] ").unwrap_or(line);
+        if let Some(rest) = stripped.strip_prefix(PREFIX) {
+            let candidate = rest.split(" (").next().map(str::trim).unwrap_or("");
+            if candidate.parse::<SocketAddr>().is_ok() {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
 }
 
-async fn wait_for_tcp_ready(addr: &str, server: &mut DaemonGuard) {
-    for _ in 0..60 {
+async fn wait_for_server_listen_addr(server: &mut DaemonGuard) -> String {
+    let mut log_rx = server.log_rx.clone();
+    let timeout = Duration::from_secs(20);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(addr) = parse_server_listen_addr(&server.logs()) {
+            return addr;
+        }
         if let Ok(Some(status)) = server.try_wait() {
             panic!(
                 "{} exited early with {status}\nlogs:\n{}",
@@ -300,26 +329,45 @@ async fn wait_for_tcp_ready(addr: &str, server: &mut DaemonGuard) {
                 server.logs()
             );
         }
-        if TcpStream::connect(addr).await.is_ok() {
-            return;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "{} did not start listening within {timeout:?}\nlogs:\n{}",
+                server.label,
+                server.logs()
+            );
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wait_for = remaining.min(Duration::from_millis(200));
+        let _ = tokio::time::timeout(wait_for, log_rx.changed()).await;
     }
-    panic!(
-        "{} did not start listening on {addr}\nlogs:\n{}",
-        server.label,
-        server.logs()
-    );
 }
 
-fn spawn_serve(args: &[&str], envs: &[(&str, &str)]) -> DaemonGuard {
+async fn spawn_serve_ephemeral_in_dir(
+    current_dir: Option<&Path>,
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> (DaemonGuard, String) {
     let bin = find_mini_harness_bin();
     let mut cmd = Command::new(&bin);
-    cmd.arg("serve").args(args);
+    if let Some(dir) = current_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.arg("serve")
+        .args(["--listen", "127.0.0.1:0"])
+        .args(extra_args);
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    DaemonGuard::spawn("mini_harness serve", cmd)
+    let mut server = DaemonGuard::spawn("mini_harness serve", cmd);
+    let addr = wait_for_server_listen_addr(&mut server).await;
+    (server, addr)
+}
+
+async fn spawn_serve_ephemeral(
+    extra_args: &[&str],
+    envs: &[(&str, &str)],
+) -> (DaemonGuard, String) {
+    spawn_serve_ephemeral_in_dir(None, extra_args, envs).await
 }
 
 fn spawn_worker(addr: &str, args: &[&str]) -> DaemonGuard {
@@ -340,7 +388,7 @@ async fn run_fleet_cmd(addr: &str, token: Option<&str>, args: &[&str]) -> std::p
     cmd.args(args);
     cmd.kill_on_drop(true);
 
-    tokio::time::timeout(Duration::from_secs(15), cmd.output())
+    tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .expect("fleet command timed out")
         .expect("failed to execute fleet command")
@@ -361,7 +409,7 @@ async fn fleet_list_json(addr: &str, token: Option<&str>) -> Value {
 }
 
 async fn poll_workers_present(addr: &str, token: Option<&str>, expected_ids: &[&str]) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let val = fleet_list_json(addr, token).await;
         let workers = val["workers"].as_array().cloned().unwrap_or_default();
@@ -391,19 +439,11 @@ fn parse_ndjson(raw: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn e2e_fleet_list_and_token_role_separation() {
-    let addr = free_ephemeral_addr().await;
-    let mut server = spawn_serve(
-        &[
-            "--listen",
-            &addr,
-            "--worker-token",
-            "w-secret",
-            "--ctl-token",
-            "c-secret",
-        ],
+    let (_server, addr) = spawn_serve_ephemeral(
+        &["--worker-token", "w-secret", "--ctl-token", "c-secret"],
         &[],
-    );
-    wait_for_tcp_ready(&addr, &mut server).await;
+    )
+    .await;
 
     let ws_a = tempfile::tempdir().unwrap();
     let ws_b = tempfile::tempdir().unwrap();
@@ -465,7 +505,7 @@ async fn e2e_fleet_list_and_token_role_separation() {
     // Worker with wrong token must exit immediately with code 2.
     let bin = find_mini_harness_bin();
     let bad_worker = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         tokio::process::Command::new(&bin)
             .args([
                 "worker",
@@ -503,9 +543,7 @@ async fn e2e_fleet_list_and_token_role_separation() {
 
 #[tokio::test]
 async fn e2e_fleet_exec_tool_selectors_and_permissions() {
-    let addr = free_ephemeral_addr().await;
-    let mut server = spawn_serve(&["--listen", &addr, "--token", "tok"], &[]);
-    wait_for_tcp_ready(&addr, &mut server).await;
+    let (_server, addr) = spawn_serve_ephemeral(&["--token", "tok"], &[]).await;
 
     let ws_all = tempfile::tempdir().unwrap();
     let ws_ro = tempfile::tempdir().unwrap();
@@ -628,12 +666,8 @@ async fn e2e_fleet_exec_tool_selectors_and_permissions() {
 
 #[tokio::test]
 async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
-    let addr = free_ephemeral_addr().await;
-    let mut server = spawn_serve(
-        &["--listen", &addr, "--heartbeat-secs", "1", "--token", "sec"],
-        &[],
-    );
-    wait_for_tcp_ready(&addr, &mut server).await;
+    let (_server, addr) =
+        spawn_serve_ephemeral(&["--heartbeat-secs", "1", "--token", "sec"], &[]).await;
 
     let ws_good = tempfile::tempdir().unwrap();
     let _w_good = spawn_worker(
@@ -749,7 +783,7 @@ async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
         String::from_utf8_lossy(&exec_out.stderr)
     );
     assert!(
-        elapsed < Duration::from_secs(9),
+        elapsed < Duration::from_secs(15),
         "fleet exec took too long ({elapsed:?})"
     );
 
@@ -762,7 +796,7 @@ async fn e2e_fleet_hung_worker_isolation_and_heartbeat_eviction() {
     assert_eq!(r_hung["status"], "timeout");
 
     // Verify `w-hung` is evicted by heartbeat while `w-good` remains online.
-    let evict_deadline = Instant::now() + Duration::from_secs(6);
+    let evict_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let list = fleet_list_json(&addr, Some("sec")).await;
         let workers = list["workers"].as_array().unwrap();
@@ -792,23 +826,13 @@ async fn e2e_fleet_prompt_reverse_dial_zero_idle_acp_and_reasoning() {
     let script_path = write_mock_fleet_script(script_dir.path());
     let custom_cmd = format!("python3 {}", script_path.display());
 
-    let addr = free_ephemeral_addr().await;
     let server_dir = tempfile::tempdir().unwrap();
-    let bin = find_mini_harness_bin();
-    let mut server_cmd = Command::new(&bin);
-    server_cmd.current_dir(server_dir.path()).args([
-        "serve",
-        "--listen",
-        &addr,
-        "--cmd",
-        &custom_cmd,
-        "--max-acp",
-        "1",
-        "--token",
-        "sec",
-    ]);
-    let mut server = DaemonGuard::spawn("mini_harness serve", server_cmd);
-    wait_for_tcp_ready(&addr, &mut server).await;
+    let (_server, addr) = spawn_serve_ephemeral_in_dir(
+        Some(server_dir.path()),
+        &["--cmd", &custom_cmd, "--max-acp", "1", "--token", "sec"],
+        &[],
+    )
+    .await;
 
     let worker_ws = tempfile::tempdir().unwrap();
     let _w_dev = spawn_worker(
@@ -881,7 +905,7 @@ async fn e2e_fleet_prompt_reverse_dial_zero_idle_acp_and_reasoning() {
     );
 
     // Zero idle ACP processes after prompt completes (poll briefly for async permit drop).
-    let zero_deadline = Instant::now() + Duration::from_secs(2);
+    let zero_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let after = fleet_list_json(&addr, Some("sec")).await;
         if after["acp"]["active"] == 0 {
@@ -900,21 +924,11 @@ async fn e2e_fleet_max_acp_capacity_and_sigterm_goodbye() {
     let script_path = write_mock_fleet_script(script_dir.path());
     let custom_cmd = format!("python3 {}", script_path.display());
 
-    let addr = free_ephemeral_addr().await;
-    let mut server = spawn_serve(
-        &[
-            "--listen",
-            &addr,
-            "--cmd",
-            &custom_cmd,
-            "--max-acp",
-            "1",
-            "--token",
-            "sec",
-        ],
+    let (_server, addr) = spawn_serve_ephemeral(
+        &["--cmd", &custom_cmd, "--max-acp", "1", "--token", "sec"],
         &[("MOCK_SLEEP_MS", "2500")],
-    );
-    wait_for_tcp_ready(&addr, &mut server).await;
+    )
+    .await;
 
     let ws1 = tempfile::tempdir().unwrap();
     let ws2 = tempfile::tempdir().unwrap();

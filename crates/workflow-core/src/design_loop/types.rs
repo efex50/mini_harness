@@ -404,7 +404,7 @@ pub struct VoteRecord {
     pub round: u32,
     pub rev_sha: String,
     pub verdict: Verdict,
-    /// This vote's `checked[]` covered at least 60% of the draft's top-level sections.
+    /// This vote's `checked[]` met the configured `min_coverage_pct` of top-level sections.
     pub substantive_pass: bool,
     pub reason: Option<String>,
 }

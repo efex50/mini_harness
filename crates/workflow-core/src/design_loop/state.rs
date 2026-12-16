@@ -11,8 +11,8 @@ use crate::{
     ProgressNote, ToolGrant, WorkflowCtx, WorkflowEvent, WorkflowStep, sha256_bytes, sha256_hex,
 };
 
-const DEFAULT_REVIEW_TOOL: &str = "design_review";
-const DEFAULT_EDIT_TOOL: &str = "design_edit";
+pub(super) const DEFAULT_REVIEW_TOOL: &str = "design_review";
+pub(super) const DEFAULT_EDIT_TOOL: &str = "design_edit";
 const DEFAULT_MIN_COVERAGE_PCT: u8 = 60;
 const ALL_DISPOSITION_ACTIONS: [DispositionAction; 3] = [
     DispositionAction::Accepted,
@@ -57,23 +57,18 @@ impl Default for DesignPromptConfig {
     }
 }
 
+pub(super) fn effective_label<'a>(label: &'a str, default: &'static str) -> &'a str {
+    let trimmed = label.trim();
+    if trimmed.is_empty() { default } else { trimmed }
+}
+
 impl DesignPromptConfig {
-    fn effective_review_tool(&self) -> &str {
-        let trimmed = self.review_tool.trim();
-        if trimmed.is_empty() {
-            DEFAULT_REVIEW_TOOL
-        } else {
-            trimmed
-        }
+    pub(super) fn effective_review_tool(&self) -> &str {
+        effective_label(&self.review_tool, DEFAULT_REVIEW_TOOL)
     }
 
-    fn effective_edit_tool(&self) -> &str {
-        let trimmed = self.edit_tool.trim();
-        if trimmed.is_empty() {
-            DEFAULT_EDIT_TOOL
-        } else {
-            trimmed
-        }
+    pub(super) fn effective_edit_tool(&self) -> &str {
+        effective_label(&self.edit_tool, DEFAULT_EDIT_TOOL)
     }
 }
 
@@ -1111,7 +1106,7 @@ impl DesignLoopState {
                     }
                     p.effective_target = Some(effective_target);
                 }
-                match review_from(&payload, &text_tail)
+                match review_from(&payload, &text_tail, &self.prompt_config)
                     .and_then(|r| self.check_review(&id, call_id, &r).map(|()| r))
                 {
                     Ok(review) => {
@@ -1119,7 +1114,11 @@ impl DesignLoopState {
                             round: self.round,
                             rev_sha: self.current_sha.clone(),
                             verdict: review.verdict,
-                            substantive_pass: substantive(&self.draft, &review.checked),
+                            substantive_pass: substantive(
+                                &self.draft,
+                                &review.checked,
+                                self.prompt_config.min_coverage_pct,
+                            ),
                             reason: None,
                         };
                         self.apply_review(steps, &id, &review);
@@ -1294,7 +1293,8 @@ impl DesignLoopState {
             } => {
                 self.budget.charge(&usage);
                 self.warn_budget(steps);
-                match edit_from(&payload, &text_tail).and_then(|e| self.check_edit(&e).map(|()| e))
+                match edit_from(&payload, &text_tail, &self.prompt_config)
+                    .and_then(|e| self.check_edit(&e).map(|()| e))
                 {
                     Ok(edit) => {
                         self.chair_state.error = None;

@@ -132,11 +132,20 @@ impl fmt::Display for TokenStatus {
     }
 }
 
+/// Origin of a token shown in [`TokenView`].
+///
+/// Carries `#[serde(other)] Unknown` for forward-compatible client decoding: `TokenSource` is
+/// constructed in memory by the server and only deserialized by clients inside [`TokenView`],
+/// whereas [`Role`], [`AdminLevel`], and [`TokenStatus`] stay strict because the server
+/// deserializes them in API inputs / persisted token records (and [`AdminLevel`] carries RBAC
+/// ordering).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenSource {
     Managed,
     Cli,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Restricts what a ctl token may do. Empty lists mean "no restriction" on that axis.

@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # harness-core architecture
 
 `harness-core` supplies the shared wire types and local mechanics used by the
@@ -17,7 +17,7 @@ installation to the application.
 | Transport | `proxy_proto` restores the effective peer behind an explicitly trusted proxy. `tls` wraps caller-owned TCP streams and exposes `TlsAcceptor`/`TlsConnector` aliases. `rpc` multiplexes requests, responses and notifications over newline-delimited JSON and provides JSON-RPC envelope builders (`rpc_result`, `rpc_error`, `BridgeToolCall`). `httpc` is a small HTTP/1.1 client over TCP or rustls. |
 | Local policy | `policy` validates file and action rules and verifies signed policy updates. `lease` grants narrowly scoped, time-limited capabilities and maintains the worker audit chain. `net_policy` defines session grants and network, Podman and Git ceilings. |
 | Workspace tools | `tools` defines the `Guarded`/`ApprovalPolicy`/`Gate` tool contract and `WorkspaceToolDescriptor` inventory (`ls`, `read`, `edit`, `shell`, `search`) plus `RemoteSpec` projections under a shared guard. Optional container, browser and web functions are composed by callers. [Tool internals](src/tools/ARCH.md) |
-| Local state | `kvkk` defines transparency defaults and retention for the worker's access log. `paths` resolves config/data paths (`resolve_app_dir` for settings, REPL history, tokens and identity) and recognizes protected state. `private_file` provides shared 0700 directory creation and 0600 exclusive temp/sync/rename (`RenameMode`, `WriteStage`). `update` verifies manifests and fetched binaries. `inbox` is a bounded FIFO message queue (`Queued`/`Steer`) with source authorization, `<data>` wrapping, redacted previews and atomic owner-only snapshots. |
+| Local state | `kvkk` defines transparency defaults and retention for the worker's access log. `paths` resolves config/data paths (`resolve_app_dir` for settings, REPL history, tokens and identity) and recognizes protected state. `private_file` provides shared 0700 directory creation and 0600 exclusive temp/sync/rename (`RenameMode`, `WriteStage`). `update` verifies manifests and fetched binaries. `inbox` is a bounded FIFO message queue (`Queued`/`Steer`) with source authorization, `<data>` wrapping with case-insensitive `</data` escaping, redacted previews and atomic owner-only snapshots. |
 | Support | `cast` provides bounded asciicast v2 I/O. `inventory_detail` bounds inventory and hashes its stable fields. `console`, `error`, `mcp_ident`, `permission` and `sync` share diagnostic, tool naming, approval and lock handling conventions. |
 
 See [API.md](API.md) for signatures, wire payloads, schemas and limits.

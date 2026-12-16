@@ -67,6 +67,27 @@ function M.chip_at(p, row, column)
   return nil
 end
 
+local function format_backend_switch_hint(backends)
+  local names = {}
+  if type(backends) == 'table' then
+    for _, item in ipairs(backends) do
+      local name
+      if type(item) == 'string' then
+        name = item
+      elseif type(item) == 'table' then
+        name = item.value
+      end
+      if type(name) == 'string' and name ~= '' then
+        names[#names + 1] = name
+      end
+    end
+  end
+  if #names > 0 then
+    return '(<C-b> to switch: ' .. table.concat(names, ' / ') .. ')'
+  end
+  return '(<C-b> to switch)'
+end
+
 function M.format_reasoning_header(p)
   if not p or not p.reasoning_levels or #p.reasoning_levels == 0 then
     return nil
@@ -80,12 +101,12 @@ function M.format_reasoning_header(p)
     if item_backend and opts_backend and item_backend ~= opts_backend then
       lines[#lines + 1] = ('Backend:     %s  (switches from %s)'):format(item_backend, opts_backend)
     elseif p.opts.on_switch_backend then
-      lines[#lines + 1] = ('Backend:     %s  (<C-b> to switch: agy / claude / opencode / codex)'):format(backend)
+      lines[#lines + 1] = ('Backend:     %s  %s'):format(backend, format_backend_switch_hint(p.opts.backends))
     else
       lines[#lines + 1] = ('Backend:     %s'):format(backend)
     end
   elseif p.opts.on_switch_backend then
-    lines[#lines + 1] = 'Backend:     (<C-b> to switch: agy / claude / opencode / codex)'
+    lines[#lines + 1] = 'Backend:     ' .. format_backend_switch_hint(p.opts.backends)
   end
   local chips = reasoning_pills(p)
   if chips then

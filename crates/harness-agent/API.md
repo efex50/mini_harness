@@ -1,4 +1,4 @@
-<!-- synced_at: b7b71fc -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
@@ -615,14 +615,14 @@ impl ConfigMountKind {
 }
 
 pub enum LoginMode { InteractiveExit, InteractiveReplPoll, LocalDeviceOnly }
-pub struct QuotaGroupSpec { pub id: &'static str, pub display_title: &'static str, pub sample_model: &'static str }
+pub struct QuotaGroupSpec { pub id: &'static str, pub display_title: &'static str, pub sample_model: &'static str, pub capacity_factor: f64 }
 pub struct AccountFamilySpec {
     pub id: &'static str, pub cli_program: &'static str,
     pub login_args: &'static [&'static str], pub status_args: &'static [&'static str],
     pub login_mode: LoginMode, pub remote_login_hosts: &'static [&'static str],
     pub isolation: ConfigMountKind, pub env_remove: &'static [&'static str],
     pub quota_max_age: Duration, pub quota_groups: &'static [QuotaGroupSpec],
-    pub in_band_quota_warnings: bool,
+    pub in_band_quota_warnings: bool, pub capacity_factor: f64,
 }
 pub struct QuotaReadResult { pub outcome: FetchOutcome<Vec<QuotaBucket>>, pub native: Option<String> }
 
@@ -639,6 +639,7 @@ pub fn all_families() -> &'static [&'static dyn AccountFamily];
 pub fn family_for(backend: AccountBackend) -> &'static dyn AccountFamily;
 pub fn parse_account_family_id(raw: &str) -> Option<AccountBackend>;
 pub fn all_named_env_remove() -> &'static [&'static str];
+pub fn quota_capacity_factor(family: AccountBackend, model_hint: Option<&str>) -> f64;
 ```
 `parse_account_family_id` / `AccountBackend::from_db_str` are strict case-sensitive ASCII matches against `spec.id` (`"claude"`, `"agy"`, `"chatgpt"`). `remote_login_hosts` is empty for `LocalDeviceOnly` and non-empty lowercase bare hostnames otherwise; `all_named_env_remove()` is the deduplicated union of `env_remove` across `all_families()`.
 
@@ -651,6 +652,8 @@ pub enum ParentAccountPolicy { Auto, Parent, Spread } // Default = Auto
 impl ParentAccountPolicy { pub fn parse(raw: &str) -> anyhow::Result<Self> }
 pub async fn with_parent_account<F: Future>(account: Option<String>, fut: F) -> F::Output;
 pub async fn with_parent_account_policy<F: Future>(policy: ParentAccountPolicy, fut: F) -> F::Output;
+pub async fn with_excluded_accounts<F: Future>(exclude: Vec<String>, fut: F) -> F::Output;
+pub fn current_excluded_accounts() -> Vec<String>;
 pub fn current_parent_account_policy() -> ParentAccountPolicy;
 pub fn current_parent_account() -> Option<String>;
 pub fn affinity_live_count(store: &AccountStore, affinity_key: &str) -> usize;
@@ -709,12 +712,13 @@ pub const QUOTA_EXIT_CODE: i32 = 75;
 pub struct InBandQuotaError { pub account: Option<String>, pub warning: String } // Display + Error
 pub struct QuotaWindows { pub q5h: Option<f64>, pub q7d: Option<f64>, pub reset_7d_at: Option<u64> }
 pub const DEFAULT_ACCOUNT_REFRESH_IDLE_SECS: u64 = 4 * 3600;
+pub const SESSION_EXHAUSTED_DEFAULT_TTL_SECS: u64 = 30 * 60;
 pub struct AccountHealth { pub name: String, pub backend: AccountBackend, pub logged_in: bool, pub login_expires_at: Option<u64> }
 ```
 Functions:
 - `is_quota_error(detail: &str) -> bool`
 - `in_band_quota_warning_text(answer: &str) -> Option<&str>`
-- `parse_reset_time(detail: &str, now: u64) -> Option<u64>`
+- `parse_reset_time(detail: &str, now: u64) -> Option<u64>`; `parse_reset_time_now(detail: &str) -> Option<u64>`; `mark_session_quota_group_exhausted(store: &AccountStore, account: &str, family: AccountBackend, model_hint: Option<&str>, expires_at: Option<u64>)`
 - `note_failure(store: &AccountStore, account: &str, detail: &str)`; `note_failure_capped(store: &AccountStore, account: &str, detail: &str, max: Duration)`; `note_failure_for_model(store: &AccountStore, account: &str, detail: &str, model_hint: Option<&str>)`; `note_failure_for_model_capped(store: &AccountStore, account: &str, detail: &str, model_hint: Option<&str>, max: Duration)`.
 - `record_turn(store: &AccountStore, account: &str, usage: Option<TokenUsage>, cost_delta_usd: Option<f64>)`
 - `quota_score(buckets: &[QuotaBucket], model_hint: Option<&str>) -> Option<f64>`
@@ -727,7 +731,7 @@ Functions:
 - `fetch_claude_oauth_usage_outcome(store, account) -> FetchOutcome<Vec<QuotaBucket>>` (async)
 - `classify_check(backend: AccountBackend, success: bool, detail: &str) -> (bool, Option<u64>)`
 - `probe_account_health(store: &AccountStore) -> Vec<AccountHealth>` (async; empty under `cfg!(test)`)
-- `refresh_idle_accounts(store: &AccountStore, idle_secs: u64) -> usize` (async)
+- `refresh_idle_accounts(store: &AccountStore, idle_secs: u64) -> usize` (async; returns `0` under `cfg!(test)`)
 - `parse_claude_oauth_usage_json(&Value) -> Vec<QuotaBucket>`; `parse_agy_usage_json(&str) -> Option<Vec<QuotaBucket>>`; `parse_agy_usage_tsv(&str) -> Vec<QuotaBucket>`
 - `format_reset_in(resets_at: &str, now_unix: u64) -> Option<String>`; `format_quota_bar(remaining_pct: f64) -> String`; `format_account_usage_text(rows: &[AccountUsage], now_unix: u64, show_local: bool) -> String`.
 
@@ -742,9 +746,11 @@ impl CacheRobinSettings { pub fn is_default(&self) -> bool }
 
 pub fn priority_factor(priority: i32) -> f64;
 pub fn quota_factor(windows: Option<&QuotaWindows>) -> f64;
+pub fn quota_factor_with_capacity(windows: Option<&QuotaWindows>, capacity: f64) -> f64;
 pub fn urgency_boost(windows: Option<&QuotaWindows>, now: u64, tuning: &CacheRobinTuning) -> f64;
 pub struct WeightBreakdown { pub priority_factor: f64, pub quota_factor: f64, pub urgency_boost: f64, pub weight: f64 }
 pub fn account_weight(priority: i32, windows: Option<&QuotaWindows>, now: u64, tuning: &CacheRobinTuning) -> WeightBreakdown;
+pub fn account_weight_with_capacity(priority: i32, windows: Option<&QuotaWindows>, now: u64, tuning: &CacheRobinTuning, capacity: f64) -> WeightBreakdown;
 pub fn is_reserve(priority: i32, tuning: &CacheRobinTuning) -> bool;
 pub fn weighted_cap(total_in_flight: usize, weight: f64, total_weight: f64, tuning: &CacheRobinTuning) -> usize;
 pub fn weighted_rendezvous_score(affinity_key: &str, account_name: &str, weight: f64) -> f64;

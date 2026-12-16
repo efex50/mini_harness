@@ -481,7 +481,8 @@ test('picker: model reasoning selector cycles with Left/Right/h/l, returns "<mod
   ok(find(title_text, '<C-b> backend'), title_text)
 
   local text0 = buffer_text(p.preview_buf)
-  ok(find(text0, 'Backend:     agy'), text0)
+  ok(find(text0, 'Backend:     agy  (<C-b> to switch)'), text0)
+  ok(not find(text0, 'opencode') and not find(text0, 'codex'), text0)
   ok(find(text0, '[medium]'), text0)
   ok(find(text0, 'Current: yes'), text0)
 
@@ -521,6 +522,84 @@ test('picker: model reasoning selector cycles with Left/Right/h/l, returns "<mod
   eq(p2.result.cancelled, true)
   eq(cancelled, true)
   eq(switched, 'again')
+  vim.wait(20, function()
+    return false
+  end)
+end)
+
+test('picker: backend switch hint uses catalog backends without hard-coded names', function()
+  local switch = function() end
+  local cases = {
+    {
+      name = 'catalog tables with active backend',
+      backend = 'alpha',
+      backends = {
+        { id = 'alpha', value = 'alpha', description = 'First' },
+        { value = 'beta' },
+        { value = '' },
+        { value = 42 },
+        {},
+      },
+      expected = 'Backend:     alpha  (<C-b> to switch: alpha / beta)',
+    },
+    {
+      name = 'catalog tables without active backend',
+      backend = nil,
+      backends = {
+        { id = 'alpha', value = 'alpha' },
+        { value = 'beta' },
+        { id = 'ignored-no-value' },
+      },
+      expected = 'Backend:     (<C-b> to switch: alpha / beta)',
+    },
+    {
+      name = 'string list preserves order and skips invalid entries',
+      backend = 'first',
+      backends = { 'first', '', 99, 'second' },
+      expected = 'Backend:     first  (<C-b> to switch: first / second)',
+    },
+    {
+      name = 'nil backends with active backend',
+      backend = 'solo',
+      backends = nil,
+      expected = 'Backend:     solo  (<C-b> to switch)',
+      forbid_defaults = true,
+    },
+    {
+      name = 'empty backends without active backend',
+      backend = nil,
+      backends = {},
+      expected = 'Backend:     (<C-b> to switch)',
+      forbid_defaults = true,
+    },
+    {
+      name = 'all-invalid backends fall back cleanly',
+      backend = 'solo',
+      backends = { '', 1, { value = '' }, { value = true }, {} },
+      expected = 'Backend:     solo  (<C-b> to switch)',
+      forbid_defaults = true,
+    },
+  }
+  for _, case in ipairs(cases) do
+    local p = picker.open({
+      title = 'model',
+      backend = case.backend,
+      backends = case.backends,
+      reasoning_levels = { 'low', 'high' },
+      items = { { id = 'm1', value = 'm1', label = 'm1' } },
+      on_switch_backend = switch,
+    })
+    local header = picker.format_reasoning_header(p)
+    local text = buffer_text(p.preview_buf)
+    ok(header and find(header, case.expected), case.name .. ': header=' .. tostring(header))
+    ok(find(text, case.expected), case.name .. ': preview=' .. text)
+    if case.forbid_defaults then
+      for _, name in ipairs({ 'agy', 'claude', 'opencode', 'codex' }) do
+        ok(not find(header, name), case.name .. ': unexpected ' .. name .. ' in ' .. header)
+      end
+    end
+    picker.cancel(p)
+  end
   vim.wait(20, function()
     return false
   end)
@@ -1325,6 +1404,55 @@ test('init: model picker intent wires reasoning selector, <CR> value, and <C-b> 
   end)
   mh.rpc.ui_pick_result = old_pick
   mh.rpc.repl_submit = old_submit
+  vim.wait(20, function()
+    return false
+  end)
+  ok(ok_test, err)
+end)
+
+test('init: model picker intent passes catalog backends to preview switch hint', function()
+  local mh, tab = layout()
+  local tid = mh.tab_id(tab)
+  local old_pick = mh.rpc.ui_pick_result
+  mh.rpc.ui_pick_result = function() end
+  local function preview_text()
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local cfg = vim.api.nvim_win_get_config(win)
+      if cfg.relative ~= '' and not vim.w[win].mh_picker then
+        local text = buffer_text(vim.api.nvim_win_get_buf(win))
+        if find(text, 'Backend:') then
+          return text
+        end
+      end
+    end
+    return ''
+  end
+  local ok_test, err = pcall(function()
+    mh.handlers['catalog/update']({
+      tab = tid,
+      backends = {
+        { id = 'alpha', value = 'alpha', description = 'Alpha' },
+        { id = 'beta', value = 'beta', description = 'Beta' },
+      },
+    })
+    mh.handlers['ui/intent']({
+      tab = tid,
+      intent = 'open_picker',
+      pick_id = 79,
+      kind = 'model',
+      command = 'model',
+      title = 'model',
+      backend = 'claude',
+      reasoning_levels = { 'low', 'high' },
+      items = {
+        { id = 'opus', value = 'opus', label = 'opus' },
+      },
+    })
+    local text = preview_text()
+    press('<Esc>')
+    ok(find(text, 'Backend:     claude  (<C-b> to switch: alpha / beta)'), text)
+  end)
+  mh.rpc.ui_pick_result = old_pick
   vim.wait(20, function()
     return false
   end)

@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # tools/subagent — Internal ARCH
 
 Subagent delegation, its pools, background jobs, advisor and the tree-wide broker. Public contract: [`../../../API.md`](../../../API.md). Details moved from the old crate overview.
@@ -10,10 +10,10 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
 | `subagent.rs` | Module wiring and re-exports. |
 | `args.rs` | `SubagentArgs`, `RemoteSubagentTarget`, env constants, `ADVISOR_PROMPT_PREFIX` / `format_advisor_prompt`, spawn-grant attenuation, permission/account-policy parsing. |
 | `prepare.rs` | Role/backend/model resolution, sub-workspace guard, primer, role directive & prompt assembly (`insert_after_directive`), account policy, timeout caps, remote prompt preparation. |
-| `exec.rs` | Admission, remote/pooled/fresh connection choice, event collection, output formatting, recursive-depth guard. |
-| `jobs.rs` | Background jobs: status/wait/cancel, message delivery (`queue`/`steer`/`interrupt`), live output/tool snapshot, `queued=N`, escalation grant/deny. |
+| `exec.rs` | Admission, remote/pooled/fresh connection choice, boxed recursive futures (`Box::pin`), in-band quota failover loop, event collection, output formatting, recursive-depth guard. |
+| `jobs.rs` | Background jobs (`role`, `model`, `account`, `label()`): status/wait/cancel, message delivery (`queue`/`steer`/`interrupt`), live output/tool snapshot, `queued=N`, escalation grant/deny. |
 | `advisor.rs` | Lazy advisor session shared per subagent run, policy building, call cap. |
-| `collect.rs` / `format.rs` / `progress.rs` | Event snapshot, header/usage formatting, `list_backends` catalog view (`backends::{picker,all}_backends`), progress plumbing. |
+| `collect.rs` / `format.rs` / `progress.rs` | Event snapshot, header/usage formatting (`role=...`, `account=...`, `usage::tracker().set_role`), `list_backends` catalog view (`backends::{picker,all}_backends`), bounded `ProgressEmitter` (250 ms / 256 B coalescing, 512 B clamp, `try_send`). |
 | `subagent_pool.rs` | Idle session `Pool`, warm `ProcPool`, leases/parking, occupancy, `StaggerGate`. |
 | `subagent_broker/` | Tree budget/admission, Unix-socket server, nested client, escalations, task tree. |
 
@@ -29,7 +29,7 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
    - On the first ACP turn in strict tools mode (`!allow_agent_tools`, `acp/mod.rs`), `STRICT_TOOLS_DIRECTIVE` / `strict_tools_directive` / `strict_tools_directive_with_extras` list active MCP tools (`HARNESS_TOOL_NAMES` or `allowed_tools` + `extra_tools`, or `STRICT_TOOLS_NONE_DIRECTIVE` when empty) and append `EXTERNAL_CLI_AGENT_POLICY` whenever `shell` is included;
 5. spawn-time `scope_grants` are canonicalized and attenuated to the caller's own scope (max 16).
 
-`execute_admitted` connects to a remote target, a pooled local process with child broker env, or a fresh session. Events are collected into a snapshot; the result header shows backend/role/model/session/stop/elapsed plus tools, blocked built-ins and errors; it returns worker turns and usage. Background jobs add `status`/`wait`/`cancel` and `message` (`mode=queue|steer|interrupt`; local, broker, or forwarded-broker path; rejects non-running jobs and never applies to completed jobs). Advisor runs are lazy, shared for one run and capped by policy; subagent/advisor/fork-base/forwarded sessions deliberately clear the `knowledge` and `telegram_reply` task-locals.
+`execute_admitted` connects to a remote target, a pooled local process with child broker env, or a fresh session, boxing large/recursive futures (`Box::pin` in `exec.rs` and `advisor.rs` around `handle_advise`, `execute_prepared_run`, `execute_admitted*`, `prepare_run_with_allowed`, `connect_*`, and `session.prompt`) to keep async stack frames compact. `execute_admitted_once` preserves typed `InBandQuotaError`, and `execute_admitted` retries up to `MAX_QUOTA_FAILOVER_ATTEMPTS` (4, excluding `has_resume` / `custom_cmd`) by calling `mark_session_quota_group_exhausted` (`parse_reset_time_now`), re-preparing under `with_excluded_accounts` with `ParentAccountPolicy::Spread`, checking `local_candidate_eval_excluding` / `select_with_hint` for another account on same-backend/model retries, and noting `quota failover after ... -> ...` in `meta.note`. Events are collected into a snapshot; the result/job headers record `backend`/`role`/`model`/`account`/`session`/elapsed (`usage::tracker().set_role`); background jobs add `status`/`wait`/`cancel` and `message` (`mode=queue|steer|interrupt`; local, broker, or forwarded-broker path; rejects non-running jobs and never applies to completed jobs). Advisor runs are lazy, shared for one run and capped by policy; subagent/advisor/fork-base/forwarded sessions deliberately clear the `knowledge` and `telegram_reply` task-locals.
 
 ## Pools
 

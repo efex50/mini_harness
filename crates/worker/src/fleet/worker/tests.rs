@@ -401,6 +401,11 @@ async fn control_drain_undrain_and_exit_codes() {
     task.abort();
 }
 
+/// The ACP worker and the ACP-less worker word the AutoRead refusal differently.
+fn refused_by_permission(output: &str) -> bool {
+    output.contains("permission denied") || output.contains("denied in permission mode")
+}
+
 #[tokio::test]
 async fn auto_read_worker_refuses_shell_and_edit_even_with_permission_override() {
     let dir = tempfile::tempdir().unwrap();
@@ -421,12 +426,7 @@ async fn auto_read_worker_refuses_shell_and_edit_even_with_permission_override()
         .await
         .unwrap();
     assert_eq!(shell_res["isError"], true);
-    assert!(
-        shell_res["output"]
-            .as_str()
-            .unwrap()
-            .contains("permission denied")
-    );
+    assert!(refused_by_permission(shell_res["output"].as_str().unwrap()));
 
     let edit_res = peer
         .request(
@@ -444,12 +444,7 @@ async fn auto_read_worker_refuses_shell_and_edit_even_with_permission_override()
         .await
         .unwrap();
     assert_eq!(edit_res["isError"], true);
-    assert!(
-        edit_res["output"]
-            .as_str()
-            .unwrap()
-            .contains("permission denied")
-    );
+    assert!(refused_by_permission(edit_res["output"].as_str().unwrap()));
     assert!(!dir.path().join("evil.txt").exists());
 
     task.abort();

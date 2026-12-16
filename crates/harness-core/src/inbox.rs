@@ -492,7 +492,7 @@ fn sanitize_sender(raw: &str) -> String {
 /// Renders a single message body, wrapping untrusted data sources in `<data from="...">`.
 pub fn render_message_body(msg: &InboxMessage) -> String {
     if msg.untrusted_data {
-        let safe_text = msg.text.replace("</data>", "<\\/data>");
+        let safe_text = crate::error::escape_data_close(&msg.text);
         format!("<data from=\"{}\">\n{}\n</data>", msg.from, safe_text)
     } else {
         msg.text.clone()
@@ -693,6 +693,31 @@ mod tests {
         assert!(steer_block.starts_with("<queued_messages>"));
         assert!(steer_block.ends_with("</queued_messages>"));
         assert!(steer_block.contains("check tests"));
+    }
+
+    #[test]
+    fn untrusted_data_escapes_case_and_whitespace_variants() {
+        let inbox = AgentInbox::with_defaults();
+        let payload = "a </DATA> b </Data > c </data> d </DaTa";
+        inbox
+            .push_untrusted("subagent:sub_2", InboxKind::Queued, payload)
+            .unwrap();
+
+        let items = inbox.read_all();
+        assert_eq!(items.len(), 1);
+        let rendered = render_message_body(&items[0]);
+        let expected = format!(
+            "<data from=\"subagent:sub_2\">\n{}\n</data>",
+            "a <\\/DATA> b <\\/Data > c <\\/data> d <\\/DaTa"
+        );
+        assert_eq!(rendered, expected);
+
+        let inner = rendered
+            .strip_prefix("<data from=\"subagent:sub_2\">\n")
+            .and_then(|s| s.strip_suffix("\n</data>"))
+            .expect("rendered body must be wrapped in outer <data>...</data>");
+        assert!(!inner.to_ascii_lowercase().contains("</data"));
+        assert_eq!(rendered.to_ascii_lowercase().matches("</data").count(), 1);
     }
 
     #[test]

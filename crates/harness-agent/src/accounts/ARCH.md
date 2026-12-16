@@ -1,4 +1,4 @@
-<!-- synced_at: b7b71fc -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # accounts — Internal ARCH
 
 Owns the named-account registry, routing, quota snapshots, per-account isolation and launch planning. Public contract: [`../../API.md`](../../API.md). Detailed rationale below is moved from the old crate overview.
@@ -31,14 +31,14 @@ Key `"{family}:{model_class}:{fnv1a64(cwd)}"`. A key stays bound while used with
 ```
 w               = priority_factor × quota_factor × urgency_boost      (finite, > 0)
 priority_factor = 100 / max(priority, 1)
-quota_factor    = max(min(q5h, q7d) / 100, 0.02)   // unknown/stale → 1.0
+quota_factor    = max((min(q5h, q7d) / 100) * capacity_factor, 0.02)   // unknown → max(capacity_factor, 0.02)
 urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)
   ratio         = (q7d / max(hours_until_7d_reset, 1)) / reference_burn
   reference_burn= 100 % / urgency_reference_hours   // even weekly pace
 ```
 
 - **Rendezvous:** `score = −w / ln(u)`, `u = hash(key, account) ∈ (0,1)`; highest wins. Deterministic per key; a weight change moves a proportional fraction. Ties break by priority then name; the round-robin counter is unused in weighted mode.
-- **Health gate:** healthy = fresh combined score ≥ `low_quota_pct` (10), or unknown. Exhausted (< 1 %) and cooling accounts are filtered earlier.
+- **Health gate & capacity:** healthy = fresh combined score ≥ `low_quota_pct` (10), or unknown. Exhausted (< 1 %) and cooling accounts are filtered earlier. `quota_capacity_factor(family, model_hint)` reads `QuotaGroupSpec::capacity_factor` / `AccountFamilySpec::capacity_factor` (`agy/claude/gpt` = `0.25` vs `1.0` for `agy/gemini`, `claude`, `chatgpt`) so small-capacity buckets rank below large groups with >25 % remaining while staying usable as overflow.
 - **Reserves:** `priority ≥ reserve_priority` (9999). Pool order: healthy non-reserve → healthy (incl. reserves) → all. A key bound to a reserve migrates back once a healthy non-reserve exists; spillover never enters reserves while one exists. Parent inheritance may still reuse a reserve parent (cache reuse wins).
 - **Permanent migration:** bound account gone/cooling/excluded, low while a healthy exists, or a releasable reserve. Replacement is the weighted-rendezvous winner of the active pool.
 - **Overload spillover** (keeps affinity): `cap_i = max(min_cap, ceil(overload_factor · (L+1) · w_i/Σw))`, `L` = total in-flight. Equal weights reproduce `(L+1)/n`.
@@ -52,12 +52,12 @@ urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)
 ## In-band quota and resume rebinding
 
 - Families with `in_band_quota_warnings = true` (currently `agy`) may end a turn “successfully” with a warning (`⚠ Individual quota reached. ... Resets in 2h9m7s.`). `AcpSession::send_prompt` (and server `remote.rs`) gates on `family_for(family).spec().in_band_quota_warnings`, checks the last `⚠` line with `in_band_quota_warning_text`, calls `note_failure_for_model` (`note_failure_for_model_capped` remotely) and returns `InBandQuotaError`. The cooldown persists in `state.json`; `parse_reset_time` parses the reset. `-p` exits `QUOTA_EXIT_CODE` (75).
-- Every strategy skips accounts whose fresh (≤ 30 min) `quota.json` is below 1 % while a healthy family account exists (`exhausted_accounts`; read only). With no model hint, the default bucket and all `quota_groups` across `all_families()` are checked. If all are exhausted, prior behavior is kept.
+- Every strategy skips accounts whose fresh (≤ 30 min) `quota.json` is below 1 % while a healthy family account exists (`exhausted_accounts`; read only), as well as accounts whose `(store.root(), account, family, quota_group)` entry in the in-memory `session_exhausted` map (`mark_session_quota_group_exhausted`, expiry from `parse_reset_time_now` or `SESSION_EXHAUSTED_DEFAULT_TTL_SECS` = 30 min fallback, lazily cleared when `now >= expires_at`) matches the requested group—isolating e.g. `agy/claude/gpt` from `agy/gemini`. With no model hint, the default bucket and all `quota_groups` across `all_families()` are checked. Task-local `with_excluded_accounts` / `current_excluded_accounts` skips already-failed accounts during failover retries. If all are exhausted, prior behavior is kept.
 - An unpinned `-r <session>` bound to a cooling/exhausted account moves to another healthy same-family account; `session/load` then fails on that home, so the ACP layer falls back to `session/new` + JSONL replay and a status event names both accounts. A pinned account or no healthy alternative keeps the binding.
 
 ## Health probes
 
-`probe_account_health` runs zero-LLM-token `isolation::check` per enabled account, classifies via `classify_check` (parses Claude `loginExpiresAt`, discards raw PII), returns `AccountHealth`, and records the refresh time so `refresh_idle_accounts` does not double-run. Never spawns host processes under `cfg!(test)`.
+`probe_account_health` runs zero-LLM-token `isolation::check` per enabled account, classifies via `classify_check` (parses Claude `loginExpiresAt`, discards raw PII), returns `AccountHealth`, and records the refresh time so `refresh_idle_accounts` does not double-run. `probe_account_health`, `refresh_idle_accounts` (returning `0`), and `AgyFamily::fetch_quota` (`FetchOutcome::Skipped(SkipReason::Test)`) never spawn host processes under `cfg!(test)`; `ClaudeFamily::fetch_quota` (`fetch_claude_oauth_usage_outcome`) checks `SkipReason::NoCredentials` before `cfg!(test)`. AGY fetch failures format `AccountUsage.native` via `format_agy_unavailable_native` (`redact_secrets`).
 
 ## Account isolation modes
 

@@ -817,6 +817,7 @@ local function on_ui_intent(params)
     items = items,
     page_size = params.page_size,
     backend = params.backend,
+    backends = (current_catalog() or {}).backends,
     current = params.current,
     current_reasoning = params.current_reasoning,
     reasoning_levels = params.reasoning_levels,

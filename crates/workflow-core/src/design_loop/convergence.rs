@@ -78,7 +78,7 @@ fn section_key(raw: &str) -> (String, String) {
     (number, title)
 }
 
-pub(super) fn substantive(draft: &str, checked: &[CheckedSection]) -> bool {
+pub(super) fn substantive(draft: &str, checked: &[CheckedSection], min_coverage_pct: u8) -> bool {
     let sections = top_sections(draft);
     if sections.is_empty() {
         return !checked.is_empty();
@@ -95,5 +95,5 @@ pub(super) fn substantive(draft: &str, checked: &[CheckedSection]) -> bool {
             })
         })
         .count();
-    covered * 10 >= sections.len() * 6
+    (covered as u128) * 100 >= (sections.len() as u128) * u128::from(min_coverage_pct)
 }

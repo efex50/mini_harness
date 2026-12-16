@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # harness-wire — API
 
 Public contract, verified from `crates/harness-wire/src`. Modules: `tokens`, `main_events`, `fleet_alert`. All JSON enums use `snake_case` spellings unless noted.
@@ -52,8 +52,15 @@ impl fmt::Display for TokenStatus {}
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TokenSource { Managed, Cli }
+pub enum TokenSource {
+    Managed,
+    Cli,
+    #[serde(other)]
+    Unknown,
+}
 ```
+
+`#[serde(other)] Unknown` enables forward-compatible client `TokenView` decoding, while `Role`, `AdminLevel`, and `TokenStatus` stay strict (server-deserialized).
 
 ### TokenScope
 

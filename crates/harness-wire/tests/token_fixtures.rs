@@ -317,15 +317,31 @@ fn enum_spellings_are_snake_case() {
 
 #[test]
 fn unknown_or_miscased_enum_values_are_rejected_by_serde() {
-    // serde is strict and case-sensitive: a newer server adding a role breaks older decoders.
+    // serde is strict and case-sensitive for server-validated enums: a newer server adding a
+    // role/status/level breaks older decoders unless handled explicitly.
     assert!(serde_json::from_str::<Role>(&quoted("root")).is_err());
     assert!(serde_json::from_str::<Role>(&quoted("Admin")).is_err());
     assert!(serde_json::from_str::<TokenStatus>(&quoted("expired")).is_err());
-    assert!(serde_json::from_str::<TokenSource>(&quoted("import")).is_err());
     assert!(serde_json::from_str::<AdminLevel>(&quoted("superuser")).is_err());
     let mut v: Value = serde_json::from_str(MANAGED_JSON).unwrap();
     v["role"] = json!("root");
     assert!(serde_json::from_value::<TokenView>(v).is_err());
+}
+
+#[test]
+fn unknown_token_source_decodes_to_unknown_variant() {
+    assert_eq!(
+        serde_json::from_str::<TokenSource>("\"import\"").unwrap(),
+        TokenSource::Unknown
+    );
+    assert_eq!(
+        serde_json::from_str::<TokenSource>("\"Managed\"").unwrap(),
+        TokenSource::Unknown
+    );
+    let mut v: Value = serde_json::from_str(MANAGED_JSON).unwrap();
+    v["source"] = json!("import");
+    let view: TokenView = serde_json::from_value(v).unwrap();
+    assert_eq!(view.source, TokenSource::Unknown);
 }
 
 #[test]

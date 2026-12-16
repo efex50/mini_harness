@@ -20,12 +20,12 @@ use super::router::{
 use super::usage::{
     AccountHealth, AccountUsage, QUOTA_MAX_AGE_SECS, QuotaBucket, QuotaSnapshot, QuotaWindows,
     UsageWindow, account_needs_refresh, classify_check, claude_usage_outcome, exhausted_accounts,
-    format_account_usage_text, format_quota_bar, format_reset_in, fresh_quota_windows_for_model,
-    is_quota_error, load_quota_snapshots, note_failure, note_failure_capped, parse_agy_usage_json,
-    parse_agy_usage_tsv, parse_claude_oauth_usage_json, parse_deepseek_balance_json,
-    parse_reset_time, probe_account_health, quota_score, quota_view, quota_windows, record_at,
-    refresh_idle_accounts, refresh_quota_cache, seed_quota, store_quota_snapshot, usage_report,
-    windows_at, with_cached_fallback,
+    format_account_usage_text, format_agy_unavailable_native, format_quota_bar, format_reset_in,
+    fresh_quota_windows_for_model, is_quota_error, load_quota_snapshots, note_failure,
+    note_failure_capped, parse_agy_usage_json, parse_agy_usage_tsv, parse_claude_oauth_usage_json,
+    parse_deepseek_balance_json, parse_reset_time, probe_account_health, quota_score, quota_view,
+    quota_windows, record_at, refresh_idle_accounts, refresh_quota_cache, seed_quota,
+    store_quota_snapshot, usage_report, windows_at, with_cached_fallback,
 };
 use super::weight::{
     CacheRobinSettings, QUOTA_FACTOR_FLOOR, account_weight, evaluate_account_candidate_in_store,
@@ -1117,6 +1117,10 @@ async fn refresh_skips_disabled_and_missing_stores() {
     assert_eq!(refresh_idle_accounts(&store, 0).await, 0);
     // A registered but disabled account is never touched.
     store.add("off", Claude, BTreeSet::new()).expect("add");
+    assert_eq!(refresh_idle_accounts(&store, 0).await, 0);
+    // Enabled idle accounts never spawn host CLIs under `cfg!(test)`.
+    enabled(&store, "claude-idle", Claude);
+    enabled(&store, "agy-idle", Agy);
     assert_eq!(refresh_idle_accounts(&store, 0).await, 0);
 }
 
@@ -4714,8 +4718,7 @@ fn status_and_quota_errors_never_leak_tokens_or_raw_pii() {
 }
 
 #[tokio::test]
-async fn usage_report_is_hermetic_under_cfg_test_for_claude_and_chatgpt() {
-    // AGY is excluded here per S11 D4 (`agy_usage` does not have a `cfg!(test)` guard yet).
+async fn usage_report_is_hermetic_under_cfg_test_for_all_families() {
     let (_dir, store) = temp_store();
     enabled(&store, "claude-creds", Claude);
     let creds_path = store.home("claude-creds").join(".credentials.json");
@@ -4731,9 +4734,10 @@ async fn usage_report_is_hermetic_under_cfg_test_for_claude_and_chatgpt() {
     }
     enabled(&store, "claude-no-creds", Claude);
     enabled(&store, "oai", Chatgpt);
+    enabled(&store, "agy-acct", Agy);
 
     let report = usage_report(&store, None).await.expect("usage report");
-    assert_eq!(report.len(), 3);
+    assert_eq!(report.len(), 4);
 
     assert_eq!(report[0].name, "claude-creds");
     assert_eq!(report[0].backend, Claude);
@@ -4756,6 +4760,23 @@ async fn usage_report_is_hermetic_under_cfg_test_for_claude_and_chatgpt() {
     assert!(report[2].quotas.is_empty());
     assert_eq!(report[2].native, None);
     assert_eq!(report[2].quota_note, None);
+
+    assert_eq!(report[3].name, "agy-acct");
+    assert_eq!(report[3].backend, Agy);
+    assert!(report[3].quotas.is_empty());
+    assert_eq!(report[3].native, None);
+    assert_eq!(report[3].quota_note, None);
+}
+
+#[test]
+fn agy_unavailable_native_redacts_secrets() {
+    let err = anyhow::anyhow!("auth failed: Bearer eyJSECRETTOKEN")
+        .context("mht_0123456789abcdef rejected");
+    let native = format_agy_unavailable_native(&err);
+    assert!(native.starts_with("unavailable: "), "{native}");
+    assert!(!native.contains("mht_0123456789abcdef"), "{native}");
+    assert!(!native.contains("eyJSECRETTOKEN"), "{native}");
+    assert!(native.contains("[REDACTED]"), "{native}");
 }
 
 #[test]

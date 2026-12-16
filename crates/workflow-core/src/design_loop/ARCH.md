@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # design_loop — internal architecture
 
 Sub-architecture of `crates/workflow-core/src/design_loop/`. Entry and public contract are in
@@ -11,8 +11,8 @@ Sub-architecture of `crates/workflow-core/src/design_loop/`. Entry and public co
 | `../design_loop.rs` | `DesignLoop` + `Workflow` impl. `start` builds `DesignLoopState::new`, emits `Brief`, calls the Chair (`Resume::Draft`). `on_event` deserializes state, runs `handle`, re-serializes; corrupt state → `Done(Failed)`. |
 | `types.rs` | Configuration (`LoopCfg`, `Budget`, `ChairSpec`, `QuorumMode`, `RoundMode`, `OnUnavailable`, `PanelistSpec`, `DesignLoopInput`), turn payloads, and all persisted state types. `pub use types::*` re-exports them. |
 | `state.rs` | `DesignPromptConfig`, `DesignLoopState::new` (input validation, chair selection), and the event handler (`handle`): round assembly, ledger updates, integration, human asks, finalization. Most tests live in `tests.rs`. |
-| `parse.rs` | Fence detection (`fence`, `last_fenced`), JSON parsing with byte caps, `parse_fenced_review`/`parse_fenced_edit`, and `review_from`/`edit_from` (tool payload or fenced fallback). |
-| `convergence.rs` | `quorum`, `converged`, `substantive` (section-coverage ≥60%), `top_sections`. |
+| `parse.rs` | Fence detection (`fence`, `last_fenced`), JSON parsing with byte caps, `parse_fenced_review`/`parse_fenced_edit` and `*_with_label` variants, and `review_from`/`edit_from` (tool payload or fenced fallback reading `DesignPromptConfig::effective_{review,edit}_tool` via `parse_fenced_{review,edit}_with_label`). |
+| `convergence.rs` | `quorum`, `converged`, `substantive` (section-coverage ≥ `DesignPromptConfig::min_coverage_pct`, default 60%), `top_sections`. |
 
 Only `converged`, `quorum`, `parse_fenced_edit`, `parse_fenced_review`, `DesignPromptConfig` and all `types::*` are public; everything else is `pub(super)`/private.
 
@@ -59,8 +59,9 @@ chars. Caps are enforced in `parse.rs` and `state.rs` before content enters stat
   and `corrupt_state_fails_closed` cover restart and malformed state. `DesignPromptConfig` is
   optional on `DesignLoopInput` and persisted in `DesignLoopState` with `#[serde(default)]`
   (defaulting to `design_review`, `design_edit`, `60`). Blank tool names fall back to defaults for
-  prompt rendering and `OutputContract::ToolCall`; `substantive` still checks 60% and `parse_fenced_*`
-  uses the default fence labels.
+  prompt rendering, `OutputContract::ToolCall`, and fenced-block fallback parsing; `substantive`
+  reads `prompt_config.min_coverage_pct` (standalone `parse_fenced_review`/`parse_fenced_edit`
+  still use the default fence labels).
 - Approvals and abstentions are revision-bound: a vote only counts for the SHA it named, and
   `Abstain` never counts as approval.
 - Prompts wrap untrusted text in unclosable data frames; issues are rendered per viewer and

@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 
 ### fleet
 
@@ -2160,12 +2160,16 @@ impl fmt::Display for TokenStatus {
 
 #### TokenSource (fleet::tokens)
 
+Re-exported from `harness_wire::tokens::TokenSource`. `Unknown` enables forward-compatible client `TokenView` decoding (`Role`, `AdminLevel`, and `TokenStatus` stay strict).
+
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenSource {
     Managed,
     Cli,
+    #[serde(other)]
+    Unknown,
 }
 ```
 

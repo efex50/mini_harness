@@ -1465,3 +1465,190 @@ fn final_bytes_separator_without_trailing_newline() {
         "x\n\n## Appendix — Design Record\n\n- Status: DRAFT — not approved by the panel\n"
     ));
 }
+
+#[test]
+fn custom_prompt_config_drives_fenced_block_fallbacks() {
+    let review_json = r#"{"call_id":"c","draft_sha":"s","verdict":"comment"}"#;
+    let edit_json = r#"{"base_sha":"s","draft_markdown":"x","dispositions":[]}"#;
+
+    assert!(
+        parse::parse_fenced_review_with_label(
+            &format!("```custom_review\n{review_json}\n```"),
+            "custom_review",
+        )
+        .is_ok()
+    );
+    let err = parse::parse_fenced_review_with_label(
+        &format!("```design_review\n{review_json}\n```"),
+        "custom_review",
+    )
+    .unwrap_err();
+    assert!(err.contains("custom_review"), "got: {err}");
+    assert!(
+        parse::parse_fenced_review_with_label(
+            &format!("```design_review\n{review_json}\n```"),
+            "   ",
+        )
+        .is_ok()
+    );
+    let blank_err = parse::parse_fenced_review_with_label(
+        &format!("```custom_review\n{review_json}\n```"),
+        "   ",
+    )
+    .unwrap_err();
+    assert!(blank_err.contains("design_review"), "got: {blank_err}");
+
+    assert!(
+        parse::parse_fenced_edit_with_label(
+            &format!("```custom_edit\n{edit_json}\n```"),
+            "custom_edit",
+        )
+        .is_ok()
+    );
+    let err = parse::parse_fenced_edit_with_label(
+        &format!("```design_edit\n{edit_json}\n```"),
+        "custom_edit",
+    )
+    .unwrap_err();
+    assert!(err.contains("custom_edit"), "got: {err}");
+    assert!(
+        parse::parse_fenced_edit_with_label(&format!("```design_edit\n{edit_json}\n```"), "")
+            .is_ok()
+    );
+
+    let mut run = Run::new(json!({
+        "prompt_config": {
+            "review_tool": "custom_review",
+            "edit_tool": "custom_edit",
+            "min_coverage_pct": 60
+        }
+    }));
+    let chair = run.calls.pop().expect("chair call");
+    let base = run.typed().current_sha;
+    let edit_body = json!({"base_sha": base, "draft_markdown": V1, "dispositions": []});
+    let bad_edit = format!("```design_edit\n{edit_body}\n```");
+    send_raw(
+        &mut run,
+        &chair.call_id,
+        ok_outcome(Value::Null, &bad_edit, "chair"),
+    );
+    let state = run.typed();
+    assert_eq!(state.current_rev, 0);
+    assert!(
+        state
+            .chair_state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("custom_edit"))
+    );
+
+    let retry_chair = run.calls.pop().expect("chair retry call");
+    let good_edit = format!("```custom_edit\n{edit_body}\n```");
+    send_raw(
+        &mut run,
+        &retry_chair.call_id,
+        ok_outcome(Value::Null, &good_edit, "chair"),
+    );
+    let state = run.typed();
+    assert_eq!(state.current_rev, 1);
+    assert_eq!(state.phase, Phase::Reviewing { round: 1 });
+
+    let sha = state.current_sha;
+    let astra = take_call(&mut run, "astra");
+    let astra_body = json!({"call_id": astra.call_id, "draft_sha": sha, "verdict": "comment"});
+    let bad_review = format!("```design_review\n{astra_body}\n```");
+    send_raw(
+        &mut run,
+        &astra.call_id,
+        ok_outcome(Value::Null, &bad_review, "astra"),
+    );
+    let state = run.typed();
+    assert!(state.round_state.invalid["astra"].contains("custom_review"));
+    assert!(!state.round_state.done.contains("astra"));
+
+    for call in std::mem::take(&mut run.calls) {
+        let id = panelist_of(&call);
+        let body = json!({"call_id": call.call_id, "draft_sha": sha, "verdict": "comment"});
+        let text = format!("```custom_review\n{body}\n```");
+        send_raw(&mut run, &call.call_id, ok_outcome(Value::Null, &text, &id));
+    }
+    let state = run.typed();
+    assert_eq!(state.round_state.done.len(), 3);
+    assert!(state.panelists.iter().all(|p| {
+        p.last_vote
+            .as_ref()
+            .is_some_and(|v| v.verdict == Verdict::Comment)
+    }));
+    assert_eq!(state.phase, Phase::Integrating { round: 1 });
+}
+
+#[test]
+fn substantive_and_convergence_honor_min_coverage_pct() {
+    let draft = (1..=10)
+        .map(|i| format!("## {i}. Section {i}\n"))
+        .collect::<String>();
+    let checked_n = |n: usize| -> Vec<CheckedSection> {
+        (1..=n)
+            .map(|i| CheckedSection {
+                section: format!("§{i}"),
+                evidence: Vec::new(),
+            })
+            .collect()
+    };
+    let checked_json = |n: usize| -> Value {
+        Value::Array(
+            (1..=n)
+                .map(|i| json!({"section": format!("§{i}")}))
+                .collect(),
+        )
+    };
+
+    assert!(convergence::substantive(&draft, &checked_n(0), 0));
+    assert!(!convergence::substantive("no headings", &[], 0));
+    assert!(convergence::substantive("no headings", &checked_n(1), 0));
+    assert!(!convergence::substantive(&draft, &checked_n(3), 40));
+    assert!(convergence::substantive(&draft, &checked_n(4), 40));
+    assert!(convergence::substantive(&draft, &checked_n(5), 40));
+    assert!(!convergence::substantive(&draft, &checked_n(5), 60));
+    assert!(convergence::substantive(&draft, &checked_n(6), 60));
+    assert!(!convergence::substantive(&draft, &checked_n(7), 80));
+    assert!(convergence::substantive(&draft, &checked_n(8), 80));
+    assert!(!convergence::substantive(&draft, &checked_n(9), 100));
+    assert!(convergence::substantive(&draft, &checked_n(10), 100));
+    assert!(!convergence::substantive(&draft, &checked_n(10), 101));
+
+    let all_substantive = |s: &DesignLoopState, expected: bool| {
+        s.panelists.iter().all(|p| {
+            p.last_vote
+                .as_ref()
+                .is_some_and(|v| v.substantive_pass == expected)
+        })
+    };
+
+    // Higher threshold (80%): 70% fails convergence; 80% passes.
+    let mut strict = Run::new(json!({"prompt_config": {"min_coverage_pct": 80}}));
+    strict.edit(&draft, json!([]));
+    strict.review(|_| comment());
+    strict.edit(&format!("{draft}updated\n"), json!([]));
+    strict.review(|_| json!({"verdict": "approve", "checked": checked_json(7)}));
+    let state = strict.typed();
+    assert!(all_substantive(&state, false));
+    assert!(!converged(&state));
+    assert_eq!(state.phase, Phase::Integrating { round: 2 });
+
+    strict.edit(&format!("{draft}updated again\n"), json!([]));
+    strict.review(|_| json!({"verdict": "approve", "checked": checked_json(8)}));
+    let state = strict.typed();
+    assert!(all_substantive(&state, true));
+    assert_eq!(state.phase, Phase::Freeze);
+
+    // Lower threshold (40%): 50% passes convergence.
+    let mut relaxed = Run::new(json!({"prompt_config": {"min_coverage_pct": 40}}));
+    relaxed.edit(&draft, json!([]));
+    relaxed.review(|_| comment());
+    relaxed.edit(&format!("{draft}updated\n"), json!([]));
+    relaxed.review(|_| json!({"verdict": "approve", "checked": checked_json(5)}));
+    let state = relaxed.typed();
+    assert!(all_substantive(&state, true));
+    assert_eq!(state.phase, Phase::Freeze);
+}

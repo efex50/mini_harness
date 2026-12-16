@@ -1,15 +1,16 @@
 //! E2E for `fleet ls|pull|push` (F25): in-process server, real worker and CLI binaries.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 use mini_harness::config::BackendPreset;
@@ -59,8 +60,15 @@ async fn spawn_server() -> TestServer {
         ..Default::default()
     };
     let task = tokio::spawn(async move {
-        let _ = serve_with_listener(listener, cfg, state).await;
+        if let Err(err) = serve_with_listener(listener, cfg, state).await {
+            panic!("in-process test server failed: {err:#}");
+        }
     });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished(), "in-process test server exited early");
+    let _probe = TcpStream::connect(addr)
+        .await
+        .expect("in-process test server listener unreachable");
     TestServer {
         addr,
         admin,
@@ -69,12 +77,62 @@ async fn spawn_server() -> TestServer {
     }
 }
 
-struct Proc(Child);
+struct Proc {
+    id: String,
+    child: Child,
+    logs: Arc<Mutex<String>>,
+}
+
+impl Proc {
+    fn spawn(id: impl Into<String>, mut cmd: Command) -> Self {
+        let id = id.into();
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {id}: {e}"));
+        let logs = Arc::new(Mutex::new(String::new()));
+        if let Some(stdout) = child.stdout.take() {
+            let logs_clone = Arc::clone(&logs);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let mut guard = logs_clone.lock().unwrap();
+                    guard.push_str("[stdout] ");
+                    guard.push_str(&line);
+                    guard.push('\n');
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let logs_clone = Arc::clone(&logs);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let mut guard = logs_clone.lock().unwrap();
+                    guard.push_str("[stderr] ");
+                    guard.push_str(&line);
+                    guard.push('\n');
+                }
+            });
+        }
+        Self { id, child, logs }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn logs(&self) -> String {
+        self.logs.lock().unwrap().clone()
+    }
+}
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
     }
 }
 
@@ -91,10 +149,7 @@ fn spawn_worker(addr: SocketAddr, token: &str, id: &str, cwd: &Path, upload: boo
     if upload {
         cmd.arg("--allow-remote-upload");
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    Proc(cmd.spawn().expect("spawn worker"))
+    Proc::spawn(id, cmd)
 }
 
 struct Out {
@@ -120,10 +175,30 @@ async fn fleet(addr: SocketAddr, token: &str, args: &[&str]) -> Out {
     }
 }
 
-async fn wait_workers(addr: SocketAddr, ctl: &str, ids: &[&str]) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+async fn wait_workers(srv: &TestServer, ctl: &str, ids: &[&str], procs: &mut [Proc]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_out: Option<Out>;
     loop {
-        let out = fleet(addr, ctl, &["list", "--json"]).await;
+        if srv.task.is_finished() {
+            let worker_logs: Vec<String> = procs
+                .iter()
+                .map(|p| format!("--- worker {} ---\n{}", p.id, p.logs()))
+                .collect();
+            panic!(
+                "in-process test server exited before workers {ids:?} registered\n{}",
+                worker_logs.join("\n")
+            );
+        }
+        for p in procs.iter_mut() {
+            if let Ok(Some(status)) = p.try_wait() {
+                panic!(
+                    "worker `{}` exited early with {status}\nlogs:\n{}",
+                    p.id,
+                    p.logs()
+                );
+            }
+        }
+        let out = fleet(srv.addr, ctl, &["list", "--json"]).await;
         if out.ok
             && let Ok(v) = serde_json::from_str::<Value>(out.stdout.trim())
         {
@@ -132,7 +207,20 @@ async fn wait_workers(addr: SocketAddr, ctl: &str, ids: &[&str]) {
                 return;
             }
         }
-        assert!(Instant::now() < deadline, "workers {ids:?} never appeared");
+        last_out = Some(out);
+        if Instant::now() >= deadline {
+            let diag = last_out
+                .map(|o| format!("ok={}\nstdout:\n{}\nstderr:\n{}", o.ok, o.stdout, o.stderr))
+                .unwrap_or_default();
+            let worker_logs: Vec<String> = procs
+                .iter()
+                .map(|p| format!("--- worker {} ---\n{}", p.id, p.logs()))
+                .collect();
+            panic!(
+                "workers {ids:?} never appeared\nlast fleet list:\n{diag}\n{}",
+                worker_logs.join("\n")
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -155,11 +243,11 @@ async fn fixture() -> Fixture {
     let ctl = srv.admin.create_token("ctl", Role::Ctl).unwrap().secret;
     let ro_dir = TempDir::new().unwrap();
     let rw_dir = TempDir::new().unwrap();
-    let procs = vec![
+    let mut procs = vec![
         spawn_worker(srv.addr, &wtok, "w-ro", ro_dir.path(), false),
         spawn_worker(srv.addr, &wtok, "w-rw", rw_dir.path(), true),
     ];
-    wait_workers(srv.addr, &ctl, &["w-ro", "w-rw"]).await;
+    wait_workers(&srv, &ctl, &["w-ro", "w-rw"], &mut procs).await;
     Fixture {
         srv,
         ctl,

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use harness_core::error::{FetchFailure, FetchOutcome};
+use harness_core::error::{FetchFailure, FetchOutcome, SkipReason};
 use harness_core::fleet::redact::redact_secrets;
 
 use crate::accounts::family::{
@@ -9,7 +9,8 @@ use crate::accounts::family::{
 };
 use crate::accounts::isolation::{launch_plan, run_isolated_stdout_raw};
 use crate::accounts::usage::{
-    QuotaBucket, agy_quota_group_for_model, parse_agy_usage_json, parse_agy_usage_tsv,
+    QuotaBucket, agy_quota_group_for_model, format_agy_unavailable_native, parse_agy_usage_json,
+    parse_agy_usage_tsv,
 };
 use crate::accounts::{Account, AccountBackend, AccountStore};
 
@@ -97,6 +98,12 @@ impl AccountFamily for AgyFamily {
         account: &'a Account,
     ) -> BoxFuture<'a, QuotaReadResult> {
         Box::pin(async move {
+            if cfg!(test) {
+                return QuotaReadResult {
+                    outcome: FetchOutcome::Skipped(SkipReason::Test),
+                    native: None,
+                };
+            }
             match fetch_agy_usage(store, account).await {
                 Ok((quotas, native)) => QuotaReadResult {
                     outcome: FetchOutcome::Fresh(quotas),
@@ -104,7 +111,7 @@ impl AccountFamily for AgyFamily {
                 },
                 Err(err) => QuotaReadResult {
                     outcome: FetchOutcome::Unavailable(FetchFailure::Network),
-                    native: Some(format!("unavailable: {err:#}")),
+                    native: Some(format_agy_unavailable_native(&err)),
                 },
             }
         })

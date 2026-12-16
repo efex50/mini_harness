@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: HEAD_AFTER_COMMIT -->
 # harness-core API
 
 The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Types show public fields and variant payloads. Method signatures appear under their owning types. The crate declares no feature flags or workspace-crate dependencies. Platform gates are called out where they affect the contract. HTTP server endpoints are owned by consuming crates. Core supplies the HTTP client, Fleet payloads and local tool APIs.
@@ -1668,7 +1668,7 @@ pub fn header(&self, name: &str) -> Option<&str>;
 
 ## inbox
 
-Sans-IO bounded FIFO inbox shared by agent sessions, subagents, the Main Agent, Telegram pools and the Neovim bridge. Defaults are 32 items, 64 KiB total and 16 KiB per message. `Queued` messages run automatically at turn end; `Steer` messages are injected into the next tool result as `<queued_messages>` and are also visible through the `inbox` tool. Sender names are sanitized to 64 characters (control characters and `"`, `<`, `>` stripped). Empty, oversized, full, byte-limit and unauthorized-source pushes fail with [`InboxError`]. Untrusted messages are rendered inside `<data from="...">` with `</data>` escaped. Snapshots persist atomically (temp file + rename, mode 0600 on Unix).
+Sans-IO bounded FIFO inbox shared by agent sessions, subagents, the Main Agent, Telegram pools and the Neovim bridge. Defaults are 32 items, 64 KiB total and 16 KiB per message. `Queued` messages run automatically at turn end; `Steer` messages are injected into the next tool result as `<queued_messages>` and are also visible through the `inbox` tool. Sender names are sanitized to 64 characters (control characters and `"`, `<`, `>` stripped). Empty, oversized, full, byte-limit and unauthorized-source pushes fail with [`InboxError`]. Untrusted messages are rendered inside `<data from="...">` with `</data` (ASCII case-insensitive) escaped via `crate::error::escape_data_close`. Snapshots persist atomically (temp file + rename, mode 0600 on Unix).
 
 [Source](src/inbox.rs)
 
