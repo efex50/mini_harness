@@ -1,4 +1,4 @@
-<!-- synced_at: 3b853f5 -->
+<!-- synced_at: 9f6d83a -->
 
 ### admin
 
@@ -168,7 +168,7 @@ Workspace types → [crates/harness-agent/API.md#BackendPreset](../../../harness
 
 ### admin::api
 
-See the [Admin HTTP route contract](../../API.md#admin-http) for the bearer API, SSE streams and provisioning claims.
+See the [Admin HTTP route contract](../../API.md#admin-http) for the bearer API, SSE streams (`/api/events` emits [`FleetAlert`](../../../harness-wire/API.md#harness_wirefleet_alert) on `alert` frames), and provisioning claims.
 
 [Source](../../src/admin/api.rs)
 

@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9f6d83a -->
 
 ### update module
 
@@ -109,7 +109,7 @@ pub async fn run_apply_job( job_path: &Path, expected_job_sha256: Option<&str>, 
 ```
 
 - `validate_mode` — Checks everything that can be checked before a human is asked (and again before running).
-- `submit_update` — Validates, writes an approved job and starts it detached. Returns the update id.  Callers must already hold a human approval (Telegram step-up, an operator CLI invocation, or an authorized Main Agent `update_request`).
+- `submit_update` — Validates, writes an approved job (`create_private_dir_all` for parent creation) and starts it detached. Returns the update id.  Callers must already hold a human approval (Telegram step-up, an operator CLI invocation, or an authorized Main Agent `update_request`).
 - `run_apply_job` — Executes an approved job file. Used by `mini_harness update apply --job`.  When `expected_job_sha256` is given (always, for `systemd-run` launches) the bytes that are about to be parsed must hash to it, so a job file swapped after approval is refused.
 
 #### UpdateJob
@@ -159,6 +159,7 @@ pub async fn notify_after_restart( data_dir: PathBuf, main_hub: Arc<MainAgentHub
 pub async fn notify_after_restart_with_config( data_dir: PathBuf, main_hub: Arc<MainAgentHub>, tg_hub: Option<Arc<TelegramHub>>, post_restart_trigger_enabled: bool, );
 ```
 
+- `write_pending` / `write_failed_update` / `write_restart_resume` — Persist atomically with Unix mode `0600` via `harness_core::private_file` (`create_private_dir_all` + `write_private_atomic` with `RenameMode::SyncParent`, random `.tmp-<hex>` sibling, and Unix `O_NOFOLLOW`).
 - `consume_pending` — Takes the pending update, if any. The file is renamed to `pending_update.consumed-<id>.json` before anything acts on it, so it can never fire twice.
 - `decide_post_restart_trigger` — Pure post-restart decision with one-shot resume support and crash-loop debounce guardrails.  Returns `(decision, next_state)`. Callers must persist `next_state` **before** dispatching any AI turn so a crash during that turn cannot bypass the debounce window.
 

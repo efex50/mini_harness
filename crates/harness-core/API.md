@@ -1,4 +1,4 @@
-<!-- synced_at: 8712929 -->
+<!-- synced_at: 9f6d83a -->
 # harness-core API
 
 The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Types show public fields and variant payloads. Method signatures appear under their owning types. The crate declares no feature flags or workspace-crate dependencies. Platform gates are called out where they affect the contract. HTTP server endpoints are owned by consuming crates. Core supplies the HTTP client, Fleet payloads and local tool APIs.
@@ -1435,7 +1435,7 @@ pub fn is_empty(&self) -> bool;
 
 ## fleet::identity
 
-Ed25519 keys use PKCS#8 private key bytes and a 32-byte raw public key. The generation result is ordered private bytes, then public bytes. Invalid encoding/key material or a failed CSPRNG can return errors, and signature verification returns false for invalid inputs or a mismatched transcript. A fingerprint is lowercase SHA-256 hex of the raw public key. Loading returns `Ok(None)` for a missing file and errors on malformed/unsupported credentials, insecure Unix mode or key mismatch. Saves use atomic replacement and Unix mode 0600. The default filename is `worker-identity.json`. Registered worker IDs use sanitized labels and six random hex characters.
+Ed25519 keys use PKCS#8 private key bytes and a 32-byte raw public key. The generation result is ordered private bytes, then public bytes. Invalid encoding/key material or a failed CSPRNG can return errors, and signature verification errors on invalid inputs or a mismatched transcript. A fingerprint is the first 8 bytes of SHA-256 formatted as 16 uppercase hex characters (`XXXX-XXXX-XXXX-XXXX`). Loading returns `Ok(None)` for a missing file and errors on malformed/unsupported credentials, insecure Unix mode or key mismatch. `default_worker_identity_path` resolves via `paths::resolve_app_dir`. Saves use atomic replacement and Unix mode 0600. The default filename is `worker-identity.json`. Registered worker IDs use sanitized labels and six random hex characters.
 
 [Source](src/fleet/identity.rs)
 
@@ -2350,6 +2350,12 @@ pub const SECRET_POLICY_FILE: &str = "secret_policy.json";
 Free functions
 
 ```rust
+pub fn resolve_app_dir(
+    override_dir: Option<&OsStr>,
+    xdg_dir: Option<&OsStr>,
+    home: Option<&OsStr>,
+    home_subpath: &[&str],
+) -> PathBuf;
 pub fn data_dir() -> Option<PathBuf>;
 pub fn accounts_dir() -> Option<PathBuf>;
 pub fn config_dir() -> Option<PathBuf>;
@@ -2609,6 +2615,32 @@ pub struct PolicyEnvelope {
 - `RenameMode::KeepOpen` keeps the handle through rename. `CloseFirst` releases it before rename. `SyncParent` keeps the handle through directory sync and sets Unix `O_NOFOLLOW`.
 - `WriteStage` distinguishes `Open`, `Write`, `Sync`, `Rename` and `SyncParent`. Failure at the last stage means the new file was published but directory durability is uncertain.
 
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameMode {
+    KeepOpen,
+    CloseFirst,
+    SyncParent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStage {
+    Open,
+    Write,
+    Sync,
+    Rename,
+    SyncParent,
+}
+
+pub fn create_private_dir_all(path: &Path) -> io::Result<()>;
+pub fn write_private_atomic(
+    path: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    mode: RenameMode,
+) -> Result<(), (WriteStage, io::Error)>;
+```
+
 ## proxy_proto
 
 A nonempty CIDR allowlist enables PROXY processing. Trusted peers must send a valid v1 or v2 header before the configured timeout (3 s by default). Invalid address families, commands, lengths and encodings fail parsing. V1 requires CRLF, valid addresses and decimal ports without leading zeros. Untrusted peers are briefly peeked for spoofed headers and other bytes flow through untouched. `PrefixedStream` reads buffered bytes first and sends writes directly to the inner stream. `into_inner` discards any unread prefix. Async traits use the bounds shown below.
@@ -2707,7 +2739,22 @@ JSON-RPC 2.0 over NDJSON, with number/string IDs and incoming requests/notificat
 Free functions
 
 ```rust
+pub fn rpc_result(id: &Value, result: Value) -> Value;
+pub fn rpc_error(id: &Value, code: i64, message: &str) -> Value;
 pub fn format_rpc_error(code: i64, message: &str) -> String;
+```
+
+### BridgeToolCall
+
+```rust
+pub struct BridgeToolCall<'a> {
+    pub name: &'a str,
+    pub arguments: &'a Value,
+}
+impl BridgeToolCall<'_> {
+    pub const METHOD: &'static str = "harness/tool_call";
+    pub fn params(&self) -> Value;
+}
 ```
 
 ### RpcId
@@ -2838,6 +2885,13 @@ Transport streams implement Tokio `AsyncRead` and `AsyncWrite`. TCP_NODELAY is a
 [Source](src/tls.rs)
 
 The builders return the core aliases `TlsAcceptor` and `TlsConnector`. These name `tokio_rustls::TlsAcceptor` and `tokio_rustls::TlsConnector` and preserve compatibility with callers using the underlying types.
+
+Public type aliases
+
+```rust
+pub type TlsAcceptor = tokio_rustls::TlsAcceptor;
+pub type TlsConnector = tokio_rustls::TlsConnector;
+```
 
 Free functions
 

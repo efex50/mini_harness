@@ -1,4 +1,4 @@
-<!-- synced_at: 3b853f5 -->
+<!-- synced_at: 9f6d83a -->
 # mini_harness Workspace Architecture
 
 > Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the per-crate documents under
@@ -64,9 +64,9 @@ hand.
 
 ## 1. Workspace Overview & Dependency Graph
 
-`mini_harness` is a Cargo workspace (resolver 2) with ten packages: the root facade/binary
-plus nine crates. Dependency edges are acyclic and point toward the leaf crates `harness-core` and
-`workflow-core`, which have no workspace-crate dependencies.
+`mini_harness` is a Cargo workspace (resolver 2) with eleven packages: the root facade/binary
+plus ten crates. Dependency edges are acyclic and point toward the leaf crates `harness-core`,
+`workflow-core`, and `harness-wire`, which have no workspace-crate dependencies.
 
 ```mermaid
 flowchart TD
@@ -78,6 +78,9 @@ flowchart TD
     core["harness-core<br/>tracing facade only"]
     wf["workflow-core<br/>sans-IO state machines"]
 
+    subgraph wireiso["worker-lite / core exclusion"]
+        wire["harness-wire<br/>serde-only wire DTOs"]
+    end
     subgraph lite["worker-lite isolation: no harness-agent, harness-diag, repl-core, tracing-subscriber"]
         wl["worker-lite (bin)"]
     end
@@ -97,7 +100,9 @@ flowchart TD
     server --> core
     server --> agent
     server --> wf
+    server --> wire
     client --> wf
+    client --> wire
     agent --> wf
     client --> core
     client --> agent
@@ -117,11 +122,12 @@ flowchart TD
 | root `mini_harness` | `harness-core`, `harness-agent` | Required. `worker`, `server`, `client` are optional per feature. |
 | `harness-core` | none | Uses the `tracing` facade only; installs no subscriber. |
 | `harness-diag` | `harness-core` | The only crate with a normal `tracing-subscriber` dependency (`client` uses it as a dev-dependency). |
+| `harness-wire` | none | Public wire DTOs (`TokenView`, `MainEventFrame`/`MainEventBody`, `FleetAlert`); `serde` + `serde_json` only, never in `harness-core`, `worker`, or `worker-lite`. |
 | `repl-core` | `harness-core` | `ReplCore` is Sans-IO; the crate has no `crossterm`, `tokio`, or `harness-agent`. |
 | `workflow-core` | none | Sans-IO `direct` / `design_loop` workflow state machines; external deps only (`ring`, `serde`, `serde_json`). |
 | `harness-agent` | `harness-core`, `workflow-core` | ACP runtime built on core RPC/TLS/tools. |
-| `server` | `harness-core`, `harness-agent`, `workflow-core` | Never depends on `worker`, `worker-lite`, or `client`; they connect over the wire. |
-| `client` | `harness-core`, `harness-agent`, `harness-diag`, `repl-core`, `workflow-core` | No dependency on `server` or `worker`. |
+| `server` | `harness-core`, `harness-agent`, `workflow-core`, `harness-wire` | Never depends on `worker`, `worker-lite`, or `client`; they connect over the wire. |
+| `client` | `harness-core`, `harness-agent`, `harness-diag`, `repl-core`, `workflow-core`, `harness-wire` | No dependency on `server` or `worker`. |
 | `worker` | `harness-core`; optional `harness-agent` | `acp` feature enables `harness-agent`; defaults are `["acp", "shell-pty"]`. |
 | `worker-lite` | `worker` with `default-features = false`, `harness-core` | Reuses the worker daemon; excludes ACP and PTY. |
 
@@ -204,15 +210,16 @@ Global client flags cover role/backend selection (`--role`, `--backend` via cata
 
 | Crate / type | Architecture doc | Role | Key responsibility |
 |---|---|---|---|
-| `harness-core` — lib | [crates/harness-core/ARCHITECTURE.md](crates/harness-core/ARCHITECTURE.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC, rustls TLS, `httpc`, `ScopeSet` scope grants, `AgentInbox` bounded queued/steer message queues, `ToolGroup` toolsets (opt-in `Telegram`), Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, workspace tools and `WorkspaceGuard`, asciicast v2 (`.cast`) format; `tracing` facade only. |
+| `harness-core` — lib | [crates/harness-core/ARCHITECTURE.md](crates/harness-core/ARCHITECTURE.md) | Shared foundation | Fleet wire types, NDJSON JSON-RPC (`rpc_result`, `rpc_error`, `BridgeToolCall`), rustls TLS (`TlsAcceptor`/`TlsConnector`), `httpc`, `ScopeSet` scope grants, `AgentInbox` bounded queued/steer message queues, `ToolGroup` toolsets (opt-in `Telegram`), Ed25519 identity, policy/leases/audit, KVKK, signed updates, PROXY protocol, `paths::resolve_app_dir`, `private_file` atomic storage, workspace tools and `WorkspaceGuard`, asciicast v2 (`.cast`) format; `tracing` facade only. |
 | `harness-diag` — lib | [crates/harness-diag/ARCHITECTURE.md](crates/harness-diag/ARCHITECTURE.md) | Diagnostics | `tracing-subscriber` stack, redacting `LogLayer`, bounded `LogStore` (ring + broadcast), capture filter, panic hook, Unix `stdio_guard`. |
+| `harness-wire` — lib | [crates/harness-wire/ARCHITECTURE.md](crates/harness-wire/ARCHITECTURE.md) | Public wire DTOs | `TokenView`/`Role`/`AdminLevel`/`TokenScope`, typed `MainEventFrame`/`MainEventBody` (28 kinds + `Unknown`), and `FleetAlert`; `serde` + `serde_json` only. |
 | `repl-core` — lib | [crates/repl-core/ARCHITECTURE.md](crates/repl-core/ARCHITECTURE.md) | Frontend-independent REPL logic | Sans-IO `ReplCore`, `TranscriptReducer`, `SlashSpec` registry/completion, hash-bound `ApprovalQueue`; separate I/O helpers `SessionLock`, `PathConfiner`, `EventRecorder`. |
 | `workflow-core` — lib | [crates/workflow-core/ARCHITECTURE.md](crates/workflow-core/ARCHITECTURE.md) | Workflow state machines | Sans-IO `Workflow` trait, `direct` and `design_loop` machines, registry; executors live in `server`, `client` and `harness-agent`. |
-| `harness-agent` — lib | [crates/harness-agent/ARCHITECTURE.md](crates/harness-agent/ARCHITECTURE.md) | Agent runtime | ACP v1 client, shared backend catalog (`backends::{catalog, selection, preferences}` covering `agy`/`gemini`, `claude`, `opencode`, `codex`, and custom), `AcpSession` and process/session pools, MCP server/proxy/bridge, session inbox/steer injection, subagent pool, broker and roles, `accounts/` isolation (`claude`, `agy`, `chatgpt`), settings/history (`settings::schema::SETTINGS_DESCRIPTORS` is the single `settings.json` key table shared by CLI, Neovim, Telegram and Admin), project primer, usage, `skills/`, escalation and scope requests, fleet controller client and profiles. |
+| `harness-agent` — lib | [crates/harness-agent/ARCHITECTURE.md](crates/harness-agent/ARCHITECTURE.md) | Agent runtime | ACP v1 client, shared backend catalog (`backends::{catalog, selection, preferences}` covering `agy`/`gemini`, `claude`, `opencode`, `codex`, and custom), `AcpSession` and process/session pools, MCP server/proxy/bridge, session inbox/steer injection, subagent pool, broker (`ChannelEscalator::with_receiver()`) and roles, `accounts/` isolation (`claude`, `agy`, `chatgpt`), settings/history (`settings::schema::SETTINGS_DESCRIPTORS` is the single `settings.json` key table shared by CLI, Neovim, Telegram and Admin; `private_file` + `resolve_app_dir`), project primer, usage, `skills/`, escalation and scope requests, fleet controller client and profiles. |
 | `worker` — lib + bin `worker` (bin requires `acp`) | [crates/worker/ARCHITECTURE.md](crates/worker/ARCHITECTURE.md) | Full fleet daemon | Outbound connect/authenticate, exec/files/health/inventory/introspection, optional ACP prompt tasks and PTY shells, local policy/lease/audit/KVKK, desktop consent, tunnels, signed self-update. `fleet/worker/` is split into 14 submodules (connection, control, escalation, exec, files, fleet_task, managed, policy_gate, pty_shell, scope, sessions, state, tunnel, tests); `subdir` confinement, `ScopeSet`/`TaskLease` v2, pushed skills, auto-compact on resume. |
 | `worker-lite` — bin only | [crates/worker-lite/ARCHITECTURE.md](crates/worker-lite/ARCHITECTURE.md) | Minimal fleet daemon | Reuses `worker` with ACP and PTY compiled out: exec, files, health, inventory, introspection, policy and updates for restricted machines; advertises `skills = false`, `scope = false`. |
-| `server` — lib + bin `server` | [crates/server/ARCHITECTURE.md](crates/server/ARCHITECTURE.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, and a bearer-only Admin HTTP/SSE API with RBAC and group scope. `ops/` (`catalog`, `registry`, `policy`) owns static server MCP operations, surface admission, and `AutoModePolicy`. `fleet/server/` (admin, admin_remote, approvals, connection, ctl, ctl_ops, exec, origin, shell, tasks, tg_relay, transport, worker_target) and `admin/api/` (audit, handlers, helpers, `routes_*`, sse) are split into submodules; also `main_agent/` (workflow, schedule, tools, workspace, skills; `MainApprovalMode`), `projects.rs`, `provision.rs`, `bugs/`, `db/`, `knowledge/`, `update/`, and `telegram/` (`/mode`, `/role`, `/accounts` via `backends::selection`, `/settings` from the schema, `media_reader`, commands); Admin `PATCH /api/main/config` also validates through the schema. |
-| `client` — lib + bin `client` | [crates/client/ARCHITECTURE.md](crates/client/ARCHITECTURE.md) | Operator frontend | Standalone terminal REPL and one-shot prompt, Neovim Native Buffer UI v2 with multi-tab `nvim-bridge`, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
+| `server` — lib + bin `server` | [crates/server/ARCHITECTURE.md](crates/server/ARCHITECTURE.md) | Fleet hub and admin server | One listener multiplexing worker/controller/legacy-ACP handshakes; `FleetState`; tokens, registry, audit, inventory, tasks, tunnels, scheduler, webhooks, and a bearer-only Admin HTTP/SSE API (`project_fleet_alert` → `FleetAlert`) with RBAC and group scope. `ops/` (`catalog`, `registry`, `policy`) owns static server MCP operations, surface admission, and `AutoModePolicy`. `fleet/server/` (admin, admin_remote, approvals, connection, ctl, ctl_ops, exec, origin, shell, tasks, tg_relay, transport, worker_target) and `admin/api/` (audit, handlers, helpers, `routes_*`, sse) are split into submodules; also `main_agent/` (workflow, schedule, tools, workspace, skills; `MainApprovalMode`; `MainEventFrame`/`MainEventBody`), `projects.rs`, `provision.rs`, `bugs/`, `db/`, `knowledge/`, `update/` (`private_file`), and `telegram/` (`/mode`, `/role`, `/accounts` via `backends::selection`, `/settings` from the schema, `media_reader`, commands, `poller::next_delay`); Admin `PATCH /api/main/config` also validates through the schema. |
+| `client` — lib + bin `client` | [crates/client/ARCHITECTURE.md](crates/client/ARCHITECTURE.md) | Operator frontend | Standalone terminal REPL and one-shot prompt, Neovim Native Buffer UI v2 with multi-tab `nvim-bridge`, `main_client` typed `MainEventBody` decoding (frame `kind` first, including `provision_card`), `escalation` via `ChannelEscalator::with_receiver()`, session switching/compaction, approvals, client-side file transfer, fleet presentation. |
 
 The root package itself is a facade and unified CLI; its modules are described in section 2.
 
@@ -372,10 +379,12 @@ Workspace end-to-end tests:
 | `tests/e2e_fleet.rs` | `server`, `worker`, `client` |
 | `tests/e2e_tls_and_fleet_tool.rs` | `server`, `worker`, `client` |
 | `tests/e2e_tunnels.rs` | `server`, `worker`, `client` |
+| `tests/e2e_orchestrator.rs` | `server`, `worker`, `client` |
+| `tests/e2e_provision.rs` | `server` |
 | `tests/token_auth_e2e.rs` | `server` |
 | `tests/admin_agent.rs`, `tests/admin_http_e2e.rs` | `server` |
 
-Additional integration tests include `tests/e2e_fleet_files.rs` and `tests/rmm_http_e2e.rs`.
+Additional integration tests include `tests/e2e_fleet_files.rs`, `tests/rmm_http_e2e.rs`, and `tests/s5_workspace_proxy.rs`.
 With the default `full` feature set, `cargo test --workspace` enables all of them.
 
 TLS / remote smoke test:

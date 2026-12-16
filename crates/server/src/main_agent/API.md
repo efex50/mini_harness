@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9f6d83a -->
 
 ### main_agent
 
@@ -45,16 +45,10 @@ impl std::fmt::Display for MainApprovalMode {
 
 #### MainEvent
 
-One redacted event for every attached frontend.
+One redacted event frame for every attached frontend (type alias of [`harness_wire::main_events::MainEventFrame`](../../../harness-wire/API.md#maineventframe); see [`MainEventBody`](../../../harness-wire/API.md#maineventbody) for all 28 typed payload variants).
 
 ```rust
-#[derive(Debug, Clone, Serialize)]
-pub struct MainEvent {
-    pub id: u64,
-    pub ts_ms: u64,
-    pub kind: String,
-    pub payload: Value,
-}
+pub type MainEvent = harness_wire::main_events::MainEventFrame;
 ```
 
 ```rust
@@ -229,7 +223,7 @@ impl MainAgentHub {
 
 Related server types — [`AdminAgent`](../admin/API.md#adminagent), [`AdminAgentConfig`](../admin/API.md#adminagentconfig), [`AdminCore`](../fleet/API.md#admincore), [`AdminPrincipal`](../admin/API.md#adminprincipal), [`ApproveOutcome`](../admin/API.md#approveoutcome), [`AuditActor`](../fleet/API.md#auditactor), [`AutoFixCoordinator`](../bugs/API.md#autofixcoordinator), [`Bug`](../bugs/API.md#bug), [`BugStore`](../bugs/API.md#bugstore), [`BugsConfig`](../bugs/API.md#bugsconfig), [`DesignConfig`](#designconfig), [`Handoff`](#handoff), [`HandoffRequest`](#handoffrequest), [`HandoffTranscript`](#handofftranscript), [`KnowledgeStore`](../knowledge/API.md#knowledgestore), [`MainAgentStore`](#mainagentstore), [`Origin`](../provision/API.md#origin), [`PendingApprovalView`](../admin/API.md#pendingapprovalview), [`ProjectNoteRing`](#projectnotering), [`ServerDb`](../db/API.md#serverdb), [`SkillDir`](#skilldir), [`UpdateConfig`](../update/API.md#updateconfig).
 
-Workspace types → [crates/harness-agent/API.md#BackendHealth](../../../harness-agent/API.md#toolsroles), [crates/harness-agent/API.md#BackendPreset](../../../harness-agent/API.md#backendpreset), [crates/harness-agent/API.md#CandidateQuotaEval](../../../harness-agent/API.md#accountsweight), [crates/harness-agent/API.md#HarnessSettings](../../../harness-agent/API.md#harnesssettings), [crates/harness-agent/API.md#HistoryEntry](../../../harness-agent/API.md#history-cratehistory), [crates/workflow-core/API.md#WorkflowEvent](../../../workflow-core/API.md#enum-workflowevent).
+Workspace types → [crates/harness-agent/API.md#BackendHealth](../../../harness-agent/API.md#toolsroles), [crates/harness-agent/API.md#BackendPreset](../../../harness-agent/API.md#backendpreset), [crates/harness-agent/API.md#CandidateQuotaEval](../../../harness-agent/API.md#accountsweight), [crates/harness-agent/API.md#HarnessSettings](../../../harness-agent/API.md#harnesssettings), [crates/harness-agent/API.md#HistoryEntry](../../../harness-agent/API.md#history-cratehistory), [crates/harness-wire/API.md#MainEventFrame](../../../harness-wire/API.md#maineventframe), [crates/workflow-core/API.md#WorkflowEvent](../../../workflow-core/API.md#enum-workflowevent).
 
 ### main_agent::project_notes
 

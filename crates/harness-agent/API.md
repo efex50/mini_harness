@@ -1,4 +1,4 @@
-<!-- synced_at: 8712929 -->
+<!-- synced_at: 9f6d83a -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
@@ -6,8 +6,9 @@ Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, 
 Cross-crate types are linked, not redefined:
 `PermissionMode` → [harness-core API](../harness-core/API.md#PermissionMode);
 `WorkspaceGuard`, `ScopeSet`, `ScopeAccess`, `ScopeGrantSpec`, `GrantOrigin`, `ToolResult`, `Toolset`, `CORE_WORKSPACE_TOOLS`, `WORKSPACE_TOOL_DESCRIPTORS`, `WorkspaceSurface`, `WorkspaceToolDescriptor`, `RemoteSpec`, `Tool`, `ApprovalPolicy`, `Gate`, `Guarded`, `Registry`, `execute_workspace_tool`, `SCOPE_REQUEST_TOOL`, `DESIGN_REVIEW_TOOL`, `DESIGN_EDIT_TOOL`, `SKILL_READ_TOOL`, `SCOPE_GRANT_MAX_TTL_SECS` → [harness-core API](../harness-core/API.md);
-`RpcClient`, `IncomingNotification` → [harness-core API](../harness-core/API.md#RpcClient);
-`TlsClientOptions` → [harness-core API](../harness-core/API.md#TlsClientOptions);
+`RpcClient`, `IncomingNotification`, `rpc_result`, `rpc_error`, `BridgeToolCall` → [harness-core API](../harness-core/API.md#rpc);
+`TlsClientOptions`, `TlsAcceptor`, `TlsConnector` → [harness-core API](../harness-core/API.md#tls);
+`resolve_app_dir`, `create_private_dir_all`, `write_private_atomic`, `RenameMode`, `WriteStage` → [harness-core API](../harness-core/API.md#paths);
 `AdvisorPolicy`, `FleetTicket`, `WorkerView`, `PredefinedSelector`/`Selector`, `TgSendError`, `TG_RELAY_MAX_CHARS` → [harness-core API](../harness-core/API.md#fleet);
 `NetPolicy`, `PodmanPolicy`, `BrowserGrant`, `NetGrant`, `ContainerRunRequest` → [harness-core API](../harness-core/API.md#net_policy);
 `DesignReviewPayload`, `DesignEditPayload` → [workflow-core API](../workflow-core/API.md#module-design_loop-srcdesign_looprs-re-exported).
@@ -377,7 +378,7 @@ pub async fn shutdown(&mut self);
 Implementation: JSON-RPC 2.0 over NDJSON, protocol `2024-11-05`.
 
 ```rust
-pub struct McpConfig { pub tools: Option<Vec<String>>, pub tg_reply: Option<Arc<dyn TgReplySink>>, pub knowledge: Option<Arc<dyn KnowledgeSink>> } // Default
+pub struct McpConfig { pub tools: Option<Vec<String>>, pub tg_reply: Option<Arc<dyn TgReplySink>>, pub knowledge: Option<Arc<dyn KnowledgeSink>>, pub inbox: Option<Arc<AgentInbox>> } // Default
 pub async fn handle_mcp_request(guard: &WorkspaceGuard, msg: &Value) -> Option<Value>;
 pub async fn handle_mcp_request_with_config(guard: &WorkspaceGuard, config: &McpConfig, msg: &Value) -> Option<Value>;
 pub fn select_tool_schemas(names: &[String]) -> anyhow::Result<Vec<Value>>;
@@ -389,7 +390,7 @@ pub async fn run_mcp_proxy_stdio_with_schemas(bridge_addr: &str, schemas: Vec<Va
 ```
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`; notifications (no `id`, or `notifications/initialized`) return `None`.
 - `select_tool_schemas` errors on unknown/empty names; `--tools` accepts only `HARNESS_TOOL_NAMES`.
-- Diagnostics never go to stdout. Proxy forwards `tools/call` as `harness/tool_call`; unsupported bridge methods return `-32601`.
+- Diagnostics never go to stdout. Proxy forwards `tools/call` via `BridgeToolCall` (`harness/tool_call`) and builds replies with `rpc_result`/`rpc_error`; unsupported bridge methods return `-32601`.
 
 ## oneshot (`crate::oneshot`)
 
@@ -480,10 +481,10 @@ pub struct RoleModel { pub model: String, pub reasoning: Option<String> }
 - `pub fn format_subagent_settings(settings: &HarnessSettings) -> Vec<String>`
 - `pub fn format_replay_settings(settings: &HarnessSettings) -> Vec<String>`
 - `pub fn apply_replay_setting(settings: &mut HarnessSettings, args: &str) -> Result<String>`
-- Paths/persistence: `default_settings_path() -> PathBuf`; `load_settings_from(&Path) -> HarnessSettings`; `load_settings() -> HarnessSettings`; `save_settings_to(&Path, &HarnessSettings) -> Result<()>`; `save_settings(&HarnessSettings) -> Result<PathBuf>`.
+- Paths/persistence: `default_settings_path() -> PathBuf` (via `paths::resolve_app_dir(..., &[".config"])`); `load_settings_from(&Path) -> HarnessSettings`; `load_settings() -> HarnessSettings`; `save_settings_to(&Path, &HarnessSettings) -> Result<()>`; `save_settings(&HarnessSettings) -> Result<PathBuf>`.
 - Account strategy: `parse_account_strategy(&str) -> Result<AccountStrategy>`; `format_account_strategy(AccountStrategy) -> &'static str`; `apply_account_strategy_setting(&mut HarnessSettings, &str) -> Result<String>`; `save_account_strategy_to(&Path, &str) -> Result<AccountStrategy>` (preserves unknown keys).
 - Models/compact: `parse_model_spec(&str) -> (Option<String>, Option<String>)`; `format_compact_model_setting(&HarnessSettings) -> String`; `format_advisor_model_setting(&HarnessSettings) -> String`; `apply_compact_setting(&mut HarnessSettings, &str) -> Result<String>`; `use_native_compact(&HarnessSettings, BackendPreset) -> bool`; `compact_timeout(&HarnessSettings) -> Duration`; `format_transcript_for_compact(turns: &[(String, String)], max_chars: usize) -> String`; `build_compact_prompt(transcript: &str, focus: Option<&str>) -> String`; `format_compacted_replay_context(summary: &str) -> String`.
-- REPL history: `default_repl_history_path() -> PathBuf`; `load_repl_history_from(&Path, usize) -> Vec<String>`; `load_repl_history(usize) -> Vec<String>`; `save_repl_history_to(&Path, &[String], usize) -> Result<()>`; `save_repl_history(&[String], usize) -> Result<()>`.
+- REPL history: `default_repl_history_path() -> PathBuf` (via `paths::resolve_app_dir(..., &[".local", "state"])`); `load_repl_history_from(&Path, usize) -> Vec<String>`; `load_repl_history(usize) -> Vec<String>`; `save_repl_history_to(&Path, &[String], usize) -> Result<()>`; `save_repl_history(&[String], usize) -> Result<()>`.
 
 ### settings::account_isolation
 ```rust
@@ -550,7 +551,7 @@ pub fn patch_json_setting_in_file(path: &Path, desc: &SettingDescriptor, surface
 - `Ok(None)` from validators means *remove the key* (restore the default): JSON `null`, a descriptor `unset_sentinel` (`auto`/`""`), or on the Neovim surface the enum value `auto`. Unsupported surface or `Structured` kind → `Denied`; type/range/step/length errors → `Invalid`. `Str` rejects whitespace/control characters. `ui_step_only` skips the step check on Cli/Telegram. `AdminApi` accepts only `compact_stale_ttl_secs` (`null`/`"default"`/non-negative int) and `subagent_default_backend` (`settings_ids()` or `default`).
 - `parse_text_value` (CLI/Telegram text) maps reset tokens to `Ok(None)`, bools from `on|off|true|false|yes|no|1|0`, and lower-cases enums.
 - `effective_json_value` returns the display value with strings passed through `redact_secrets`; `Structured`/operator-only keys give `None`.
-- `patch_json_setting_in_file` validates, patches one key in the on-disk JSON object (unknown keys preserved; corrupt/non-object file rejected untouched), re-checks via `HarnessSettings` deserialization and writes atomically (tmp + fsync + rename, `0600`).
+- `patch_json_setting_in_file` validates, patches one key in the on-disk JSON object (unknown keys preserved; corrupt/non-object file rejected untouched), re-checks via `HarnessSettings` deserialization and writes atomically via `harness_core::private_file` (`create_private_dir_all` + `write_private_atomic` with `RenameMode::KeepOpen`, `0600`).
 - Surfaces: `human_only` keys (`account_strategy`, `skills_repo`, `custom_backends`, `trusted_skill_dirs`, `account_isolation`, `cache_robin`) are never agent-editable; `custom_backends`, `trusted_skill_dirs`, `account_isolation`, `cache_robin` and `role_candidates` have no editable surface. Telegram/Neovim edit `default_{backend,model,reasoning}`, `account_strategy`, `rtk_condense`, `native_compact`, `backend_switch_replay`, `primer_enabled`, `compact_stale_ttl_secs`, `skills_repo` (Neovim also `show_thoughts`; `skills_repo` is not CLI-editable); `subagent_default_backend` is CLI/Telegram/AdminApi; CLI additionally the compact/advisor/subagent/replay numeric keys.
 
 ## accounts (`crate::accounts`)

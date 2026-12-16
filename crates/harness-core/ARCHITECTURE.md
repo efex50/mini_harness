@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9f6d83a -->
 # harness-core architecture
 
 `harness-core` supplies the shared wire types and local mechanics used by the
@@ -14,10 +14,10 @@ installation to the application.
 | Layer | Modules and responsibilities |
 |---|---|
 | Fleet | `fleet` defines hello/authentication and RPC payloads, worker identity, health sampling, diagnostic hints and redaction. [Fleet internals](src/fleet/ARCH.md) |
-| Transport | `proxy_proto` restores the effective peer behind an explicitly trusted proxy. `tls` wraps caller-owned TCP streams. `rpc` multiplexes requests, responses and notifications over newline-delimited JSON. `httpc` is a small HTTP/1.1 client over TCP or rustls. |
+| Transport | `proxy_proto` restores the effective peer behind an explicitly trusted proxy. `tls` wraps caller-owned TCP streams and exposes `TlsAcceptor`/`TlsConnector` aliases. `rpc` multiplexes requests, responses and notifications over newline-delimited JSON and provides JSON-RPC envelope builders (`rpc_result`, `rpc_error`, `BridgeToolCall`). `httpc` is a small HTTP/1.1 client over TCP or rustls. |
 | Local policy | `policy` validates file and action rules and verifies signed policy updates. `lease` grants narrowly scoped, time-limited capabilities and maintains the worker audit chain. `net_policy` defines session grants and network, Podman and Git ceilings. |
 | Workspace tools | `tools` defines the `Guarded`/`ApprovalPolicy`/`Gate` tool contract and `WorkspaceToolDescriptor` inventory (`ls`, `read`, `edit`, `shell`, `search`) plus `RemoteSpec` projections under a shared guard. Optional container, browser and web functions are composed by callers. [Tool internals](src/tools/ARCH.md) |
-| Local state | `kvkk` defines transparency defaults and retention for the worker's access log. `paths` resolves config/data paths and recognizes protected state. `update` verifies manifests and fetched binaries. `inbox` is a bounded FIFO message queue (`Queued`/`Steer`) with source authorization, `<data>` wrapping, redacted previews and atomic owner-only snapshots. |
+| Local state | `kvkk` defines transparency defaults and retention for the worker's access log. `paths` resolves config/data paths (`resolve_app_dir` for settings, REPL history, tokens and identity) and recognizes protected state. `private_file` provides shared 0700 directory creation and 0600 exclusive temp/sync/rename (`RenameMode`, `WriteStage`). `update` verifies manifests and fetched binaries. `inbox` is a bounded FIFO message queue (`Queued`/`Steer`) with source authorization, `<data>` wrapping, redacted previews and atomic owner-only snapshots. |
 | Support | `cast` provides bounded asciicast v2 I/O. `inventory_detail` bounds inventory and hashes its stable fields. `console`, `error`, `mcp_ident`, `permission` and `sync` share diagnostic, tool naming, approval and lock handling conventions. |
 
 See [API.md](API.md) for signatures, wire payloads, schemas and limits.
@@ -51,8 +51,10 @@ See [API.md](API.md) for signatures, wire payloads, schemas and limits.
   the store is dropped. A v2 path-scoped lease requires a trusted signature and
   is handled separately from ordinary capability authorization. Exhaustion,
   task end and disconnect bound the lifetime of granted access.
-- Identity and policy writes use private atomic replacement. Audit and access
-  logs are owner-only JSONL with hash links between entries. Audit sequence
+- `private_file` provides shared 0700 directory creation and 0600 exclusive
+  temp-file/sync/rename (`KeepOpen`/`CloseFirst`/`SyncParent`) for caller-owned
+  stores, while `identity` and `policy` retain their own private atomic writers.
+  Audit and access logs are owner-only JSONL with hash links between entries. Audit sequence
   numbers and hashes detect interior edits, and detecting tail truncation
   requires a separately retained head. Access log retention removes an expired
   leading run, keeping the retained links checkable. These logs live on the

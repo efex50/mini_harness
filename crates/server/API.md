@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9f6d83a -->
 # server API
 
 [Architecture](ARCHITECTURE.md) · [CLI](#cli) · [Admin HTTP](#admin-http) · [Fleet and ACP RPC](#fleet-and-acp-rpc) · [MCP](#mcp) · [Rust library](#rust-library)
@@ -31,9 +31,9 @@ From [the server binary](src/main.rs) and [serve_cli](src/serve_cli.rs):
 | Inventory and RMM | `GET /inventory`, `POST /workers/{id}/inventory`, `GET /usage`, `GET /accounts`, `PATCH /accounts/strategy`, `GET /roles`, `PUT /roles`; `GET /jobs`, `POST /jobs`, `DELETE /jobs/{id}`; `GET /groups`, `POST /groups`, `DELETE /groups/{id}`; `GET /webhooks`, `POST /webhooks`, `DELETE /webhooks/{id}`; `GET /device-owners`, `POST /device-owners`. |
 | Admin assistant and settings | `GET /agent/config`, `POST /agent/{prompt,cancel,reset,approve}`, `GET /approvals`, `POST /approvals/{id}`; `GET /audit`, `GET /settings`, `PATCH /settings` ([SettingsPatch](src/server_settings/API.md#settingspatch)); `GET /telegram`, `PUT /telegram`, `POST /telegram/test`, `GET /telegram/commands`, `PUT /telegram/commands`. |
 | Projects and provision | `GET /provision`, `POST /provision/{id}/{approve,deny,claim}`. Only an Admin bearer caller can claim an approved, single-worker request. Only the claim response carries the newly minted secret. `GET /projects`, `POST /projects`, `GET /projects/{id}`, `PUT /projects/{id}`, `DELETE /projects/{id}`, `PUT /projects/{id}/escape/{net_policy,podman_policy}`. Project create/update takes [ProjectSpec](src/projects/API.md#projectspec). |
-| Main Agent | `GET /main/{prompt,config,schedules,history,memory,handoffs,designs}`, `POST /main/{prompt,cancel,approve}`, `POST /main/ask/{id}`, `GET /main/queue`, `DELETE /main/queue`, `DELETE /main/queue/{id}`, `PATCH /main/config`, `PUT /main/mode`, `DELETE /main/schedules/{id}`. An Admin bearer sets the mode. For `auto-all` or `full-auto`, send the matching `confirm` string. Native Main Agent clients receive live events over controller RPC (`main/event`). |
+| Main Agent | `GET /main/{prompt,config,schedules,history,memory,handoffs,designs}`, `POST /main/{prompt,cancel,approve}`, `POST /main/ask/{id}`, `GET /main/queue`, `DELETE /main/queue`, `DELETE /main/queue/{id}`, `PATCH /main/config`, `PUT /main/mode`, `DELETE /main/schedules/{id}`. An Admin bearer sets the mode. For `auto-all` or `full-auto`, send the matching `confirm` string. Native Main Agent clients receive live [`MainEventFrame`](../harness-wire/API.md#maineventframe) notifications over controller RPC (`main/event`). |
 | Skills | `GET /main/skills`, `GET /projects/{id}/skills`; `PUT` and `DELETE` on `/main/skills/{name}` and `/projects/{id}/skills/{name}`. |
-| SSE | `GET /events`, `GET /agent/stream`, `GET /workers/{id}/stream`, `GET /exec/{id}/stream`. |
+| SSE | `GET /events` (`alert` frames emit [`FleetAlert`](../harness-wire/API.md#harness_wirefleet_alert)), `GET /agent/stream`, `GET /workers/{id}/stream`, `GET /exec/{id}/stream`. |
 | Tunnels and archives | `GET /tunnels` and `DELETE /tunnels/{id}` list and close native `fleet forward` tunnels. An Admin bearer can list existing shell recordings with `GET /recordings` or download a cast with `GET /recordings/{id}`. |
 
 ## Fleet and ACP RPC
@@ -99,7 +99,7 @@ ACP permission recognition (`is_admin_mcp_tool`) resolves canonical names via `o
 
 ## Rust library
 
-[src/lib.rs](src/lib.rs) exports the modules below. It also re-exports `acp`, `backends`, `config`, `history`, `mcp`, `settings`, and `tools` from [harness-agent](../harness-agent/API.md), and `permission` and `rpc` from [harness-core](../harness-core/API.md). Type blocks show public fields and variants. Signature blocks omit method bodies and opaque fields. Derived traits and explicit trait implementations appear with the associated type. Public visibility and compilation guards follow the source. The crate itself declares no optional Cargo features.
+[src/lib.rs](src/lib.rs) exports the modules below. It also re-exports `acp`, `backends`, `config`, `history`, `mcp`, `settings`, and `tools` from [harness-agent](../harness-agent/API.md), and `permission` and `rpc` from [harness-core](../harness-core/API.md). Public wire DTOs (`TokenView`, `MainEventFrame`, `MainEventBody`, `FleetAlert`) live in [harness-wire](../harness-wire/API.md). Type blocks show public fields and variants. Signature blocks omit method bodies and opaque fields. Derived traits and explicit trait implementations appear with the associated type. Public visibility and compilation guards follow the source. The crate itself declares no optional Cargo features.
 
 ### Modules
 

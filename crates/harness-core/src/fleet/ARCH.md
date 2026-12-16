@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9f6d83a -->
 # Fleet internals
 
 `proto.rs` owns the versioned wire types, capability flags, error codes and
@@ -27,8 +27,9 @@ limits. [Wire and Rust contract](../../API.md#fleetproto)
 - A credential file is local, versioned and saved atomically with mode 0600 on
   Unix. Loading checks private permissions and compares the stored public key
   with the key derived from its PKCS#8 value in constant time. The default
-  path follows `MINI_HARNESS_CONFIG_DIR`, `XDG_CONFIG_HOME/mini_harness`,
-  `HOME/.config/mini_harness`, then `./.mini_harness`.
+  path delegates to `paths::resolve_app_dir`: `MINI_HARNESS_CONFIG_DIR`,
+  `XDG_CONFIG_HOME/mini_harness`, `HOME/.config/mini_harness`, then
+  `./.mini_harness` (retaining relative XDG and non-UTF-8 inputs).
 - Registered IDs combine sanitized worker and host labels with a CSPRNG
   suffix. Selectors support literal IDs, `all`, tags and comma-separated
   unions. Upload IDs and session IDs have their own validators.

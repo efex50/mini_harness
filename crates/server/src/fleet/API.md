@@ -1,4 +1,4 @@
-<!-- synced_at: 8712929 -->
+<!-- synced_at: 9f6d83a -->
 
 ### fleet
 
@@ -1837,7 +1837,7 @@ pub fn now_unix() -> u64;
 
 - `sibling` — `<dir of tokens.json>/<name>`; `None` for memory-only servers.
 - `load` — Loads `path`, returning the default when there is no path or no file yet. A corrupt file is an error so it is never silently overwritten.
-- `save` skips serialization without a path. It writes compact JSON to an exclusive 0600 sibling, syncs and renames it. New directories request 0700 on Unix. The fixed .tmp name is removed before opening and retained on write or rename failure. A destination ending in .tmp uses a random sibling instead.
+- `save` skips serialization without a path. It writes compact JSON via `harness_core::private_file` (`create_private_dir_all` + `write_private_atomic` with `RenameMode::KeepOpen`) to an exclusive 0600 sibling, syncs and renames it. New directories request 0700 on Unix. The fixed .tmp name is removed before opening and retained on write or rename failure. A destination ending in .tmp uses a random sibling instead.
 - `save_logged` — `save` that only logs failures (the in-memory state stays authoritative).
 
 ### fleet::task_history
@@ -2489,7 +2489,7 @@ impl TokenStore {
 }
 ```
 
-- `default_token_store_path` — Returns the default path for `tokens.json`: `$MINI_HARNESS_CONFIG_DIR/tokens.json` -> `$XDG_CONFIG_HOME/mini_harness/tokens.json` -> `~/.config/mini_harness/tokens.json`.
+- `default_token_store_path` — Resolves `tokens.json` via `harness_core::paths::resolve_app_dir`: `$MINI_HARNESS_CONFIG_DIR/tokens.json` -> `$XDG_CONFIG_HOME/mini_harness/tokens.json` -> `$HOME/.config/mini_harness/tokens.json` -> `.mini_harness/tokens.json` (preserving relative XDG and non-UTF-8 inputs). `write_atomic_secure` persists via `harness_core::private_file` (`create_private_dir_all` + `write_private_atomic` with `RenameMode::CloseFirst`).
 - `register_internal_ctl_token` — Generates and registers an ephemeral in-memory controller token for the internal admin agent.  Never persisted to disk and only valid on loopback connections for `Role::Ctl`.
 - `register_internal_main_ctl_token` — Generates and registers an ephemeral in-memory controller token for the server Main Agent.  Never persisted to disk and only valid on loopback connections for `Role::Ctl`.
 - `is_token_revoked` — Returns `true` when `token_id` refers to a managed token whose status is `Revoked`. Synthetic or unknown principals (e.g. `"telegram"`, `"local"`, `"cli:admin"`) return `false`.

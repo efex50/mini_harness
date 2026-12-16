@@ -1,4 +1,4 @@
-<!-- synced_at: 3b853f5 -->
+<!-- synced_at: 9f6d83a -->
 # Admin server internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Admin HTTP contract](../../API.md#admin-http)
@@ -19,12 +19,12 @@ Security-lowering `PATCH /api/settings` requires Admin bearer authorization and 
 
 ## Streams, tunnels and archives
 
-`api/sse.rs` serves `/api/events`, `/api/agent/stream`, `/api/workers/:id/stream` and `/api/exec/:id/stream`. Streams send keepalives and revalidate active credentials. Retained event rings provide bounded catch-up where supported. Main Agent events reach native clients through controller RPC.
+`api/sse.rs` serves `/api/events`, `/api/agent/stream`, `/api/workers/:id/stream` and `/api/exec/:id/stream`. Streams send keepalives and revalidate active credentials. Retained event rings provide bounded catch-up where supported. `project_fleet_alert` (`sanitize_fleet_alert`) projects `FleetEvent` to strictly sanitized `harness_wire::fleet_alert::FleetAlert` values for `/api/events` `alert` frames (with scope/level filtering and `safe_id`). Main Agent events reach native clients through controller RPC.
 
 Native `fleet forward` opens a TCP tunnel over controller RPC. Admin HTTP lists and closes tunnels. Worker allowlists and consent still apply. The recording store reads `recordings/index.jsonl` and existing asciinema `.cast` files for authenticated list and download requests.
 
 ## Agent isolation
 
-`AdminAgent` uses the authenticated loopback MCP bridge. Server operation names, surface exposure (`ServerSurface::{Main, AdminMcp, TelegramAdmin}`, `SurfaceOffers`), schemas, ACP tool admission, read-only classification and approval levels live in `crate::ops` (`src/ops/`). `admin/tools.rs` is a thin wrapper over `ops`, and `admin/agent.rs` / `admin/agent/session.rs` call `render_admin_system_directive` from `ops::profile_tool_names(ServerSurface::AdminMcp, ...)` so the system prompt lists exactly the active MCP tools.
+`AdminAgent` uses the authenticated loopback MCP bridge (`admin/agent/bridge.rs`, sharing `harness_core::rpc::{BridgeToolCall, rpc_result, rpc_error}` and echoing explicit `null` IDs; `admin/api.rs` uses `harness_core::tls::TlsAcceptor`). Server operation names, surface exposure (`ServerSurface::{Main, AdminMcp, TelegramAdmin}`, `SurfaceOffers`), schemas, ACP tool admission, read-only classification and approval levels live in `crate::ops` (`src/ops/`). `admin/tools.rs` is a thin wrapper over `ops`, and `admin/agent.rs` / `admin/agent/session.rs` call `render_admin_system_directive` from `ops::profile_tool_names(ServerSurface::AdminMcp, ...)` so the system prompt lists exactly the active MCP tools.
 
 `AdminAgent` dispatch (`admin/agent/tools.rs`) computes surface/offers via `ops::surface_for_policy`, checks `ops::is_tool_admitted` and `ops::is_main_orchestration`, and resolves `ops::required_approval`. `run_approval_gate` caps human-prompted turns at `prompting_level()` even under `full-auto`, while internal/system turns without a prompter fall back to `full_auto_enabled_by()` Admin level. Loopback ACP permission handling (`admin/agent/bridge.rs`) uses `acp_permission_admits(main_tools, name)` so non-Main sessions never auto-allow `worker_*` proxies. The Admin token tool lists, freezes, unfreezes and revokes tokens; Main policy exposes only the list operation (`AutoModePolicy::ExcludedFromAutoAll`). Token creation and renewal go through human-operated Admin HTTP. The assistant stream carries redacted events and the Main Agent keeps zero subscribers on `admin_events_tx`.

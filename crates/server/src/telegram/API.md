@@ -1,4 +1,4 @@
-<!-- synced_at: 3b853f5 -->
+<!-- synced_at: 9f6d83a -->
 
 ### telegram
 
@@ -1169,7 +1169,7 @@ Related server types — [`FleetEvent`](../fleet/API.md#fleetevent), [`ScopeAppr
 pub async fn run_poller( client: TelegramClient, mut state: UpdateStateStore, poll_timeout_secs: u64, tx: mpsc::Sender<Update>, mut shutdown_rx: watch::Receiver<bool>, on_conflict: Arc<dyn Fn() + Send + Sync>, on_poll_error: Arc<dyn Fn() + Send + Sync>, );
 ```
 
-- `run_poller` — Runs the long-polling loop until `shutdown_rx` becomes `true`.  Never automatically invokes `deleteWebhook` on HTTP 409 Conflict — only logs a redacted warning and backs off exponentially up to 60s.
+- `run_poller` — Runs the long-polling loop until `shutdown_rx` becomes `true`.  Never automatically invokes `deleteWebhook` on HTTP 409 Conflict — only logs a redacted warning and uses a shared `next_delay` exponential backoff up to 60 s across independent 1 s transport/5xx error and 2 s 409 Conflict sequences (429 `retry_after` waits the server-supplied duration).
 
 Related server types — [`TelegramClient`](#telegramclient), [`Update`](#update), [`UpdateStateStore`](#updatestatestore).
 

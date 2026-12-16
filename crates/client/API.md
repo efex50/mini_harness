@@ -1,4 +1,4 @@
-<!-- synced_at: 3b853f5 -->
+<!-- synced_at: 9f6d83a -->
 # Client API
 
 Rust paths are relative to `client`. Signatures list public fields and variants and show inherent methods under their owning type. Imports, private fields, and bodies are omitted. Fallible operations use `anyhow::Result` unless the signature specifies a different result. Async bridges and executors use Tokio. Conditional platform behavior is called out with the relevant module. Internal and test helpers are outside this contract.
@@ -701,7 +701,7 @@ pub fn default_diag_log_path() -> Option<PathBuf>;
 
 ## escalation
 
-The context sends local subagent `ask` and `scope_request` as `HarnessEvent::PermissionPrompt` via the caller's event channel. Decisions are allow-once or deny and bind to the presented request. Channel closure or an unavailable decision resolves as denial.
+The context sends local subagent `ask` and `scope_request` as `HarnessEvent::PermissionPrompt` via `ChannelEscalator::with_receiver()` (`EscalationReceiver` / `EscalationReply`) and the caller's event channel. Decisions are allow-once or deny, bind to the presented request, and drop prompt forwarding if the requester closes. Channel closure or an unavailable decision resolves as denial.
 
 Types from dependencies → [`crates/harness-agent/API.md#HarnessEvent`](../harness-agent/API.md#acpcallbacks), → [`crates/harness-agent/API.md#EscalationContext`](../harness-agent/API.md#toolssubagent_broker).
 
@@ -758,7 +758,7 @@ impl LogForwarder {
 
 ## main_client
 
-`MainClient` is a cloneable view of the server-owned Main Agent. `connect` returns the client, an event receiver that closes on disconnect, and the raw attach payload. The auth file takes precedence over the environment token. `run_main_repl` can also accept an explicit token. Connection, attachment and RPC failures propagate as `anyhow::Error`. The server checks authorization; event parsers return zero or more recognized events for a wire value.
+`MainClient` is a cloneable view of the server-owned Main Agent. `connect` returns the client, an event receiver that closes on disconnect, and the raw attach payload. The auth file takes precedence over the environment token. `run_main_repl` can also accept an explicit token. Connection, attachment and RPC failures propagate as `anyhow::Error`. The server checks authorization; `parse_main_event` decodes [`harness_wire::main_events::MainEventBody`](../harness-wire/API.md#maineventbody) via `from_parts` (preferring frame `kind`, falling back to `payload.kind` for bare payloads; `Unknown` and un-decodable payloads yield no events; `ProvisionCard` extracts `request.profile` / `request.tags` with status `"pending"`).
 
 | JSON-RPC method | Payload and result |
 |---|---|
@@ -767,9 +767,9 @@ impl LogForwarder {
 | `main/cancel` | `{}`; requests cancellation. |
 | `main/approve` | `{req_id,allow}`; resolves an approval. |
 | `main/history` | `{limit}`; decoded into replay events. |
-| `main/event` | Server notification decoded into `MainEvent`; may expand a payload into multiple events. |
+| `main/event` | Server [`MainEventFrame`](../harness-wire/API.md#maineventframe) decoded via `MainEventBody` into `MainEvent`; may expand a payload into multiple events. |
 
-Types from dependencies → [`crates/harness-core/API.md#TlsClientOptions`](../harness-core/API.md#tlsclientoptions).
+Types from dependencies → [`crates/harness-core/API.md#TlsClientOptions`](../harness-core/API.md#tlsclientoptions), [`crates/harness-wire/API.md#MainEventFrame`](../harness-wire/API.md#maineventframe).
 
 ```rust
 pub const MAIN_TOKEN_ENV: &str = "MINI_HARNESS_MAIN_TOKEN";

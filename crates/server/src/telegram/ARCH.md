@@ -1,11 +1,11 @@
-<!-- synced_at: 3b853f5 -->
+<!-- synced_at: 9f6d83a -->
 # Telegram bridge internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Telegram API](API.md#telegram)
 
 ## Inbound routing and roles
 
-`TelegramHub` supports polling and webhook ingestion. Both normalize input and resolve the principal before command or conversation dispatch. Unauthorized chats and users are ignored and audited as `tg.denied`. The allowed target and role come from the bridge configuration and ACL store. Notify-role chats receive notification text without interactive approval buttons.
+`TelegramHub` supports polling (`poller.rs` shares `next_delay` doubling up to 60 s across independent 1 s error and 2 s 409 Conflict backoff sequences, keeping 429 `retry_after` separate) and webhook ingestion. Both normalize input and resolve the principal before command or conversation dispatch. Unauthorized chats and users are ignored and audited as `tg.denied`. The allowed target and role come from the bridge configuration and ACL store. Notify-role chats receive notification text without interactive approval buttons.
 
 `commands.rs` defines the built-in menu (via `define_commands!`, `CommandKind`, `ALL_SPECS`). `dispatch.rs` owns command routing and delegates account health/routing (`accounts.rs`, using `harness_agent::backends::selection::{remote_account_families, telegram_account_family}` for `/accounts add` usage and local-device-login errors), role candidate management (`/role` in `role_cmd.rs`, private Admin DM with 60s step-up), harness settings (`/settings` in `settings_cmd.rs`), bugs, update, yolo, ACL, projects and project policy operations. ACL commands include `/channel_token`, `/auth`, `/chats`, `/revoke_chat`, `/allow_user`, `/revoke_user` and `/users`. Operations include status, worker/task queries, approvals, cancel, modes, execution and questions. Queue controls route to the Main Agent (or busy chat session) inbox: `/steer <text>` queues a `Steer` item for mid-turn injection, `/steer! <text>` (also `/interrupt <text>`, parsed from raw text because Telegram command names cannot contain `!`) cancels the running turn and processes the message next, and `/queue [list | clear | drop <id>]` inspects or edits the queue. Busy prompts enqueue instead of rejecting and auto-drain at turn end; Notify-role chats are silently denied queue/steer writes (`tg.denied` audit). Configured chat targets route private Admin turns or project conversations. The operator's Telegram private DM and step-up protect sensitive Admin actions.
 

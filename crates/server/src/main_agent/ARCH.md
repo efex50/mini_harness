@@ -1,11 +1,11 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9f6d83a -->
 # Main Agent internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Main Agent API](API.md#main_agent)
 
 ## Turn and approval flow
 
-`MainAgentHub` composes one persistent `AdminAgent` with `AdminToolPolicy::main()`. It broadcasts its own redacted events and never subscribes to `admin_events_tx`. The turn mutex is non-reentrant. Pre-turn checks belong in `start_turn`, so an internal turn never reacquires that lock through a public prompt entry point. RAII finalization clears busy state. Clean RPC or policy errors preserve the live ACP session when the connection is healthy.
+`MainAgentHub` composes one persistent `AdminAgent` with `AdminToolPolicy::main()`. It broadcasts its own redacted events (`MainEvent` aliases `harness_wire::main_events::MainEventFrame`; `publish` accepts `MainEventBody`, redacts its payload, forwards `AdminAgent` viewer events via `MainEventBody::from_parts` and `FleetEvent` variants via `ProvisionCard`/`ProvisionResolved`/`WorkerApproval`/`WorkerApprovalResolved`, while `workflow.rs` publishes typed `Handoff*`/`Ask*` bodies) and never subscribes to `admin_events_tx`. The turn mutex is non-reentrant. Pre-turn checks belong in `start_turn`, so an internal turn never reacquires that lock through a public prompt entry point. RAII finalization clears busy state. Clean RPC or policy errors preserve the live ACP session when the connection is healthy.
 
 ## Queue, steer and interrupts
 
