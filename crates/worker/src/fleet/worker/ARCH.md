@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 7461fc4 -->
 # `fleet::worker` internal architecture
 
 This directory is the worker daemon core. `worker.rs` owns `WorkerConfig`, the private
