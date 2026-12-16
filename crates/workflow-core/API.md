@@ -271,11 +271,31 @@ pub struct DesignLoopInput {
     pub brief: String, pub panelists: Vec<PanelistSpec>,
     pub initiator: AgentTarget, // default Main
     pub cfg: LoopCfg, pub budget: Budget,
+    #[serde(default)]
+    pub prompt_config: Option<DesignPromptConfig>,
 }
 ```
 `LoopCfg` defaults: `max_rounds = DEFAULT_MAX_ROUNDS`, `TwoThirds`, `min_voters = 2`, `Parallel`,
 `Pause`, `Initiator`. `Budget` defaults: 600 s/call, 40 calls, no token/cost cap, zero usage,
 `warned = false`.
+
+### `struct DesignPromptConfig`
+
+```rust
+#[serde(default, deny_unknown_fields)]
+pub struct DesignPromptConfig {
+    pub review_tool: String,
+    pub edit_tool: String,
+    pub min_coverage_pct: u8,
+}
+```
+
+Import as `workflow_core::design_loop::DesignPromptConfig`. Defaults are `design_review`,
+`design_edit`, and `60`. Omitted or `null` input configuration uses these defaults. Tool names
+are trimmed, and blank names fall back to their defaults. The workflow persists the supplied
+configuration and uses it for Chair and reviewer prompts and their tool-call contracts.
+`min_coverage_pct` controls the threshold stated in the review prompt. The substantive-vote check
+uses 60%, and the built-in fenced payload parsers accept the default labels.
 
 ### Turn payloads (`design_loop::types`)
 ```rust
@@ -341,6 +361,8 @@ pub struct RoundState { pub round: u32, pub pending: BTreeMap<String, String>, p
 pub struct ChairState { pub pending: Option<String>, pub calls: u32, pub error: Option<String> }
 pub struct DesignLoopState {
     pub id: String, pub now_ms: u64, pub brief: String, pub cfg: LoopCfg, pub budget: Budget,
+    #[serde(default)]
+    pub prompt_config: DesignPromptConfig,
     pub chair: AgentTarget, pub phase: Phase, pub panelists: Vec<PanelistState>,
     pub draft: String, pub current_rev: u32, pub current_sha: String, pub rc_sha: Option<String>,
     pub revisions: Vec<RevMeta>, pub ledger: Ledger, pub round: u32, pub round_limit: u32,
@@ -353,6 +375,7 @@ impl DesignLoopState {
 }
 ```
 `Action`s: `actions[i]` is the meaning of `options[i]` in a `PendingAsk`.
+Persisted state that omits `prompt_config` loads with `DesignPromptConfig::default()`.
 
 ## Error conditions & preconditions
 

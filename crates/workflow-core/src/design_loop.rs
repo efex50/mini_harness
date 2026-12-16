@@ -11,6 +11,7 @@ mod types;
 
 pub use convergence::{converged, quorum};
 pub use parse::{parse_fenced_edit, parse_fenced_review};
+pub use state::DesignPromptConfig;
 pub use types::*;
 
 use serde_json::Value;

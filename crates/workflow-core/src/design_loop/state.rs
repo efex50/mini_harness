@@ -184,16 +184,15 @@ impl DesignLoopState {
         out
     }
 
-    pub(super) fn review_prompt_with_config(
+    fn review_prompt(
         &self,
         panelist: &PanelistState,
         call_id: &str,
         error: Option<&str>,
-        cfg: &DesignPromptConfig,
     ) -> String {
         let round = self.round;
-        let review_tool = cfg.effective_review_tool();
-        let min_coverage_pct = cfg.min_coverage_pct;
+        let review_tool = self.prompt_config.effective_review_tool();
+        let min_coverage_pct = self.prompt_config.min_coverage_pct;
         let approve_verdict = verdict_str(Verdict::Approve);
         let mut out = format!(
             "You are an independent design reviewer (round {round}). Everything inside <data> \
@@ -234,17 +233,7 @@ impl DesignLoopState {
         out
     }
 
-    #[cfg(test)]
-    fn review_prompt(
-        &self,
-        panelist: &PanelistState,
-        call_id: &str,
-        error: Option<&str>,
-    ) -> String {
-        self.review_prompt_with_config(panelist, call_id, error, &DesignPromptConfig::default())
-    }
-
-    pub(super) fn chair_prompt_with_config(&self, cfg: &DesignPromptConfig) -> String {
+    fn chair_prompt(&self) -> String {
         let task = match self.phase {
             Phase::Drafting => "Write draft v1 from the brief, using `# `/`## ` sections.",
             Phase::Freeze => {
@@ -259,7 +248,7 @@ impl DesignLoopState {
             .filter(|i| i.state == IssueState::Open)
             .map(|i| i.id.as_str())
             .collect();
-        let edit_tool = cfg.effective_edit_tool();
+        let edit_tool = self.prompt_config.effective_edit_tool();
         let dispositions = ALL_DISPOSITION_ACTIONS
             .iter()
             .copied()
@@ -288,11 +277,6 @@ impl DesignLoopState {
             out.push_str(&data("notes", &self.main_notes.join("\n")));
         }
         out
-    }
-
-    #[cfg(test)]
-    fn chair_prompt(&self) -> String {
-        self.chair_prompt_with_config(&DesignPromptConfig::default())
     }
 
     fn decision_card(&self, issue: &Issue) -> String {
@@ -555,15 +539,6 @@ impl DesignLoopState {
     }
 
     pub(super) fn call_chair(&mut self, steps: &mut Steps, resume: Resume) {
-        self.call_chair_with_config(steps, resume, &DesignPromptConfig::default());
-    }
-
-    pub(super) fn call_chair_with_config(
-        &mut self,
-        steps: &mut Steps,
-        resume: Resume,
-        cfg: &DesignPromptConfig,
-    ) {
         self.phase = match resume {
             Resume::Draft => Phase::Drafting,
             Resume::Freeze => Phase::Freeze,
@@ -579,14 +554,14 @@ impl DesignLoopState {
             self.id, self.round, self.chair_state.calls
         );
         self.chair_state.pending = Some(call_id.clone());
-        let mut prompt = self.chair_prompt_with_config(cfg);
+        let mut prompt = self.chair_prompt();
         prompt.push_str(&format!("call_id: {call_id}\n"));
         steps.push(WorkflowStep::RunAgents(vec![AgentCall {
             call_id,
             target: self.chair.clone(),
             prompt,
             tools: ToolGrant::DesignEdit,
-            output: OutputContract::ToolCall(cfg.effective_edit_tool().into()),
+            output: OutputContract::ToolCall(self.prompt_config.effective_edit_tool().into()),
             timeout_secs: self.budget.per_call_timeout_secs,
         }]));
     }
@@ -605,10 +580,6 @@ impl DesignLoopState {
 
     /// Dispatches missing reviews, or evaluates the round once every voter is accounted for.
     fn advance_review(&mut self, steps: &mut Steps) {
-        self.advance_review_with_config(steps, &DesignPromptConfig::default());
-    }
-
-    fn advance_review_with_config(&mut self, steps: &mut Steps, cfg: &DesignPromptConfig) {
         let round = self.round;
         let waiting: Vec<usize> = (0..self.panelists.len())
             .filter(|&i| {
@@ -637,7 +608,7 @@ impl DesignLoopState {
         if !self.reserve(steps, count, Resume::Review { round }) {
             return;
         }
-        let review_tool = cfg.effective_review_tool();
+        let review_tool = self.prompt_config.effective_review_tool();
         let mut calls = Vec::with_capacity(batch.len());
         for index in batch {
             let id = self.panelists[index].id.clone();
@@ -656,7 +627,7 @@ impl DesignLoopState {
                     id: id.clone(),
                     spec_ref: panelist.spec_ref.clone(),
                 },
-                prompt: self.review_prompt_with_config(panelist, &call_id, error, cfg),
+                prompt: self.review_prompt(panelist, &call_id, error),
                 tools: ToolGrant::DesignReview,
                 output: OutputContract::ToolCall(review_tool.into()),
                 timeout_secs: self.budget.per_call_timeout_secs,
@@ -1487,6 +1458,7 @@ impl DesignLoopState {
             round_limit: cfg.max_rounds,
             cfg,
             budget,
+            prompt_config: input.prompt_config.unwrap_or_default(),
             chair,
             phase: Phase::Drafting,
             panelists: voters
@@ -1586,9 +1558,8 @@ mod tests {
         tool
     }
 
-    #[test]
-    fn design_prompt_config_parameterizes_prompts_and_is_deterministic() {
-        let ctx = WorkflowCtx {
+    fn design_context() -> WorkflowCtx {
+        WorkflowCtx {
             id: "dl-cfg".into(),
             now_ms: 0,
             input: serde_json::json!({
@@ -1598,31 +1569,41 @@ mod tests {
                     {"id": "p2", "spec_ref": "b"}
                 ]
             }),
-        };
-        let mut state = DesignLoopState::new(&ctx).unwrap();
-        state.round = 1;
-        state.draft = "# 1. Overview\n## 2. Details\n".into();
-        state.current_sha = sha256_hex(state.draft.as_bytes());
-        let panelist = state.panelists[0].clone();
+        }
+    }
 
+    #[test]
+    fn legacy_input_and_state_default_prompt_config() {
+        let ctx = design_context();
+        let input: DesignLoopInput = serde_json::from_value(ctx.input.clone()).unwrap();
+        assert!(input.prompt_config.is_none());
+
+        let state = DesignLoopState::new(&ctx).unwrap();
         let default_cfg = DesignPromptConfig::default();
-        let review_default =
-            state.review_prompt_with_config(&panelist, "dl-cfg:r1:p1", None, &default_cfg);
-        assert_eq!(
-            review_default,
-            state.review_prompt(&panelist, "dl-cfg:r1:p1", None)
+        assert_eq!(state.prompt_config, default_cfg);
+        let mut legacy = serde_json::to_value(state).unwrap();
+        assert!(
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .remove("prompt_config")
+                .is_some()
         );
-        assert_eq!(
-            review_default,
-            state.review_prompt_with_config(&panelist, "dl-cfg:r1:p1", None, &default_cfg)
-        );
+        let restored: DesignLoopState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.prompt_config, default_cfg);
+    }
+
+    #[test]
+    fn default_prompt_spellings_match_the_workflow_protocol() {
+        let state = DesignLoopState::new(&design_context()).unwrap();
+        let review_default = state.review_prompt(&state.panelists[0], "dl-cfg:r1:p1", None);
         assert_eq!(
             extract_tool_from_prompt(&review_default),
-            default_cfg.effective_review_tool()
+            state.prompt_config.effective_review_tool()
         );
         assert!(review_default.contains(&format!(
             "at least {}% of these sections:",
-            default_cfg.min_coverage_pct
+            state.prompt_config.min_coverage_pct
         )));
         assert!(review_default.contains(&format!(
             "`{}` is not allowed in round 1.",
@@ -1630,12 +1611,10 @@ mod tests {
         )));
         assert!(!has_template_placeholder(&review_default));
 
-        let chair_default = state.chair_prompt_with_config(&default_cfg);
-        assert_eq!(chair_default, state.chair_prompt());
-        assert_eq!(chair_default, state.chair_prompt_with_config(&default_cfg));
+        let chair_default = state.chair_prompt();
         assert_eq!(
             extract_tool_from_prompt(&chair_default),
-            default_cfg.effective_edit_tool()
+            state.prompt_config.effective_edit_tool()
         );
         let (_, disp_tail) = chair_default
             .split_once("A disposition (")
@@ -1673,56 +1652,81 @@ mod tests {
             edit_tool: "".into(),
             min_coverage_pct: 60,
         };
-        assert_eq!(blank_cfg.effective_review_tool(), "design_review");
-        assert_eq!(blank_cfg.effective_edit_tool(), "design_edit");
+        assert_eq!(blank_cfg.effective_review_tool(), DEFAULT_REVIEW_TOOL);
+        assert_eq!(blank_cfg.effective_edit_tool(), DEFAULT_EDIT_TOOL);
+    }
 
-        let custom_cfg = DesignPromptConfig {
+    fn agent_calls(steps: &[WorkflowStep]) -> &[AgentCall] {
+        steps
+            .iter()
+            .find_map(|step| match step {
+                WorkflowStep::RunAgents(calls) => Some(calls.as_slice()),
+                _ => None,
+            })
+            .expect("agent calls")
+    }
+
+    fn assert_prompt_tool(call: &AgentCall, expected: &str) {
+        assert_eq!(extract_tool_from_prompt(&call.prompt), expected);
+        let (_, fenced) = call.prompt.split_once("(fallback: a final ```").unwrap();
+        let (fence_name, _) = fenced.split_once(" fenced JSON block").unwrap();
+        assert_eq!(fence_name, expected);
+        assert_eq!(call.output, OutputContract::ToolCall(expected.into()));
+        assert!(!has_template_placeholder(&call.prompt));
+    }
+
+    #[test]
+    fn prompt_config_round_trips_and_drives_deterministic_agent_calls() {
+        let config = DesignPromptConfig {
             review_tool: "custom_review".into(),
             edit_tool: "custom_edit".into(),
             min_coverage_pct: 75,
         };
-        let review_custom =
-            state.review_prompt_with_config(&panelist, "dl-cfg:r1:p1", None, &custom_cfg);
-        assert_eq!(extract_tool_from_prompt(&review_custom), "custom_review");
-        assert!(review_custom.contains("```custom_review fenced JSON block"));
-        assert!(review_custom.contains("at least 75% of these sections:"));
-        assert!(!review_custom.contains("design_review"));
-        assert!(!has_template_placeholder(&review_custom));
+        let mut ctx = design_context();
+        let mut input: DesignLoopInput = serde_json::from_value(ctx.input).unwrap();
+        input.prompt_config = Some(config.clone());
+        ctx.input = serde_json::to_value(input).unwrap();
+        let restored: DesignLoopInput = serde_json::from_value(ctx.input.clone()).unwrap();
+        assert_eq!(restored.prompt_config.as_ref(), Some(&config));
 
-        let chair_custom = state.chair_prompt_with_config(&custom_cfg);
-        assert_eq!(extract_tool_from_prompt(&chair_custom), "custom_edit");
-        assert!(chair_custom.contains("```custom_edit fenced JSON block"));
-        assert!(!chair_custom.contains("design_edit"));
-        assert!(!has_template_placeholder(&chair_custom));
+        let (state, steps) = DesignLoop.start(&ctx);
+        let (mut replay_state, replay_steps) = DesignLoop.start(&ctx);
+        let [chair] = agent_calls(&steps) else {
+            panic!("expected one Chair call");
+        };
+        assert_prompt_tool(chair, &config.edit_tool);
+        assert_eq!(chair.prompt, agent_calls(&replay_steps)[0].prompt);
 
-        let mut chair_steps = Vec::new();
-        state.call_chair_with_config(&mut chair_steps, Resume::Draft, &custom_cfg);
-        match chair_steps.as_slice() {
-            [WorkflowStep::RunAgents(calls)] => {
-                assert_eq!(calls.len(), 1);
-                assert_eq!(
-                    calls[0].output,
-                    OutputContract::ToolCall("custom_edit".into())
-                );
-                assert_eq!(extract_tool_from_prompt(&calls[0].prompt), "custom_edit");
-            }
-            other => panic!("expected RunAgents for chair, got {other:?}"),
-        }
-
-        let mut review_steps = Vec::new();
-        state.advance_review_with_config(&mut review_steps, &custom_cfg);
-        match review_steps.as_slice() {
-            [WorkflowStep::RunAgents(calls)] => {
-                assert_eq!(calls.len(), 2);
-                for call in calls {
-                    assert_eq!(
-                        call.output,
-                        OutputContract::ToolCall("custom_review".into())
-                    );
-                    assert_eq!(extract_tool_from_prompt(&call.prompt), "custom_review");
-                }
-            }
-            other => panic!("expected RunAgents for review, got {other:?}"),
+        let serialized = serde_json::to_string(&state).unwrap();
+        let restored: DesignLoopState = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.prompt_config, config);
+        let mut state = serde_json::from_str(&serialized).unwrap();
+        let edit = WorkflowEvent::AgentResult {
+            call_id: chair.call_id.clone(),
+            now_ms: 1,
+            outcome: AgentOutcome::Ok {
+                payload: serde_json::json!({
+                    "base_sha": restored.current_sha,
+                    "draft_markdown": "# 1. Overview\n## 2. Details\n",
+                }),
+                text_tail: String::new(),
+                usage: crate::AgentUsage::default(),
+                effective_target: "chair".into(),
+            },
+        };
+        let steps = DesignLoop.on_event(&mut state, edit.clone());
+        let replay_steps = DesignLoop.on_event(&mut replay_state, edit);
+        let reviews = agent_calls(&steps);
+        let replay_reviews = agent_calls(&replay_steps);
+        assert_eq!(reviews.len(), 2);
+        assert_eq!(reviews.len(), replay_reviews.len());
+        for (review, replay) in reviews.iter().zip(replay_reviews) {
+            assert_prompt_tool(review, &config.review_tool);
+            assert!(review.prompt.contains(&format!(
+                "at least {}% of these sections:",
+                config.min_coverage_pct
+            )));
+            assert_eq!(review.prompt, replay.prompt);
         }
     }
 }

@@ -18,7 +18,9 @@ use harness_core::permission::PermissionMode;
 use harness_core::tools::{ToolGroup, WorkspaceGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use workflow_core::design_loop::{Budget, DesignLoopInput, LoopCfg, PanelistSpec};
+use workflow_core::design_loop::{
+    Budget, DesignLoopInput, DesignPromptConfig, LoopCfg, PanelistSpec,
+};
 use workflow_core::direct::{DirectInput, OrchestrationPromptParams};
 use workflow_core::{
     AgentCall, AgentOutcome, AgentTarget, AgentUsage, ArtifactKey, FailKind, Outcome,
@@ -843,6 +845,11 @@ impl MainAgentHub {
                     },
                     cfg: panel.cfg.clone(),
                     budget: panel.budget.clone(),
+                    prompt_config: Some(DesignPromptConfig {
+                        review_tool: DesignTool::Review.name().into(),
+                        edit_tool: DesignTool::Edit.name().into(),
+                        ..DesignPromptConfig::default()
+                    }),
                 };
                 (
                     serde_json::to_value(input).map_err(|e| e.to_string())?,

@@ -24,8 +24,8 @@ use crate::acp::types::{
 use crate::admin::auth::AdminPrincipal;
 use crate::admin::tools::{
     ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_PROFILE_ENV, ADMIN_MCP_SERVER_NAME, ADMIN_MCP_TELEGRAM_ENV,
-    ASK_HUMAN_TOOL_NAME, TELEGRAM_TOOL_NAME, exec_telegram_tool, is_admin_mcp_tool,
-    is_admin_tool_read_only,
+    ASK_HUMAN_TOOL_NAME, AdminMcpOptions, TELEGRAM_TOOL_NAME, exec_telegram_tool,
+    is_admin_mcp_tool, is_admin_tool_read_only,
 };
 use crate::config::{BackendPreset, resolve_backend_command};
 use crate::fleet::ctl::{
@@ -39,6 +39,7 @@ use crate::fleet::tokens::{
     AdminLevel, INTERNAL_ADMIN_AGENT_TOKEN_ID, INTERNAL_MAIN_AGENT_TOKEN_ID, Role,
 };
 use crate::main_agent::MainAgentHub;
+use crate::ops::{ServerSurface, SurfaceOffers, profile_tool_names};
 use crate::rpc::{IncomingNotification, IncomingRequest, RpcClient};
 use crate::tls::TlsClientOptions;
 
@@ -77,7 +78,56 @@ const ADMIN_AGENT_WORKER_OUTPUT_MAX_BYTES: usize = 32 * 1024;
 /// or rotate credentials; a human admin creates tokens through the bearer Admin API.
 const TOKEN_CREATE_RETIRED_MSG: &str = "agents cannot create or rotate tokens (the action is retired); a human admin creates tokens through the Admin API.";
 
-const ADMIN_SYSTEM_DIRECTIVE: &str = "You are the mini_harness Server Main Agent (reachable only through authenticated Admin API clients such as Neovim, and Telegram admins). Use ONLY your mini-harness-admin MCP tools (admin_tokens, admin_connections, fleet). Never attempt built-in tools.\n\n";
+fn render_admin_system_directive(opts: AdminMcpOptions, with_telegram: bool) -> String {
+    let tools = profile_tool_names(
+        ServerSurface::AdminMcp,
+        SurfaceOffers::admin(opts, with_telegram),
+    );
+    format!(
+        "You are the mini_harness Server Main Agent (reachable only through authenticated Admin API clients such as Neovim, and Telegram admins). Use ONLY your {ADMIN_MCP_SERVER_NAME} MCP tools ({}). Never attempt built-in tools.\n\n",
+        tools.join(", "),
+    )
+}
 
 #[cfg(test)]
 mod audit_tests;
+
+#[cfg(test)]
+mod directive_tests {
+    use super::*;
+
+    #[test]
+    fn admin_directive_lists_exactly_the_active_mcp_profile_tools() {
+        for with_ask_human in [false, true] {
+            for with_telegram in [false, true] {
+                let opts = AdminMcpOptions {
+                    with_ask_human,
+                    ..AdminMcpOptions::default()
+                };
+                let directive = render_admin_system_directive(opts, with_telegram);
+                let (_, after_label) = directive.split_once(" MCP tools (").unwrap();
+                let (tools, _) = after_label.split_once(").").unwrap();
+                let listed: Vec<_> = tools.split(", ").collect();
+
+                let schemas = crate::ops::admin_mcp_schemas(false, opts, with_telegram);
+                let offered: Vec<_> = schemas
+                    .iter()
+                    .map(|schema| schema["name"].as_str().unwrap())
+                    .collect();
+                assert_eq!(listed, offered);
+            }
+        }
+    }
+
+    #[test]
+    fn admin_directive_rendering_is_deterministic() {
+        let opts = AdminMcpOptions {
+            with_ask_human: true,
+            ..AdminMcpOptions::default()
+        };
+        assert_eq!(
+            render_admin_system_directive(opts, true),
+            render_admin_system_directive(opts, true)
+        );
+    }
+}

@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use workflow_core::design_loop::{
-    Budget, ChairSpec, DesignLoopInput, LoopCfg, OnUnavailable, PanelistSpec, QuorumMode, RoundMode,
+    Budget, ChairSpec, DesignLoopInput, DesignPromptConfig, LoopCfg, OnUnavailable, PanelistSpec,
+    QuorumMode, RoundMode,
 };
 use workflow_core::{
     AgentCall, AgentOutcome, AgentTarget, AgentUsage, ArtifactKey, DesignLoop, FailKind, Outcome,
@@ -380,6 +381,11 @@ impl DesignPlan {
                 initiator: AgentTarget::Main,
                 cfg,
                 budget,
+                prompt_config: Some(DesignPromptConfig {
+                    review_tool: DesignTool::Review.name().into(),
+                    edit_tool: DesignTool::Edit.name().into(),
+                    ..DesignPromptConfig::default()
+                }),
             },
             members,
             grounded: args.read_only || (configured && panel.grounding == Grounding::Project),

@@ -750,10 +750,11 @@ pub(super) async fn execute_fleet_task(
     };
 
     let effective_prompt = if let Some(ref pol) = advisor {
-        format!(
-            "[Advisor enabled] You may consult a senior advisor model (up to {} calls, read-only) via `subagent(action=\"advise\", prompt=\"...\")` ONLY when genuinely stuck on a hard decision or blocker. Otherwise solve directly.\n\n{}",
+        format_advisor_prompt(
+            &task_prompt,
             pol.effective_max_calls(),
-            task_prompt
+            pol.backend.as_deref(),
+            pol.model.as_deref(),
         )
     } else {
         task_prompt
@@ -1150,4 +1151,135 @@ pub(super) async fn handle_remote_permission_prompt(
         decision_label
     );
     let _ = pending.reply.send(decision);
+}
+
+#[cfg(feature = "acp")]
+const fn advisor_subagent_tool() -> &'static str {
+    let tools = harness_agent::tools::HARNESS_TOOL_NAMES;
+    let target = b"subagent";
+    let mut i = 0;
+    while i < tools.len() {
+        let entry = tools[i].as_bytes();
+        if entry.len() == target.len() {
+            let mut j = 0;
+            let mut eq = true;
+            while j < entry.len() {
+                if entry[j] != target[j] {
+                    eq = false;
+                    break;
+                }
+                j += 1;
+            }
+            if eq {
+                return tools[i];
+            }
+        }
+        i += 1;
+    }
+    panic!("missing required `subagent` tool in HARNESS_TOOL_NAMES")
+}
+
+#[cfg(feature = "acp")]
+const ADVISOR_SUBAGENT_TOOL: &str = advisor_subagent_tool();
+#[cfg(feature = "acp")]
+const ADVISOR_ADVISE_ACTION: &str = harness_agent::tools::SubagentAction::Advise.as_str();
+#[cfg(feature = "acp")]
+static ADVISOR_PROMPT_PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "[Advisor enabled] You may call `{ADVISOR_SUBAGENT_TOOL}(action=\"{ADVISOR_ADVISE_ACTION}\", prompt=\"...\")` to consult a senior technical advisor if you get stuck (limits and advisor model are listed in the trailing [Advisor limits] line)."
+    )
+});
+
+/// Cache-stable leading prefix for advisor-enabled fleet tasks (equivalent to `harness_agent`'s
+/// `pub(super)` `ADVISOR_PROMPT_PREFIX`, built from the same public registry consts).
+#[cfg(feature = "acp")]
+fn advisor_prompt_prefix() -> &'static str {
+    ADVISOR_PROMPT_PREFIX.as_str()
+}
+
+/// Formats an advisor-enabled fleet prompt with the cache-stable leading prefix and trailing
+/// dynamic limits (matching `harness_agent::tools::subagent::args::format_advisor_prompt`).
+#[cfg(feature = "acp")]
+fn format_advisor_prompt(
+    task: &str,
+    max_calls: usize,
+    adv_backend: Option<&str>,
+    adv_model: Option<&str>,
+) -> String {
+    let task = task.replace("\r\n", "\n");
+    let adv_backend = adv_backend
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let adv_model = adv_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    format!(
+        "{}\n\n{task}\n\n[Advisor limits] up to {max_calls} {ADVISOR_ADVISE_ACTION} call(s); advisor: {adv_backend}/{adv_model}.",
+        advisor_prompt_prefix()
+    )
+}
+
+#[cfg(all(test, feature = "acp"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advisor_prompt_prefix_matches_registry_and_keeps_dynamic_limits_trailing() {
+        use harness_agent::tools::{HARNESS_TOOL_NAMES, SubagentAction};
+
+        let prefix = advisor_prompt_prefix();
+        assert!(HARNESS_TOOL_NAMES.contains(&ADVISOR_SUBAGENT_TOOL));
+        assert!(SubagentAction::ALL.contains(&SubagentAction::Advise));
+        let expected_call = format!("`{ADVISOR_SUBAGENT_TOOL}(action=\"{ADVISOR_ADVISE_ACTION}\"");
+        assert!(prefix.contains(&expected_call), "{prefix}");
+
+        let (_, after_call) = prefix
+            .split_once("You may call `")
+            .expect("advisor prefix call header");
+        let (tool_name, after_tool) = after_call
+            .split_once("(action=\"")
+            .expect("advisor prefix action header");
+        let (action_name, _) = after_tool
+            .split_once('"')
+            .expect("advisor prefix action closing quote");
+        assert!(
+            HARNESS_TOOL_NAMES.contains(&tool_name),
+            "unexpected tool `{tool_name}` in advisor prefix: {prefix}"
+        );
+        assert!(
+            SubagentAction::ALL
+                .iter()
+                .any(|action| action.as_str() == action_name),
+            "unexpected action `{action_name}` in advisor prefix: {prefix}"
+        );
+
+        assert!(!prefix.contains('{') && !prefix.contains('}'), "{prefix}");
+        assert!(!prefix.contains("\r\n"), "{prefix}");
+
+        let p1 = format_advisor_prompt("task A\r\nline2", 2, Some("claude"), Some("opus"));
+        let p2 = format_advisor_prompt("task B", 5, None, None);
+        assert!(p1.starts_with(prefix));
+        assert!(p2.starts_with(prefix));
+        assert!(!p1.contains("\r\n"), "{p1}");
+        assert!(!p1.contains('{') && !p1.contains('}'), "{p1}");
+        assert!(p1.ends_with(&format!(
+            "[Advisor limits] up to 2 {ADVISOR_ADVISE_ACTION} call(s); advisor: claude/opus."
+        )));
+        assert!(p2.ends_with(&format!(
+            "[Advisor limits] up to 5 {ADVISOR_ADVISE_ACTION} call(s); advisor: default/default."
+        )));
+    }
+
+    #[test]
+    fn advisor_prompt_is_deterministic_and_cached() {
+        assert!(std::ptr::eq(
+            advisor_prompt_prefix(),
+            advisor_prompt_prefix()
+        ));
+        let first = format_advisor_prompt("check fleet", 3, Some("agy"), Some("gemini-4-neon"));
+        let second = format_advisor_prompt("check fleet", 3, Some("agy"), Some("gemini-4-neon"));
+        assert_eq!(first, second);
+    }
 }

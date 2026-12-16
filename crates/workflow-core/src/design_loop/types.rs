@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::DEFAULT_MAX_ROUNDS;
+use super::{DEFAULT_MAX_ROUNDS, DesignPromptConfig};
 use crate::{AgentTarget, AgentUsage};
 
 // ---------------------------------------------------------------------------------------------
@@ -166,6 +166,8 @@ pub struct DesignLoopInput {
     pub cfg: LoopCfg,
     #[serde(default)]
     pub budget: Budget,
+    #[serde(default)]
+    pub prompt_config: Option<DesignPromptConfig>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -515,6 +517,8 @@ pub struct DesignLoopState {
     pub brief: String,
     pub cfg: LoopCfg,
     pub budget: Budget,
+    #[serde(default)]
+    pub prompt_config: DesignPromptConfig,
     pub chair: AgentTarget,
     pub phase: Phase,
     /// Voting panelists only; a panelist acting as Chair is not listed.

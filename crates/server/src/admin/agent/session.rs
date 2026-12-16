@@ -676,7 +676,15 @@ impl AdminAgent {
         let prompt_text = if is_first_turn {
             match self.main_hub() {
                 Some(hub) => format!("{}{note}{text}", hub.preamble()),
-                None => format!("{ADMIN_SYSTEM_DIRECTIVE}{note}{text}"),
+                None => {
+                    let opts = AdminMcpOptions {
+                        with_ask_human: self.cfg.policy.enable_ask_human,
+                        ..AdminMcpOptions::default()
+                    };
+                    let directive =
+                        render_admin_system_directive(opts, self.admin.telegram_hub().is_some());
+                    format!("{directive}{note}{text}")
+                }
             }
         } else {
             format!("{note}{text}")
