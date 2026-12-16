@@ -28,42 +28,207 @@ use crate::rpc::RpcClient;
 use crate::skills::{SkillIndex, SkillTier};
 #[cfg(all(test, unix))]
 use crate::tools::DESIGN_REVIEW_TOOL;
+use crate::tools::roles::{
+    EXTERNAL_CLI_AGENT_POLICY, const_join_parts, const_parts_len, const_str_eq,
+    required_harness_tool,
+};
 use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
 use crate::tools::{
     AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, DESIGN_EDIT_TOOL,
-    HARNESS_MCP_SERVER_NAME, INBOX_TOOL, KNOWLEDGE_TOOL, MCP_EXTRA_TOOLS_ENV, RemoteSubagentTarget,
-    SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard, agent_tool_descriptor, parse_extra_tools,
+    HARNESS_MCP_SERVER_NAME, HARNESS_TOOL_NAMES, INBOX_TOOL, KNOWLEDGE_TOOL, MCP_EXTRA_TOOLS_ENV,
+    RemoteSubagentTarget, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard,
+    agent_tool_descriptor, parse_extra_tools,
 };
 use crate::usage::{self, UsageKind};
 use harness_core::inbox::AgentInbox;
 use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 
-pub const STRICT_TOOLS_DIRECTIVE: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the `mini-harness` MCP tools (`ls`, `read`, `edit`, `shell`, `search`, `subagent`) for all filesystem, search, command, and subagent delegation operations. Do not invoke any built-in tools. Do NOT run external agent CLIs via shell/bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested in the prompt, and use the `subagent` tool for delegation instead.\n\n";
+const SHELL_TOOL: &str = required_harness_tool("shell");
+
+const STRICT_TOOLS_LEAD: &str = "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the enabled `";
+const STRICT_TOOLS_MID: &str = "` MCP tools (";
+const STRICT_TOOLS_TAIL: &str =
+    ") for all allowed operations. Do not invoke any built-in tools or tools outside this list.";
+
+const fn backticked_tools_len(tools: &[&str]) -> usize {
+    let mut len = 0;
+    let mut i = 0;
+    while i < tools.len() {
+        if i > 0 {
+            len += 2;
+        }
+        len += 2 + tools[i].len();
+        i += 1;
+    }
+    len
+}
+
+const fn join_backticked_tools<const N: usize>(tools: &[&str]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let mut out = 0;
+    let mut i = 0;
+    while i < tools.len() {
+        if i > 0 {
+            buf[out] = b',';
+            buf[out + 1] = b' ';
+            out += 2;
+        }
+        buf[out] = b'`';
+        out += 1;
+        let bytes = tools[i].as_bytes();
+        let mut j = 0;
+        while j < bytes.len() {
+            buf[out] = bytes[j];
+            out += 1;
+            j += 1;
+        }
+        buf[out] = b'`';
+        out += 1;
+        i += 1;
+    }
+    buf
+}
+
+const fn const_contains_str(haystack: &[&str], needle: &str) -> bool {
+    let mut i = 0;
+    while i < haystack.len() {
+        if const_str_eq(haystack[i], needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+const DEFAULT_STRICT_TOOL_LIST: &str = {
+    const LEN: usize = backticked_tools_len(HARNESS_TOOL_NAMES);
+    const BYTES: [u8; LEN] = join_backticked_tools::<LEN>(HARNESS_TOOL_NAMES);
+    match std::str::from_utf8(&BYTES) {
+        Ok(s) => s,
+        Err(_) => panic!("HARNESS_TOOL_NAMES produced invalid UTF-8"),
+    }
+};
+
+const DEFAULT_SHELL_POLICY_SPACE: &str = if const_contains_str(HARNESS_TOOL_NAMES, SHELL_TOOL) {
+    " "
+} else {
+    ""
+};
+
+const DEFAULT_SHELL_POLICY_TEXT: &str = if const_contains_str(HARNESS_TOOL_NAMES, SHELL_TOOL) {
+    EXTERNAL_CLI_AGENT_POLICY
+} else {
+    ""
+};
+
+pub const STRICT_TOOLS_DIRECTIVE: &str = {
+    const PARTS: &[&str] = &[
+        STRICT_TOOLS_LEAD,
+        HARNESS_MCP_SERVER_NAME,
+        STRICT_TOOLS_MID,
+        DEFAULT_STRICT_TOOL_LIST,
+        STRICT_TOOLS_TAIL,
+        DEFAULT_SHELL_POLICY_SPACE,
+        DEFAULT_SHELL_POLICY_TEXT,
+        "\n\n",
+    ];
+    const LEN: usize = const_parts_len(PARTS);
+    const BYTES: [u8; LEN] = const_join_parts::<LEN>(PARTS);
+    match std::str::from_utf8(&BYTES) {
+        Ok(s) => s,
+        Err(_) => panic!("STRICT_TOOLS_DIRECTIVE produced invalid UTF-8"),
+    }
+};
+
+const STRICT_TOOLS_NONE_DIRECTIVE: &str = {
+    const PARTS: &[&str] = &[
+        "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. No `",
+        HARNESS_MCP_SERVER_NAME,
+        "` MCP tools are enabled for this session. Do not attempt any tool calls; answer directly from the provided prompt and context.\n\n",
+    ];
+    const LEN: usize = const_parts_len(PARTS);
+    const BYTES: [u8; LEN] = const_join_parts::<LEN>(PARTS);
+    match std::str::from_utf8(&BYTES) {
+        Ok(s) => s,
+        Err(_) => panic!("STRICT_TOOLS_NONE_DIRECTIVE produced invalid UTF-8"),
+    }
+};
+
+fn effective_strict_tools(allowed_tools: Option<&[String]>, extra_tools: &[&str]) -> Vec<String> {
+    let mut tools: Vec<String> = match allowed_tools {
+        None => HARNESS_TOOL_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        Some([]) => return Vec::new(),
+        Some(list) => list.to_vec(),
+    };
+    for &extra in extra_tools {
+        if !tools.iter().any(|t| t == extra) {
+            tools.push(extra.to_string());
+        }
+    }
+    tools
+}
+
+fn render_strict_tools_directive<T: AsRef<str>>(tools: &[T]) -> String {
+    if tools.is_empty() {
+        return STRICT_TOOLS_NONE_DIRECTIVE.to_string();
+    }
+    let formatted = tools
+        .iter()
+        .map(|t| format!("`{}`", t.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shell_policy = if tools.iter().any(|t| t.as_ref() == SHELL_TOOL) {
+        format!(" {EXTERNAL_CLI_AGENT_POLICY}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{STRICT_TOOLS_LEAD}{HARNESS_MCP_SERVER_NAME}{STRICT_TOOLS_MID}{formatted}{STRICT_TOOLS_TAIL}{shell_policy}\n\n"
+    )
+}
 
 /// Formats the first-turn strict tools directive for the active `allowed_tools` allowlist.
 pub fn strict_tools_directive(allowed_tools: Option<&[String]>) -> std::borrow::Cow<'static, str> {
+    strict_tools_directive_with_extras(allowed_tools, &[])
+}
+
+/// Formats the first-turn strict tools directive for `allowed_tools` plus attached `extra_tools`.
+pub fn strict_tools_directive_with_extras(
+    allowed_tools: Option<&[String]>,
+    extra_tools: &[&str],
+) -> std::borrow::Cow<'static, str> {
     match allowed_tools {
-        None => std::borrow::Cow::Borrowed(STRICT_TOOLS_DIRECTIVE),
-        Some([]) => std::borrow::Cow::Borrowed(
-            "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. No `mini-harness` MCP tools are enabled for this session. Do not attempt any tool calls; answer directly from the provided prompt and context.\n\n",
-        ),
-        Some(tools) => {
-            let formatted = tools
-                .iter()
-                .map(|t| format!("`{t}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let shell_policy = if tools.iter().any(|t| t == "shell") {
-                " Do NOT run external agent CLIs via shell/bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke them if explicitly requested in the prompt, and use the `subagent` tool for delegation instead."
-            } else {
-                ""
-            };
-            std::borrow::Cow::Owned(format!(
-                "[System Constraint] All built-in agent tools are DISABLED and will be rejected by the host harness. You MUST exclusively use the enabled `mini-harness` MCP tools ({formatted}) for all allowed operations. Do not invoke any built-in tools or tools outside this list.{shell_policy}\n\n"
-            ))
+        None if extra_tools.is_empty() => std::borrow::Cow::Borrowed(STRICT_TOOLS_DIRECTIVE),
+        Some([]) => std::borrow::Cow::Borrowed(STRICT_TOOLS_NONE_DIRECTIVE),
+        _ => {
+            let enabled = effective_strict_tools(allowed_tools, extra_tools);
+            std::borrow::Cow::Owned(render_strict_tools_directive(&enabled))
         }
     }
+}
+
+/// Formats the first-turn notice for a remote-bridged ACP session.
+pub fn remote_workspace_notice(
+    client_ws: &str,
+    allowed_tools: Option<&[String]>,
+    extra_tools: &[&str],
+) -> String {
+    let enabled = effective_strict_tools(allowed_tools, extra_tools);
+    let tools_clause = if enabled.is_empty() {
+        format!("all {HARNESS_MCP_SERVER_NAME} tools")
+    } else {
+        format!(
+            "all {HARNESS_MCP_SERVER_NAME} tools ({})",
+            enabled.join(", ")
+        )
+    };
+    format!(
+        "[Remote workspace notice] You are connected via mini_harness remote bridge. Your ACP process runs on a central server in a neutral empty placeholder directory, while {tools_clause} execute directly on the client machine's real workspace: `{client_ws}`. Treat `{client_ws}` as the persistent shared workspace across turns and subagents, and ignore the server placeholder directory.\n\n"
+    )
 }
 
 /// Constant progress-update directive for interactive strict-mode sessions (keeps prefix cacheable).
@@ -1653,12 +1818,10 @@ impl AcpSession {
         }
         if self.first_turn.swap(false, Ordering::SeqCst) {
             if !self.allow_agent_tools {
-                let enabled = self.allowed_tools.as_ref().map(|tools| {
-                    let mut all = tools.clone();
-                    all.extend(self.extra_tools.iter().map(ToString::to_string));
-                    all
-                });
-                prompt_text.push_str(&strict_tools_directive(enabled.as_deref()));
+                prompt_text.push_str(&strict_tools_directive_with_extras(
+                    self.allowed_tools.as_deref(),
+                    &self.extra_tools,
+                ));
             }
             if let Some(primer) = self.primer.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 prompt_text.push_str(&primer);
@@ -1674,8 +1837,10 @@ impl AcpSession {
             if let Some(ref client_ws) = self.remote_workspace
                 && self.resumed_mode != Some("native session/load")
             {
-                prompt_text.push_str(&format!(
-                    "[Remote workspace notice] You are connected via mini_harness remote bridge. Your ACP process runs on a central server in a neutral empty placeholder directory, while all mini-harness tools (ls, read, edit, shell, search, subagent) execute directly on the client machine's real workspace: `{client_ws}`. Treat `{client_ws}` as the persistent shared workspace across turns and subagents, and ignore the server placeholder directory.\n\n"
+                prompt_text.push_str(&remote_workspace_notice(
+                    client_ws,
+                    self.allowed_tools.as_deref(),
+                    &self.extra_tools,
                 ));
             }
             if let Some(directive) = progress_directive(
@@ -2745,38 +2910,183 @@ mod plan_tests {
         );
     }
 
+    fn extract_strict_tool_names(rendered: &str) -> Vec<&str> {
+        let (_, after_open) = rendered
+            .split_once("MCP tools (")
+            .expect("strict directive missing MCP tools list");
+        let (list, _) = after_open
+            .split_once(") for all allowed operations.")
+            .expect("strict directive missing list terminator");
+        list.split(", ")
+            .map(|item| {
+                item.strip_prefix('`')
+                    .and_then(|s| s.strip_suffix('`'))
+                    .expect("strict directive tool should be backticked")
+            })
+            .collect()
+    }
+
+    fn extract_remote_notice_tool_names(rendered: &str) -> Vec<&str> {
+        let (_, after_open) = rendered
+            .split_once("tools (")
+            .expect("remote notice missing tools list");
+        let (list, _) = after_open
+            .split_once(") execute directly")
+            .expect("remote notice missing tools list terminator");
+        list.split(", ").collect()
+    }
+
     #[test]
     fn strict_tools_directive_adapts_to_allowed_tools() {
+        use crate::tools::EXTRA_TOOL_NAMES;
+
         assert_eq!(
             strict_tools_directive(None).as_ref(),
             STRICT_TOOLS_DIRECTIVE
         );
+        assert_eq!(
+            strict_tools_directive_with_extras(None, &[]).as_ref(),
+            STRICT_TOOLS_DIRECTIVE
+        );
+        assert_eq!(
+            render_strict_tools_directive(HARNESS_TOOL_NAMES),
+            STRICT_TOOLS_DIRECTIVE
+        );
+        assert_eq!(
+            extract_strict_tool_names(STRICT_TOOLS_DIRECTIVE),
+            HARNESS_TOOL_NAMES.to_vec()
+        );
+        assert!(STRICT_TOOLS_DIRECTIVE.contains(HARNESS_MCP_SERVER_NAME));
+        assert!(STRICT_TOOLS_DIRECTIVE.contains("`fleet`"));
+        assert!(STRICT_TOOLS_DIRECTIVE.contains(EXTERNAL_CLI_AGENT_POLICY));
+        assert!(
+            !STRICT_TOOLS_DIRECTIVE.contains('{') && !STRICT_TOOLS_DIRECTIVE.contains('}'),
+            "{STRICT_TOOLS_DIRECTIVE}"
+        );
+
+        let with_extras = strict_tools_directive_with_extras(None, EXTRA_TOOL_NAMES);
+        let expected_all: Vec<&str> = HARNESS_TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(EXTRA_TOOL_NAMES.iter().copied())
+            .collect();
+        assert_eq!(extract_strict_tool_names(&with_extras), expected_all);
+        assert!(with_extras.contains(EXTERNAL_CLI_AGENT_POLICY));
+        assert!(!with_extras.contains('{') && !with_extras.contains('}'));
+        assert_eq!(
+            with_extras,
+            strict_tools_directive_with_extras(None, EXTRA_TOOL_NAMES)
+        );
 
         let empty = strict_tools_directive(Some(&[]));
+        assert_eq!(
+            empty,
+            strict_tools_directive_with_extras(Some(&[]), EXTRA_TOOL_NAMES)
+        );
         assert!(
-            empty.contains("No `mini-harness` MCP tools are enabled"),
+            empty.contains(&format!(
+                "No `{HARNESS_MCP_SERVER_NAME}` MCP tools are enabled"
+            )),
             "{empty}"
         );
         assert!(
             empty.contains("Do not attempt any tool calls; answer directly from the provided prompt and context."),
             "{empty}"
         );
+        assert!(!empty.contains('{') && !empty.contains('}'));
 
-        let ro = strict_tools_directive(Some(&["ls".into(), "read".into(), "search".into()]));
-        assert!(ro.contains("(`ls`, `read`, `search`)"), "{ro}");
+        let ro_tools = ["ls", "read", "search"];
+        let ro_owned: Vec<String> = ro_tools.iter().map(ToString::to_string).collect();
+        let ro = strict_tools_directive(Some(&ro_owned));
+        assert_eq!(extract_strict_tool_names(&ro), ro_tools);
         assert!(!ro.contains("`shell`"), "{ro}");
         assert!(!ro.contains("`edit`"), "{ro}");
-        assert!(!ro.contains("agy -p"), "{ro}");
+        assert!(!ro.contains(EXTERNAL_CLI_AGENT_POLICY), "{ro}");
+        assert_eq!(ro, strict_tools_directive(Some(&ro_owned)));
 
-        let with_shell = strict_tools_directive(Some(&[
-            "ls".into(),
-            "read".into(),
-            "shell".into(),
-            "subagent".into(),
-        ]));
-        assert!(with_shell.contains("`agy -p`"), "{with_shell}");
-        assert!(with_shell.contains("`subagent`"), "{with_shell}");
-        assert!(STRICT_TOOLS_DIRECTIVE.contains("`agy -p`"));
+        let ro_extras = [EXTRA_TOOL_NAMES[0], EXTRA_TOOL_NAMES[5]];
+        let ro_with_extras = strict_tools_directive_with_extras(Some(&ro_owned), &ro_extras);
+        let expected_ro_extras: Vec<&str> = ro_tools.into_iter().chain(ro_extras).collect();
+        assert_eq!(
+            extract_strict_tool_names(&ro_with_extras),
+            expected_ro_extras
+        );
+        assert!(!ro_with_extras.contains(EXTERNAL_CLI_AGENT_POLICY));
+        assert_eq!(
+            ro_with_extras,
+            strict_tools_directive_with_extras(Some(&ro_owned), &ro_extras)
+        );
+
+        let with_shell_tools = ["ls", "read", "shell", "subagent"];
+        let with_shell_owned: Vec<String> =
+            with_shell_tools.iter().map(ToString::to_string).collect();
+        let with_shell = strict_tools_directive(Some(&with_shell_owned));
+        assert_eq!(extract_strict_tool_names(&with_shell), with_shell_tools);
+        assert!(
+            with_shell.contains(EXTERNAL_CLI_AGENT_POLICY),
+            "{with_shell}"
+        );
+        assert!(!with_shell.contains('{') && !with_shell.contains('}'));
+        assert_eq!(with_shell, strict_tools_directive(Some(&with_shell_owned)));
+    }
+
+    #[test]
+    fn remote_workspace_notice_adapts_to_registry_and_extras_deterministically() {
+        use crate::tools::EXTRA_TOOL_NAMES;
+
+        let ws = "/tmp/client-repo";
+        let default_notice = remote_workspace_notice(ws, None, &[]);
+        assert!(default_notice.contains(ws), "{default_notice}");
+        assert!(
+            default_notice.contains(HARNESS_MCP_SERVER_NAME),
+            "{default_notice}"
+        );
+        assert_eq!(
+            extract_remote_notice_tool_names(&default_notice),
+            HARNESS_TOOL_NAMES.to_vec()
+        );
+        assert!(!default_notice.contains('{') && !default_notice.contains('}'));
+        assert_eq!(default_notice, remote_workspace_notice(ws, None, &[]));
+
+        let with_extras = remote_workspace_notice(ws, None, EXTRA_TOOL_NAMES);
+        let expected_all: Vec<&str> = HARNESS_TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(EXTRA_TOOL_NAMES.iter().copied())
+            .collect();
+        assert_eq!(extract_remote_notice_tool_names(&with_extras), expected_all);
+        assert!(!with_extras.contains('{') && !with_extras.contains('}'));
+        assert_eq!(
+            with_extras,
+            remote_workspace_notice(ws, None, EXTRA_TOOL_NAMES)
+        );
+
+        let subset = ["ls", "read", "search"];
+        let subset_owned: Vec<String> = subset.iter().map(ToString::to_string).collect();
+        let extras = [EXTRA_TOOL_NAMES[0]];
+        let restricted = remote_workspace_notice(ws, Some(&subset_owned), &extras);
+        let expected_restricted: Vec<&str> = subset.into_iter().chain(extras).collect();
+        assert_eq!(
+            extract_remote_notice_tool_names(&restricted),
+            expected_restricted
+        );
+        assert_eq!(
+            restricted,
+            remote_workspace_notice(ws, Some(&subset_owned), &extras)
+        );
+
+        let empty = remote_workspace_notice(ws, Some(&[]), EXTRA_TOOL_NAMES);
+        assert!(
+            empty.contains(&format!(
+                "all {HARNESS_MCP_SERVER_NAME} tools execute directly"
+            )),
+            "{empty}"
+        );
+        assert!(!empty.contains("tools ()"), "{empty}");
+        assert_eq!(
+            empty,
+            remote_workspace_notice(ws, Some(&[]), EXTRA_TOOL_NAMES)
+        );
     }
 
     #[test]

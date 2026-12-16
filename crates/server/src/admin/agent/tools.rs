@@ -99,20 +99,14 @@ impl AdminAgent {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing 'name' parameter".to_string()))?;
         let main = self.cfg.policy.main_tools;
-        let is_ask_human = name == ASK_HUMAN_TOOL_NAME && self.cfg.policy.enable_ask_human;
+        let (surface, offers) =
+            crate::ops::surface_for_policy(&self.cfg.policy, self.admin.telegram_hub().is_some());
         let proxy_spec = if main {
             workspace::worker_proxy_spec(name)
         } else {
             None
         };
-        let known = if main {
-            crate::main_agent::tools::is_main_tool(name) || proxy_spec.is_some()
-        } else {
-            ADMIN_TOOL_NAMES.contains(&name)
-                || name == "inbox"
-                || is_ask_human
-                || (name == TELEGRAM_TOOL_NAME && self.admin.telegram_hub().is_some())
-        };
+        let known = crate::ops::is_tool_admitted(surface, offers, name);
         if !known {
             let safe_name = sanitize_unknown_tool_name(name);
             let msg = format!("unknown admin tool: {safe_name}");
@@ -161,7 +155,7 @@ impl AdminAgent {
             self.audit_agent_refusal(name, &summarize_admin_call(name, &args), msg);
             return Ok(json!({ "output": msg, "isError": true }));
         }
-        let orchestration = main && !matches!(name, "admin_tokens" | "fleet" | "inbox");
+        let orchestration = main && crate::ops::is_main_orchestration(name);
         // Validate arguments BEFORE any approval exists: a malformed call must never prompt a
         // human. (Orchestration tools are validated by `hub.prevalidate_tool_call` below.)
         if !orchestration && let Err(err) = validate_admin_tool_args(name, &args) {
@@ -174,15 +168,7 @@ impl AdminAgent {
             }));
             return Ok(json!({ "output": msg, "isError": true }));
         }
-        let gate = if orchestration {
-            crate::main_agent::tools::required_approval(name, &args)
-        } else if name == "inbox" || is_ask_human || is_admin_tool_read_only(name, &args) {
-            None
-        } else if is_token_mutation(name, &args) || name == TELEGRAM_TOOL_NAME {
-            Some(AdminLevel::Admin)
-        } else {
-            Some(AdminLevel::Operator)
-        };
+        let gate = crate::ops::required_approval(surface, name, &args);
 
         let summary = summarize_admin_call(name, &args);
         let token_mutation = is_token_mutation(name, &args);

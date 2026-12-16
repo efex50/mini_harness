@@ -7,6 +7,7 @@ pub mod knowledge;
 #[cfg(test)]
 mod listener_tests;
 pub mod main_agent;
+pub mod ops;
 pub mod profile;
 pub mod project_gate;
 pub mod project_naming;

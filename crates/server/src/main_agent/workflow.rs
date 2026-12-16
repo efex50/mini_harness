@@ -5,19 +5,21 @@
 //! are resolved against operator configuration only.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use harness_agent::oneshot::{self, CaptureSpec, FailureKind, OneshotRequest};
-use harness_agent::settings::{CustomBackendSpec, TargetSpec, parse_target_spec};
+use harness_agent::settings::{CustomBackendSpec, SUBAGENT_ROLES, TargetSpec, parse_target_spec};
 use harness_agent::tools::design::DesignTool;
+use harness_agent::tools::roles::{EXTERNAL_CLI_AGENT_POLICY, ROLE_CUSTOM};
 use harness_core::fleet::redact::redact_secrets;
 use harness_core::net_policy::{NetPolicy, PodmanLimits, PodmanPolicy};
 use harness_core::permission::PermissionMode;
-use harness_core::tools::WorkspaceGuard;
+use harness_core::tools::{ToolGroup, WorkspaceGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workflow_core::design_loop::{Budget, DesignLoopInput, LoopCfg, PanelistSpec};
+use workflow_core::direct::{DirectInput, OrchestrationPromptParams};
 use workflow_core::{
     AgentCall, AgentOutcome, AgentTarget, AgentUsage, ArtifactKey, FailKind, Outcome,
     OutputContract, ToolGrant, WorkflowCtx, WorkflowEvent, WorkflowStep,
@@ -722,6 +724,20 @@ fn data_block(label: &str, content: &str) -> String {
     format!("<data source=\"{label}\">\n{content}\n</data>\n\n")
 }
 
+fn direct_orchestration_params() -> &'static OrchestrationPromptParams {
+    static PARAMS: OnceLock<OrchestrationPromptParams> = OnceLock::new();
+    PARAMS.get_or_init(|| OrchestrationPromptParams {
+        subagent_tool: ToolGroup::Subagent.as_str().to_string(),
+        roles: SUBAGENT_ROLES
+            .iter()
+            .copied()
+            .filter(|role| *role != ROLE_CUSTOM)
+            .map(str::to_string)
+            .collect(),
+        external_cli_policy: EXTERNAL_CLI_AGENT_POLICY.to_string(),
+    })
+}
+
 impl MainAgentHub {
     pub fn list_handoffs(&self) -> Vec<Handoff> {
         self.handoffs
@@ -844,8 +860,14 @@ impl MainAgentHub {
                 }) {
                     return Err(format!("project `{}` already has an active handoff", p.id));
                 }
+                let input = DirectInput {
+                    title: req.title.clone(),
+                    spec: req.spec.clone(),
+                    acceptance: req.acceptance.clone(),
+                    orchestration: direct_orchestration_params().clone(),
+                };
                 (
-                    json!({ "title": req.title, "spec": req.spec, "acceptance": req.acceptance }),
+                    serde_json::to_value(input).map_err(|e| e.to_string())?,
                     None,
                 )
             }
@@ -3045,5 +3067,45 @@ mod tests {
         let out = hub.apply_full_auto_handoff_directive("handoff body".to_string());
         assert!(out.contains(super::super::FULL_AUTO_DIRECTIVE), "{out}");
         assert!(out.ends_with("handoff body"), "{out}");
+    }
+
+    #[test]
+    fn direct_handoff_injects_registry_orchestration_params() {
+        use workflow_core::Workflow;
+
+        let params = direct_orchestration_params();
+        assert_eq!(params.subagent_tool, ToolGroup::Subagent.as_str());
+        assert_eq!(params.external_cli_policy, EXTERNAL_CLI_AGENT_POLICY);
+        let expected_roles: Vec<String> = SUBAGENT_ROLES
+            .iter()
+            .copied()
+            .filter(|role| *role != ROLE_CUSTOM)
+            .map(str::to_string)
+            .collect();
+        assert_eq!(params.roles, expected_roles);
+
+        let input = DirectInput {
+            title: "Sync".into(),
+            spec: "Check prompt".into(),
+            acceptance: vec!["Green".into()],
+            orchestration: params.clone(),
+        };
+        let ctx = WorkflowCtx {
+            id: "h-parity".into(),
+            now_ms: 0,
+            input: serde_json::to_value(input).unwrap(),
+        };
+        let (_, steps_a) = workflow_core::Direct.start(&ctx);
+        let (_, steps_b) = workflow_core::Direct.start(&ctx);
+        assert_eq!(steps_a, steps_b);
+        let prompt = match steps_a.as_slice() {
+            [WorkflowStep::PromptManager(prompt)] => prompt,
+            other => panic!("expected PromptManager, got {other:?}"),
+        };
+        assert!(prompt.contains(&format!("via the `{}` tool:", ToolGroup::Subagent.as_str())));
+        for role in &expected_roles {
+            assert!(prompt.contains(&format!("`{role}`")), "missing role {role}");
+        }
+        assert!(prompt.contains(EXTERNAL_CLI_AGENT_POLICY));
     }
 }

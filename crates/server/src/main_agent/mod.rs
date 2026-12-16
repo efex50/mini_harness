@@ -91,39 +91,7 @@ impl MainApprovalMode {
     }
 
     pub(crate) fn allows(self, tool_name: &str, args: &Value) -> bool {
-        // Same default as the tool implementations.
-        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-        match self {
-            Self::Ask => false,
-            Self::AutoSafe => matches!(
-                (tool_name, action),
-                (
-                    "handoff",
-                    "list" | "start" | "reply" | "cancel" | "status" | "transcript"
-                ) | ("schedule", "create" | "cancel" | "list")
-                    | ("main_memory", _)
-                    | ("knowledge", _)
-                    | ("bug_report", _)
-                    | ("diagnostics", _)
-                    | ("skill_read", _)
-                    | (
-                        "project",
-                        "create" | "pause" | "annotate" | "list" | "show" | "approvals_list"
-                    )
-                    | ("telegram", "status" | "get_commands" | "list" | "notify")
-            ),
-            // Provisioning, self-updates, and token management always need a human in AutoAll.
-            // Descriptor-derived `worker_*` proxies are Main tools like any other: a worker-side
-            // write/exec that needs an operator is auto-approved here only (and only when G11
-            // lets the prompting principal's level cover it); worker policy still applies.
-            Self::AutoAll => {
-                !matches!(tool_name, "provision" | "update_request" | "admin_tokens")
-                    && tools::is_main_tool(tool_name)
-            }
-            // Human-enabled FullAuto explicitly allows every Main Agent tool (incl. provision,
-            // update_request, admin_tokens).
-            Self::FullAuto => tools::is_main_tool(tool_name),
-        }
+        crate::ops::main_mode_allows(self, tool_name, args)
     }
 }
 

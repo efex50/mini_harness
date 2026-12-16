@@ -339,11 +339,11 @@ pub(super) fn prepare_run_with_allowed(
     // go to a trailing line so the prefix is byte-identical across runs.
     let task = args.prompt.replace("\r\n", "\n");
     let mut prompt = if let Some(ref adv) = advisor {
-        let max_calls = adv.effective_max_calls();
-        let adv_backend = adv.backend.as_deref().unwrap_or("default");
-        let adv_model = adv.model.as_deref().unwrap_or("default");
-        format!(
-            "{ADVISOR_PROMPT_PREFIX}\n\n{task}\n\n[Advisor limits] up to {max_calls} advise call(s); advisor: {adv_backend}/{adv_model}."
+        format_advisor_prompt(
+            &task,
+            adv.effective_max_calls(),
+            adv.backend.as_deref(),
+            adv.model.as_deref(),
         )
     } else {
         task
@@ -683,7 +683,7 @@ mod remote_tests {
         assert_eq!(p2.remote_backend_override, Some(BackendPreset::Claude));
         assert_eq!(p2.config.model.as_deref(), Some("opus"));
         assert_eq!(p2.config.reasoning.as_deref(), Some("max"));
-        assert!(p2.prompt.starts_with(roles::MANAGER_DIRECTIVE));
+        assert!(p2.prompt.starts_with(roles::manager_directive()));
 
         // Convenience `backend: "fast"` form works remotely too.
         let p3 = prepare_run_with_allowed(
@@ -701,7 +701,7 @@ mod remote_tests {
         assert_eq!(p3.remote_role.as_deref(), Some("fast"));
         assert_eq!(p3.remote_backend_override, None);
 
-        // `advisor` works remotely and gets the ADVISOR_DIRECTIVE prefix.
+        // `advisor` works remotely and gets the advisor directive prefix.
         let p4 = prepare_run_with_allowed(
             &guard,
             &SubagentArgs {
@@ -716,7 +716,7 @@ mod remote_tests {
         .unwrap();
         assert_eq!(p4.remote_role.as_deref(), Some("advisor"));
         assert_eq!(p4.remote_backend_override, None);
-        assert!(p4.prompt.starts_with(roles::ADVISOR_DIRECTIVE));
+        assert!(p4.prompt.starts_with(roles::advisor_directive()));
 
         // `research` stays rejected remotely.
         for bad_role in ["research", "research/claude"] {
@@ -735,5 +735,38 @@ mod remote_tests {
             .unwrap();
             assert!(err.to_string().contains("not available"), "{err}");
         }
+    }
+
+    #[test]
+    fn advisor_prompt_prefix_uses_registry_facts_and_is_deterministic() {
+        use crate::tools::{HARNESS_TOOL_NAMES, SubagentAction};
+
+        let advise = SubagentAction::Advise.as_str();
+        assert!(HARNESS_TOOL_NAMES.contains(&"subagent"));
+        assert!(SubagentAction::ALL.contains(&SubagentAction::Advise));
+        assert!(
+            ADVISOR_PROMPT_PREFIX.contains(&format!("`subagent(action=\"{advise}\"")),
+            "{ADVISOR_PROMPT_PREFIX}"
+        );
+        assert!(
+            !ADVISOR_PROMPT_PREFIX.contains('{') && !ADVISOR_PROMPT_PREFIX.contains('}'),
+            "{ADVISOR_PROMPT_PREFIX}"
+        );
+
+        let a1 = format_advisor_prompt("line1\r\nline2", 3, Some("claude"), Some("opus"));
+        let a2 = format_advisor_prompt("line1\r\nline2", 3, Some("claude"), Some("opus"));
+        assert_eq!(a1, a2);
+        assert!(!a1.contains("\r\n"), "{a1}");
+        assert!(!a1.contains('{') && !a1.contains('}'), "{a1}");
+        assert!(a1.starts_with(ADVISOR_PROMPT_PREFIX));
+        assert!(a1.ends_with(&format!(
+            "[Advisor limits] up to 3 {advise} call(s); advisor: claude/opus."
+        )));
+
+        let b = format_advisor_prompt("other", 5, None, None);
+        assert!(b.starts_with(ADVISOR_PROMPT_PREFIX));
+        assert!(b.ends_with(&format!(
+            "[Advisor limits] up to 5 {advise} call(s); advisor: default/default."
+        )));
     }
 }

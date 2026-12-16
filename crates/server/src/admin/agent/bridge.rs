@@ -4,15 +4,13 @@ use super::*;
 
 const BRIDGE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-/// Reserved prefix of the Main Agent's descriptor-derived worker workspace proxies.
-const WORKER_PROXY_PREFIX: &str = "worker_";
 
 /// Whether an ACP permission request for the recognized admin MCP tool `name` may be allowed
 /// for an agent with `main_tools`. Worker workspace proxies exist only on the Main Agent; every
 /// other agent (Admin, Telegram) must never auto-allow them. All other recognized names keep
 /// their historical behavior (the call itself is still admitted or refused by the tool handler).
 pub(super) fn acp_permission_admits(main_tools: bool, name: &str) -> bool {
-    main_tools || !name.starts_with(WORKER_PROXY_PREFIX)
+    main_tools || !name.starts_with(crate::ops::WORKER_PROXY_PREFIX)
 }
 
 impl AdminAgent {

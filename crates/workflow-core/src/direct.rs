@@ -1,5 +1,7 @@
 //! Built-in `"direct"` workflow: one handoff envelope to the Middle Manager, one strict report.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -14,6 +16,8 @@ const CANONICAL_REPORT_KEYS: [&str; 5] = [
     "tests",
     "open_questions",
 ];
+const DEFAULT_SUBAGENT_TOOL: &str = "subagent";
+const DEFAULT_EXTERNAL_CLI_POLICY: &str = "Do NOT run external agent CLIs via bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own. ONLY invoke an external CLI agent via shell `-p` if explicitly requested in the prompt (e.g. \"şu ajanı şu komutla dene\").";
 
 pub const ORCHESTRATION_INSTRUCTIONS: &str = "\
 ## Orchestration Rules
@@ -22,23 +26,158 @@ pub const ORCHESTRATION_INSTRUCTIONS: &str = "\
 - Do NOT run external agent CLIs via bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own. ONLY invoke an external CLI agent via shell `-p` if explicitly requested in the prompt (e.g. \"şu ajanı şu komutla dene\").
 ";
 
-const REPORT_INSTRUCTIONS: &str = "\
-## Final Report Format
-End your final message with a ```handoff_report fenced block containing a single strict JSON object.
-Fields:
-- `status` (required): `\"done\" | \"partial\" | \"blocked\" | \"failed\"`
-- `summary` (required): string summarizing the outcome, blocker, or failure
-- `changed_files` (optional): string array of modified file paths (default `[]`)
-- `tests` (optional): string, object, or array describing test verification
-- `open_questions` (optional): string array of questions for the human (default `[]`)
+/// Caller-injected orchestration facts for [`orchestration_instructions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrchestrationPromptParams {
+    pub subagent_tool: String,
+    pub roles: Vec<String>,
+    pub external_cli_policy: String,
+}
 
-Even if blocked, failed, or a tool call was denied, you MUST still end your final message with a valid ```handoff_report JSON block using `\"status\": \"blocked\"` or `\"failed\"`.
+impl Default for OrchestrationPromptParams {
+    fn default() -> Self {
+        Self {
+            subagent_tool: DEFAULT_SUBAGENT_TOOL.to_string(),
+            roles: vec![
+                "fast".to_string(),
+                "designer".to_string(),
+                "coder".to_string(),
+                "advisor".to_string(),
+                "research".to_string(),
+            ],
+            external_cli_policy: DEFAULT_EXTERNAL_CLI_POLICY.to_string(),
+        }
+    }
+}
 
-Example:
-```handoff_report
-{\"status\":\"done\",\"summary\":\"Implemented the requested change and verified tests.\",\"changed_files\":[\"src/lib.rs\"],\"tests\":\"cargo test passed\",\"open_questions\":[]}
-```
-";
+fn role_description(role: &str) -> Option<&'static str> {
+    match role {
+        "fast" => Some("quick codebase scanning, searches, summaries, mechanical checks"),
+        "designer" => Some("architecture, specs, prompt/UI design"),
+        "coder" => Some("code implementation and tests"),
+        "advisor" => Some("senior review, second opinion, hard trade-offs"),
+        "research" => Some("web research when available locally"),
+        _ => None,
+    }
+}
+
+fn format_role_list(roles: &[String]) -> String {
+    let formatted: Vec<String> = roles
+        .iter()
+        .map(|role| role.trim())
+        .filter(|role| !role.is_empty())
+        .map(|role| match role_description(role) {
+            Some(desc) => format!("`{role}` ({desc})"),
+            None => format!("`{role}`"),
+        })
+        .collect();
+    match formatted.len() {
+        0 => String::new(),
+        1 => formatted[0].clone(),
+        2 => format!("{} and {}", formatted[0], formatted[1]),
+        n => format!(
+            "{}, and {}",
+            formatted[..n - 1].join(", "),
+            formatted[n - 1]
+        ),
+    }
+}
+
+/// Renders the `## Orchestration Rules` section deterministically for `params` (LF-only).
+pub fn orchestration_instructions(params: &OrchestrationPromptParams) -> String {
+    let tool = match params.subagent_tool.trim() {
+        "" => DEFAULT_SUBAGENT_TOOL,
+        non_empty => non_empty,
+    };
+    let roles_list = format_role_list(&params.roles);
+    let delegation_line = if roles_list.is_empty() {
+        format!(
+            "- ALWAYS delegate work to role subagents via the `{tool}` tool. Reuse a worker via `resume_session` for sequential work; spawn separate workers only for parallel tasks.\n"
+        )
+    } else {
+        format!(
+            "- ALWAYS delegate work to role subagents via the `{tool}` tool: {roles_list}. Reuse a worker via `resume_session` for sequential work; spawn separate workers only for parallel tasks.\n"
+        )
+    };
+    let policy = match params.external_cli_policy.trim() {
+        "" => DEFAULT_EXTERNAL_CLI_POLICY,
+        non_empty => non_empty,
+    };
+    format!(
+        "## Orchestration Rules\n\
+         - Act strictly as a Project Manager / Orchestrator: do NOT perform all codebase exploration, architecture design, implementation, and review monolithically in your own session (that burns a single account's 5-hour quota).\n\
+         {delegation_line}\
+         - {policy}\n"
+    )
+    .replace("\r\n", "\n")
+}
+
+fn build_report_instructions() -> String {
+    let statuses = ReportStatus::ALL
+        .iter()
+        .map(|status| format!("\"{}\"", status.as_str()))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut fields = String::new();
+    let mut example_pairs = Vec::with_capacity(CANONICAL_REPORT_KEYS.len());
+    for key in CANONICAL_REPORT_KEYS {
+        let (desc, example_val) = match key {
+            "status" => (
+                format!("(required): `{statuses}`"),
+                format!("\"{}\"", ReportStatus::Done.as_str()),
+            ),
+            "summary" => (
+                "(required): string summarizing the outcome, blocker, or failure".to_string(),
+                "\"Implemented the requested change and verified tests.\"".to_string(),
+            ),
+            "changed_files" => (
+                "(optional): string array of modified file paths (default `[]`)".to_string(),
+                "[\"src/lib.rs\"]".to_string(),
+            ),
+            "tests" => (
+                "(optional): string, object, or array describing test verification".to_string(),
+                "\"cargo test passed\"".to_string(),
+            ),
+            "open_questions" => (
+                "(optional): string array of questions for the human (default `[]`)".to_string(),
+                "[]".to_string(),
+            ),
+            _ => (
+                "(optional): additional report field".to_string(),
+                "null".to_string(),
+            ),
+        };
+        fields.push_str(&format!("- `{key}` {desc}\n"));
+        example_pairs.push(format!("\"{key}\":{example_val}"));
+    }
+    let status_key = CANONICAL_REPORT_KEYS
+        .iter()
+        .copied()
+        .find(|key| *key == "status")
+        .unwrap_or(CANONICAL_REPORT_KEYS[0]);
+    format!(
+        "## Final Report Format\n\
+         End your final message with a ```handoff_report fenced block containing a single strict JSON object.\n\
+         Fields:\n\
+         {fields}\n\
+         Even if blocked, failed, or a tool call was denied, you MUST still end your final message with a valid ```handoff_report JSON block using `\"{status_key}\": \"{}\"` or `\"{}\"`.\n\n\
+         Example:\n\
+         ```handoff_report\n\
+         {{{}}}\n\
+         ```\n",
+        ReportStatus::Blocked.as_str(),
+        ReportStatus::Failed.as_str(),
+        example_pairs.join(","),
+    )
+}
+
+/// Renders the `## Final Report Format` section from [`CANONICAL_REPORT_KEYS`] and
+/// [`ReportStatus::ALL`] once and caches the result for prefix stability.
+pub fn report_instructions() -> &'static str {
+    static REPORT_INSTRUCTIONS_CACHE: OnceLock<String> = OnceLock::new();
+    REPORT_INSTRUCTIONS_CACHE.get_or_init(build_report_instructions)
+}
 
 /// `ctx.input` is either a plain string (the spec) or this object.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,6 +188,8 @@ pub struct DirectInput {
     pub spec: String,
     #[serde(default)]
     pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub orchestration: OrchestrationPromptParams,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +199,19 @@ pub enum ReportStatus {
     Partial,
     Blocked,
     Failed,
+}
+
+impl ReportStatus {
+    pub const ALL: &'static [Self] = &[Self::Done, Self::Partial, Self::Blocked, Self::Failed];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Partial => "partial",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,9 +562,9 @@ fn envelope(id: &str, input: &DirectInput) -> String {
         }
     }
     out.push('\n');
-    out.push_str(ORCHESTRATION_INSTRUCTIONS);
+    out.push_str(&orchestration_instructions(&input.orchestration));
     out.push('\n');
-    out.push_str(REPORT_INSTRUCTIONS);
+    out.push_str(report_instructions());
     out
 }
 
@@ -487,9 +641,10 @@ impl DirectState {
                 }
                 self.pending_ask = None;
                 vec![WorkflowStep::PromptManager(format!(
-                    "# Handoff {}: human reply\n\n{}\n\nContinue and end your final message with a new ```handoff_report block.\n\n{REPORT_INSTRUCTIONS}",
+                    "# Handoff {}: human reply\n\n{}\n\nContinue and end your final message with a new ```handoff_report block.\n\n{}",
                     self.id,
-                    text.unwrap_or_else(|| "Continue using your best judgement.".into())
+                    text.unwrap_or_else(|| "Continue using your best judgement.".into()),
+                    report_instructions(),
                 ))]
             }
             _ => vec![WorkflowStep::Wait],
@@ -777,8 +932,85 @@ mod tests {
         }
     }
 
+    fn extract_backticked_tokens(text: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('`') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('`') else {
+                break;
+            };
+            out.push(&after[..end]);
+            rest = &after[end + 1..];
+        }
+        out
+    }
+
+    fn has_template_placeholder(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                let mut j = i + 1;
+                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'}' {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn extract_report_field_keys(prompt: &str) -> Vec<&str> {
+        let (_, fields_tail) = prompt.split_once("Fields:\n").expect("Fields section");
+        let (fields_block, _) = fields_tail
+            .split_once("\n\nEven if")
+            .expect("Fields section terminator");
+        fields_block
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("- `")?;
+                let (key, _) = rest.split_once('`')?;
+                Some(key)
+            })
+            .collect()
+    }
+
+    fn extract_status_union(prompt: &str) -> Vec<&str> {
+        let status_line = prompt
+            .lines()
+            .find(|line| line.starts_with("- `status` "))
+            .expect("status field line");
+        let (_, after_colon) = status_line.split_once(": `").expect("status union ticks");
+        let (union, _) = after_colon.split_once('`').expect("closing backtick");
+        union
+            .split(" | ")
+            .map(|token| token.trim_matches('"'))
+            .collect()
+    }
+
+    fn extract_orchestration_roles(prompt: &str) -> Vec<&str> {
+        let delegation_line = prompt
+            .lines()
+            .find(|line| line.starts_with("- ALWAYS delegate work to role subagents via the "))
+            .expect("delegation line");
+        let (_, after_tool) = delegation_line
+            .split_once(" tool: ")
+            .expect("delegation roles");
+        let (roles_part, _) = after_tool
+            .split_once(". Reuse a worker")
+            .expect("delegation roles end");
+        extract_backticked_tokens(roles_part)
+    }
+
     #[test]
-    fn direct_start_and_human_reply_prompts_include_schema_and_blocker_instructions() {
+    fn direct_start_and_human_reply_prompts_match_registries_and_are_deterministic() {
         let ctx = WorkflowCtx {
             id: "h-1".into(),
             now_ms: 1000,
@@ -789,45 +1021,57 @@ mod tests {
             }),
         };
         let (mut state, steps) = Direct.start(&ctx);
+        let (_, steps_again) = Direct.start(&ctx);
+        assert_eq!(steps, steps_again, "Direct::start must be deterministic");
         let prompt = match steps.as_slice() {
             [WorkflowStep::PromptManager(prompt)] => prompt,
             other => panic!("expected PromptManager, got {other:?}"),
         };
-        for expected in [
-            "```handoff_report",
-            "status",
-            "done",
-            "partial",
-            "blocked",
-            "failed",
-            "summary",
-            "changed_files",
-            "tests",
-            "open_questions",
-            "tool call was denied",
-        ] {
-            assert!(
-                prompt.contains(expected),
-                "start envelope missing `{expected}`:\n{prompt}"
+
+        assert!(!prompt.contains('\r'), "prompt must be LF-only");
+        assert!(
+            !has_template_placeholder(prompt),
+            "leftover placeholder in prompt:\n{prompt}"
+        );
+        assert!(std::ptr::eq(report_instructions(), report_instructions()));
+        assert_eq!(
+            orchestration_instructions(&OrchestrationPromptParams::default()),
+            ORCHESTRATION_INSTRUCTIONS
+        );
+
+        let expected_statuses: Vec<&str> = ReportStatus::ALL.iter().map(|s| s.as_str()).collect();
+        for status in ReportStatus::ALL {
+            assert_eq!(
+                serde_json::to_value(status).unwrap(),
+                json!(status.as_str()),
+                "ReportStatus::as_str must match serde"
             );
         }
+        assert_eq!(
+            extract_report_field_keys(prompt),
+            CANONICAL_REPORT_KEYS,
+            "start prompt report fields must match CANONICAL_REPORT_KEYS"
+        );
+        assert_eq!(
+            extract_status_union(prompt),
+            expected_statuses,
+            "start prompt status union must match ReportStatus::ALL"
+        );
+        let default_params = OrchestrationPromptParams::default();
+        assert_eq!(
+            extract_orchestration_roles(prompt),
+            default_params
+                .roles
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            "start prompt orchestration roles must match params"
+        );
+        assert!(prompt.contains(&format!("via the `{}` tool:", default_params.subagent_tool)));
+        assert!(prompt.contains(&default_params.external_cli_policy));
+
         let example = extract_report_from_text(prompt).expect("example JSON in prompt is valid");
         assert_eq!(example.report.status, ReportStatus::Done);
-        for expected in [
-            "## Orchestration Rules",
-            "`fast`",
-            "`designer`",
-            "`coder`",
-            "`advisor`",
-            "`agy -p`",
-            "`claude -p`",
-            "`codex -p`",
-        ] {
-            assert!(
-                prompt.contains(expected),
-                "start envelope missing orchestration rule `{expected}`:\n{prompt}"
-            );
-        }
 
         let ask_steps = Direct.on_event(
             &mut state,
@@ -855,21 +1099,73 @@ mod tests {
             [WorkflowStep::PromptManager(prompt)] => prompt,
             other => panic!("expected PromptManager on reply, got {other:?}"),
         };
-        for expected in [
-            "```handoff_report",
-            "status",
-            "summary",
-            "changed_files",
-            "tests",
-            "open_questions",
-            "blocked",
-            "failed",
-            "tool call was denied",
-        ] {
-            assert!(
-                reply_prompt.contains(expected),
-                "reply prompt missing `{expected}`:\n{reply_prompt}"
-            );
-        }
+        assert_eq!(
+            extract_report_field_keys(reply_prompt),
+            CANONICAL_REPORT_KEYS
+        );
+        assert_eq!(extract_status_union(reply_prompt), expected_statuses);
+        assert!(!has_template_placeholder(reply_prompt));
+    }
+
+    #[test]
+    fn direct_orchestration_params_are_parameterized_and_backwards_compatible() {
+        let custom = OrchestrationPromptParams {
+            subagent_tool: "delegate".into(),
+            roles: vec!["fast".into(), "qa".into(), "coder".into()],
+            external_cli_policy: "Custom CLI ban.\r\nSecond line.".into(),
+        };
+        let rendered_a = orchestration_instructions(&custom);
+        let rendered_b = orchestration_instructions(&custom);
+        assert_eq!(rendered_a, rendered_b);
+        assert!(!rendered_a.contains('\r'));
+        assert!(!has_template_placeholder(&rendered_a));
+
+        let ctx = WorkflowCtx {
+            id: "h-custom".into(),
+            now_ms: 1000,
+            input: json!({
+                "title": "Custom params",
+                "spec": "Run with injected registry",
+                "acceptance": [],
+                "orchestration": custom,
+            }),
+        };
+        let (_, steps) = Direct.start(&ctx);
+        let prompt = match steps.as_slice() {
+            [WorkflowStep::PromptManager(prompt)] => prompt,
+            other => panic!("expected PromptManager, got {other:?}"),
+        };
+        assert!(prompt.contains("via the `delegate` tool:"));
+        assert_eq!(
+            extract_orchestration_roles(prompt),
+            vec!["fast", "qa", "coder"]
+        );
+        assert!(prompt.contains("- Custom CLI ban.\nSecond line.\n"));
+
+        let string_ctx = WorkflowCtx {
+            id: "h-str".into(),
+            now_ms: 1000,
+            input: json!("Plain spec"),
+        };
+        let (_, str_steps) = Direct.start(&string_ctx);
+        let str_prompt = match str_steps.as_slice() {
+            [WorkflowStep::PromptManager(prompt)] => prompt,
+            other => panic!("expected PromptManager, got {other:?}"),
+        };
+        assert!(str_prompt.contains(ORCHESTRATION_INSTRUCTIONS));
+
+        let bad_ctx = WorkflowCtx {
+            id: "h-bad".into(),
+            now_ms: 1000,
+            input: json!({
+                "spec": "x",
+                "orchestration": { "bogus": 1 }
+            }),
+        };
+        let (_, bad_steps) = Direct.start(&bad_ctx);
+        assert!(matches!(
+            bad_steps.as_slice(),
+            [WorkflowStep::Done(Outcome::Failed { .. })]
+        ));
     }
 }

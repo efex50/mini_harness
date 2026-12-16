@@ -1,4 +1,5 @@
 use super::*;
+use crate::tools::SubagentAction;
 
 pub const DEPTH_ENV: &str = "MINI_HARNESS_SUBAGENT_DEPTH";
 pub const MAX_DEPTH_ENV: &str = "MINI_HARNESS_MAX_SUBAGENT_DEPTH";
@@ -6,8 +7,39 @@ pub const DEFAULT_MAX_DEPTH: usize = 2;
 /// Env override for the upper bound of `timeout_ms` (takes precedence over settings).
 pub const MAX_TIMEOUT_ENV: &str = "MINI_HARNESS_SUBAGENT_MAX_TIMEOUT_MS";
 
+const ADVISOR_SUBAGENT_TOOL: &str = roles::required_harness_tool("subagent");
+const ADVISOR_ADVISE_ACTION: &str = SubagentAction::Advise.as_str();
+const ADVISOR_PREFIX_PARTS: &[&str] = &[
+    "[Advisor enabled] You may call `",
+    ADVISOR_SUBAGENT_TOOL,
+    "(action=\"",
+    ADVISOR_ADVISE_ACTION,
+    "\", prompt=\"...\")` to consult a senior technical advisor if you get stuck (limits and advisor model are listed in the trailing [Advisor limits] line).",
+];
+const ADVISOR_PREFIX_LEN: usize = roles::const_parts_len(ADVISOR_PREFIX_PARTS);
+const ADVISOR_PREFIX_BYTES: [u8; ADVISOR_PREFIX_LEN] =
+    roles::const_join_parts::<ADVISOR_PREFIX_LEN>(ADVISOR_PREFIX_PARTS);
+
 /// Constant leading text of the advisor-enabled prompt (TODO C10); dynamic details trail the prompt.
-pub(super) const ADVISOR_PROMPT_PREFIX: &str = "[Advisor enabled] You may call `subagent(action=\"advise\", prompt=\"...\")` to consult a senior technical advisor if you get stuck (limits and advisor model are listed in the trailing [Advisor limits] line).";
+pub(super) const ADVISOR_PROMPT_PREFIX: &str = match std::str::from_utf8(&ADVISOR_PREFIX_BYTES) {
+    Ok(s) => s,
+    Err(_) => panic!("ADVISOR_PROMPT_PREFIX produced invalid UTF-8"),
+};
+
+/// Formats an advisor-enabled prompt with a cache-stable leading prefix and trailing limits (C10).
+pub(super) fn format_advisor_prompt(
+    task: &str,
+    max_calls: usize,
+    adv_backend: Option<&str>,
+    adv_model: Option<&str>,
+) -> String {
+    let task = task.replace("\r\n", "\n");
+    let adv_backend = adv_backend.unwrap_or("default");
+    let adv_model = adv_model.unwrap_or("default");
+    format!(
+        "{ADVISOR_PROMPT_PREFIX}\n\n{task}\n\n[Advisor limits] up to {max_calls} {ADVISOR_ADVISE_ACTION} call(s); advisor: {adv_backend}/{adv_model}."
+    )
+}
 
 pub(super) const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub(super) const MIN_TIMEOUT_MS: u64 = 1_000;

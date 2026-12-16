@@ -1,11 +1,16 @@
 //! Concise, high-signal CLI reference tailored for AI agents invoking `mini_harness`.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
+use clap::ValueEnum as _;
 use harness_core::tools::{
-    Toolset, WorkspaceSurface, workspace_tool_descriptor, workspace_tool_names,
+    CORE_WORKSPACE_TOOLS, ToolGroup, Toolset, WorkspaceSurface, workspace_tool_descriptor,
+    workspace_tool_names,
 };
-use mini_harness::tools::SubagentAction;
+use mini_harness::settings::{CONFIGURABLE_ROLE_CANDIDATES, SUBAGENT_ROLES};
+use mini_harness::tools::roles::ROLE_CUSTOM;
+use mini_harness::tools::{EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, INBOX_TOOL, SubagentAction};
 
 /// Returns `true` if `args` (including `argv[0]`) requests the agent help guide.
 ///
@@ -36,8 +41,65 @@ pub fn maybe_print_agent_help(args: &[String]) -> bool {
     }
 }
 
-fn format_agent_help(mcp_tools: &[&str], cli_tools: &[&str], read_only_tools: &[&str]) -> String {
-    let mut help = String::from(AGENT_HELP_INTRO);
+struct AgentHelpInputs<'a> {
+    cli_roles: &'a [&'a str],
+    configurable_roles: &'a [&'a str],
+    mcp_tools: &'a [&'a str],
+    default_agent_tools: &'a [&'a str],
+    extra_tools: &'a [&'a str],
+    inbox_tool: &'a str,
+    toolsets: &'a [&'a str],
+    cli_tools: &'a [&'a str],
+    read_only_tools: &'a [&'a str],
+    subagent_tool: &'a str,
+}
+
+fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = template.to_owned();
+    for &(key, val) in vars {
+        let needle = format!("{{{key}}}");
+        debug_assert!(out.contains(&needle), "unused template var: {key}");
+        out = out.replace(&needle, val);
+    }
+    debug_assert!(
+        !out.contains('{') && !out.contains('}'),
+        "unrendered template placeholder in agent help"
+    );
+    out
+}
+
+fn default_cli_roles() -> Vec<&'static str> {
+    SUBAGENT_ROLES
+        .iter()
+        .copied()
+        .filter(|&role| role != ROLE_CUSTOM)
+        .collect()
+}
+
+fn default_agent_tools() -> Vec<&'static str> {
+    HARNESS_TOOL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| !CORE_WORKSPACE_TOOLS.contains(name))
+        .collect()
+}
+
+fn default_toolsets() -> Vec<&'static str> {
+    Toolset::value_variants()
+        .iter()
+        .map(|toolset| toolset.as_str())
+        .collect()
+}
+
+fn format_agent_help_with(inputs: &AgentHelpInputs<'_>) -> String {
+    let cli_roles = inputs.cli_roles.join("|");
+    let mut help = render_template(
+        AGENT_HELP_INTRO,
+        &[
+            ("cli_roles", &cli_roles),
+            ("subagent_tool", inputs.subagent_tool),
+        ],
+    );
     for action in SubagentAction::ALL {
         writeln!(
             help,
@@ -47,19 +109,61 @@ fn format_agent_help(mcp_tools: &[&str], cli_tools: &[&str], read_only_tools: &[
         )
         .unwrap();
     }
-    let mcp_tools = mcp_tools.join(", ");
-    let cli_tools = cli_tools.join("|");
-    let read_only_tools = read_only_tools.join(",");
-    help.push_str(
-        &AGENT_HELP_REST
-            .replace("{workspace_mcp_tools}", &mcp_tools)
-            .replace("{workspace_cli_tools}", &cli_tools)
-            .replace("{read_only_tools}", &read_only_tools),
-    );
+    let default_mcp_tools = inputs
+        .mcp_tools
+        .iter()
+        .chain(inputs.default_agent_tools.iter())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra_tools = inputs.extra_tools.join(", ");
+    let toolsets = inputs.toolsets.join("|");
+    let cli_tools = inputs.cli_tools.join("|");
+    let read_only_tools = inputs.read_only_tools.join(",");
+    let configurable_role_candidates = inputs
+        .configurable_roles
+        .iter()
+        .map(|role| format!("`{role}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    help.push_str(&render_template(
+        AGENT_HELP_REST,
+        &[
+            ("default_mcp_tools", &default_mcp_tools),
+            ("extra_tools", &extra_tools),
+            ("inbox_tool", inputs.inbox_tool),
+            ("toolsets", &toolsets),
+            ("read_only_tools", &read_only_tools),
+            ("workspace_cli_tools", &cli_tools),
+            ("subagent_tool", inputs.subagent_tool),
+            (
+                "configurable_role_candidates",
+                &configurable_role_candidates,
+            ),
+        ],
+    ));
     help
 }
 
-fn agent_help() -> String {
+fn format_agent_help(mcp_tools: &[&str], cli_tools: &[&str], read_only_tools: &[&str]) -> String {
+    let cli_roles = default_cli_roles();
+    let default_agent_tools = default_agent_tools();
+    let toolsets = default_toolsets();
+    format_agent_help_with(&AgentHelpInputs {
+        cli_roles: &cli_roles,
+        configurable_roles: CONFIGURABLE_ROLE_CANDIDATES,
+        mcp_tools,
+        default_agent_tools: &default_agent_tools,
+        extra_tools: EXTRA_TOOL_NAMES,
+        inbox_tool: INBOX_TOOL,
+        toolsets: &toolsets,
+        cli_tools,
+        read_only_tools,
+        subagent_tool: ToolGroup::Subagent.as_str(),
+    })
+}
+
+fn render_agent_help() -> String {
     let mcp_tools: Vec<&str> = workspace_tool_names(WorkspaceSurface::LocalMcp).collect();
     let cli_tools: Vec<&str> = workspace_tool_names(WorkspaceSurface::Cli).collect();
     let read_only_tools: Vec<&str> = Toolset::ReadOnly
@@ -71,6 +175,11 @@ fn agent_help() -> String {
         })
         .collect();
     format_agent_help(&mcp_tools, &cli_tools, &read_only_tools)
+}
+
+fn agent_help() -> &'static str {
+    static HELP: OnceLock<String> = OnceLock::new();
+    HELP.get_or_init(render_agent_help).as_str()
 }
 
 const AGENT_HELP_INTRO: &str = r#"mini_harness — AI Agent Usage Guide
@@ -86,7 +195,7 @@ Run a single autonomous task and exit:
     -p "Your task prompt"
 
 Key flags:
-  --role <fast|coder|designer|research>
+  --role <{cli_roles}>
                                 Resolve backend/model/reasoning from role defaults & settings
   --backend <agy|claude|claude-adapter|opencode|codex|gemini|custom>
   --model <name>                Model override (or backend/model in advise)
@@ -110,9 +219,9 @@ Key flags:
   Codex backend defaults: coder=gpt-6.2-sol (high), designer/advisor=gpt-6.3-astra (high),
   fast=gpt-6-luna (medium), research=gpt-6.3-astra (medium). ChatGPT accounts serve codex.
 
-2. SUBAGENT ORCHESTRATION (`subagent` MCP tool)
+2. SUBAGENT ORCHESTRATION (`{subagent_tool}` MCP tool)
 -----------------------------------------------
-Inside a harness session (default MCP enabled), use the `subagent` MCP tool to delegate tasks.
+Inside a harness session (default MCP enabled), use the `{subagent_tool}` MCP tool to delegate tasks.
 "#;
 
 const AGENT_HELP_REST: &str = r#"
@@ -132,17 +241,17 @@ Tips:
 3. BUILT-IN HARNESS TOOLS & TOOLSETS
 ------------------------------------
 MCP tools exposed to the agent by default:
-  {workspace_mcp_tools}, subagent (+ scope_request, skill_read, design_review)
-  Optional per-session inbox tool: inbox(action="peek"|"read") inspects or drains queued/steer messages.
+  {default_mcp_tools} (+ {extra_tools})
+  Optional per-session {inbox_tool} tool: {inbox_tool}(action="peek"|"read") inspects or drains queued/steer messages.
 
 Restrict capabilities per run:
-  --toolset <read-only|worker|cli|interactive|all>
+  --toolset <{toolsets}>
   --tools <spec>       Comma-separated tools/groups/toolsets (e.g. "{read_only_tools}")
   --no-mcp             Disable harness MCP server completely
   --allow-agent-tools  Also allow the backend's own native tools alongside harness MCP
 
 Direct deterministic tool execution (no LLM turn):
-  mini_harness tool <{workspace_cli_tools}|subagent> [args...]
+  mini_harness tool <{workspace_cli_tools}|{subagent_tool}> [args...]
 
 4. SPECIALIZED SUBCOMMANDS FOR AGENTS
 -------------------------------------
@@ -174,7 +283,7 @@ Direct deterministic tool execution (no LLM turn):
   settings View or configure defaults (roles, compact-model, advisor, session caps):
            mini_harness settings
 
-  role     Inspect ordered role candidate lists (`coder`, `designer`, `fast`, `research`) and
+  role     Inspect ordered role candidate lists ({configurable_role_candidates}) and
            their active source (`<config>/server/main_agent/role_candidates.json` ->
            `settings.json` -> defaults):
            mini_harness role                    # live ranking: tier, cache_robin score, health
@@ -241,7 +350,14 @@ mod tests {
             .skip(1)
             .map(|rest| rest.split_once('"').unwrap().0)
             .collect();
-        assert!(names.contains(&"run"));
+        assert_eq!(names.len(), SubagentAction::ALL.len());
+        for action in SubagentAction::ALL {
+            assert!(
+                names.contains(&action.as_str()),
+                "missing subagent action in agent help: {}",
+                action.as_str()
+            );
+        }
         for name in names {
             assert!(
                 SubagentAction::parse(name).is_ok(),
@@ -257,19 +373,42 @@ mod tests {
         };
 
         let help = agent_help();
-        assert!(!help.contains("{workspace_mcp_tools}"));
-        assert!(!help.contains("{workspace_cli_tools}"));
-        assert!(!help.contains("{read_only_tools}"));
+        assert!(!help.contains('{'));
+        assert!(!help.contains('}'));
 
         let (_, rest) = help.split_once("3. BUILT-IN HARNESS TOOLS").unwrap();
         let (section, _) = rest.split_once("4. SPECIALIZED SUBCOMMANDS").unwrap();
 
         let mcp_line = section
             .lines()
-            .find(|line| line.contains(", subagent (+"))
+            .find(|line| line.contains(" (+ "))
             .expect("MCP tools line missing from agent help");
-        let mcp_prefix = mcp_line.trim().split(", subagent").next().unwrap();
-        let documented_mcp: Vec<&str> = mcp_prefix.split(", ").collect();
+        let (default_mcp_part, extras_part) = mcp_line
+            .trim()
+            .split_once(" (+ ")
+            .expect("MCP extra tools parenthetical missing");
+        let extras_part = extras_part
+            .strip_suffix(')')
+            .expect("MCP extra tools closing paren missing");
+        let documented_default: Vec<&str> = default_mcp_part.split(", ").collect();
+        assert_eq!(documented_default, HARNESS_TOOL_NAMES);
+        for &name in HARNESS_TOOL_NAMES {
+            assert!(
+                documented_default.contains(&name),
+                "missing harness tool {name}"
+            );
+        }
+        for &name in &documented_default {
+            assert!(
+                HARNESS_TOOL_NAMES.contains(&name),
+                "unexpected default MCP tool in agent help: {name}"
+            );
+        }
+        let documented_mcp: Vec<&str> = documented_default
+            .iter()
+            .copied()
+            .filter(|name| CORE_WORKSPACE_TOOLS.contains(name))
+            .collect();
         assert_eq!(documented_mcp, ["ls", "read", "edit", "shell", "search"]);
         for desc in WORKSPACE_TOOL_DESCRIPTORS {
             assert_eq!(
@@ -277,6 +416,54 @@ mod tests {
                 desc.supports(WorkspaceSurface::LocalMcp),
                 "LocalMcp help mismatch for {}",
                 desc.meta.name
+            );
+        }
+
+        let documented_extras: Vec<&str> = extras_part.split(", ").collect();
+        assert_eq!(documented_extras, EXTRA_TOOL_NAMES);
+        for &name in EXTRA_TOOL_NAMES {
+            assert!(
+                documented_extras.contains(&name),
+                "missing extra tool {name}"
+            );
+        }
+        for &name in &documented_extras {
+            assert!(
+                EXTRA_TOOL_NAMES.contains(&name),
+                "unexpected extra tool in agent help: {name}"
+            );
+        }
+        assert!(section.contains(&format!("{INBOX_TOOL}(action=")));
+
+        let toolset_line = section
+            .lines()
+            .find(|line| line.trim_start().starts_with("--toolset <"))
+            .expect("toolset line missing from agent help");
+        let toolset_spec = toolset_line
+            .split_once("--toolset <")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        let documented_toolsets: Vec<&str> = toolset_spec.split('|').collect();
+        let expected_toolsets: Vec<&str> = Toolset::value_variants()
+            .iter()
+            .map(|toolset| toolset.as_str())
+            .collect();
+        assert_eq!(documented_toolsets, expected_toolsets);
+        for variant in Toolset::value_variants() {
+            assert!(
+                documented_toolsets.contains(&variant.as_str()),
+                "missing toolset {}",
+                variant.as_str()
+            );
+        }
+        for &name in &documented_toolsets {
+            let parsed = Toolset::parse(name).expect("documented toolset must parse");
+            assert!(
+                Toolset::value_variants().contains(&parsed),
+                "toolset `{name}` is not a CLI ValueEnum variant"
             );
         }
 
@@ -291,7 +478,8 @@ mod tests {
             .split_once('>')
             .unwrap()
             .0;
-        let cli_prefix = cli_spec.strip_suffix("|subagent").unwrap();
+        let subagent_suffix = format!("|{}", ToolGroup::Subagent.as_str());
+        let cli_prefix = cli_spec.strip_suffix(&subagent_suffix).unwrap();
         let documented_cli: Vec<&str> = cli_prefix.split('|').collect();
         assert_eq!(documented_cli, ["ls", "read", "edit", "shell", "search"]);
         for desc in WORKSPACE_TOOL_DESCRIPTORS {
@@ -323,15 +511,114 @@ mod tests {
     }
 
     #[test]
+    fn documented_roles_and_candidates_match_registries() {
+        use mini_harness::tools::roles::SubagentRole;
+
+        let help = agent_help();
+        let role_line = help
+            .lines()
+            .find(|line| line.trim_start().starts_with("--role <"))
+            .expect("--role line missing from agent help");
+        let role_spec = role_line
+            .split_once("--role <")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap()
+            .0;
+        let documented_roles: Vec<&str> = role_spec.split('|').collect();
+        let expected_cli_roles = default_cli_roles();
+        assert_eq!(documented_roles, expected_cli_roles);
+        for &role in SUBAGENT_ROLES.iter().filter(|r| **r != ROLE_CUSTOM) {
+            assert!(documented_roles.contains(&role), "missing CLI role {role}");
+        }
+        for &role in &documented_roles {
+            assert!(
+                SUBAGENT_ROLES.contains(&role) && role != ROLE_CUSTOM,
+                "unexpected CLI role in agent help: {role}"
+            );
+            assert!(
+                SubagentRole::parse(role).is_ok(),
+                "documented CLI role `{role}` does not parse"
+            );
+        }
+
+        let cand_line = help
+            .lines()
+            .find(|line| line.contains("Inspect ordered role candidate lists ("))
+            .expect("role candidates line missing from agent help");
+        let cand_spec = cand_line
+            .split_once("Inspect ordered role candidate lists (")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        let documented_candidates: Vec<&str> = cand_spec
+            .split(", ")
+            .map(|item| item.trim_matches('`'))
+            .collect();
+        assert_eq!(documented_candidates, CONFIGURABLE_ROLE_CANDIDATES);
+        for &role in CONFIGURABLE_ROLE_CANDIDATES {
+            assert!(
+                documented_candidates.contains(&role),
+                "missing configurable role {role}"
+            );
+        }
+        for &role in &documented_candidates {
+            assert!(
+                CONFIGURABLE_ROLE_CANDIDATES.contains(&role),
+                "unexpected configurable role in agent help: {role}"
+            );
+        }
+    }
+
+    #[test]
     fn format_agent_help_reflects_custom_descriptor_surface_lists() {
         let help = format_agent_help(
             &["ls", "read", "read_extra"],
             &["ls", "read"],
             &["ls", "read", "read_extra"],
         );
-        assert!(help.contains("  ls, read, read_extra, subagent (+"));
+        assert!(help.contains("  ls, read, read_extra, subagent, fleet (+"));
         assert!(help.contains("mini_harness tool <ls|read|subagent>"));
         assert!(help.contains("(e.g. \"ls,read,read_extra\")"));
+    }
+
+    #[test]
+    fn format_agent_help_with_reflects_custom_registries() {
+        let help = format_agent_help_with(&AgentHelpInputs {
+            cli_roles: &["alpha", "beta"],
+            configurable_roles: &["main", "alpha"],
+            mcp_tools: &["ls"],
+            default_agent_tools: &["subagent", "fleet_x"],
+            extra_tools: &["extra_one", "extra_two"],
+            inbox_tool: "custom_inbox",
+            toolsets: &["mini", "full"],
+            cli_tools: &["ls"],
+            read_only_tools: &["ls"],
+            subagent_tool: "subagent_x",
+        });
+        assert!(help.contains("  --role <alpha|beta>"));
+        assert!(help.contains("2. SUBAGENT ORCHESTRATION (`subagent_x` MCP tool)"));
+        assert!(help.contains("  ls, subagent, fleet_x (+ extra_one, extra_two)"));
+        assert!(help.contains("  Optional per-session custom_inbox tool: custom_inbox(action="));
+        assert!(help.contains("  --toolset <mini|full>"));
+        assert!(help.contains("mini_harness tool <ls|subagent_x>"));
+        assert!(help.contains("Inspect ordered role candidate lists (`main`, `alpha`) and"));
+        assert!(!help.contains('{'));
+        assert!(!help.contains('}'));
+    }
+
+    #[test]
+    fn agent_help_is_deterministic_and_placeholder_free() {
+        let first = render_agent_help();
+        let second = render_agent_help();
+        assert_eq!(first, second);
+        assert_eq!(agent_help(), first);
+        assert!(!first.contains('{'));
+        assert!(!first.contains('}'));
+        assert!(!first.contains('\r'));
     }
 
     #[test]

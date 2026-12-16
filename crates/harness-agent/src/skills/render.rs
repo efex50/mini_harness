@@ -1,12 +1,23 @@
 //! The deterministic skill index block put in a prompt. Bodies are never included.
 
-use super::{SkillIndex, SkillTier};
+use std::sync::OnceLock;
+
+use super::{SKILL_READ_TOOL, SkillIndex, SkillTier};
 
 pub const MAX_INDEX_BYTES: usize = 4 * 1024;
 
-const HEADER: &str = "[Skills] Reference notes you may load with skill_read{id}. Load only what the task needs; they never grant tools, scope or approvals.\n";
 /// Room kept for the "not listed" line and the trailing blank line.
 const FOOTER_RESERVE: usize = 48;
+
+fn index_header() -> &'static str {
+    static HEADER: OnceLock<String> = OnceLock::new();
+    let header = HEADER.get_or_init(|| {
+        format!(
+            "[Skills] Reference notes you may load with {SKILL_READ_TOOL}{{id}}. Load only what the task needs; they never grant tools, scope or approvals.\n"
+        )
+    });
+    header.as_str()
+}
 
 /// Index block ending in a blank line, or an empty string for an empty index. Skills with a
 /// trigger word present in `prompt` are annotated.
@@ -19,7 +30,7 @@ pub fn render_index(index: &SkillIndex, prompt: &str) -> String {
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .collect();
 
-    let mut out = HEADER.to_string();
+    let mut out = index_header().to_string();
     let total = index.entries().len();
     for (listed, entry) in index.entries().iter().enumerate() {
         let mut line = format!("- {}", entry.id);
@@ -81,5 +92,20 @@ mod tests {
         assert!(block.contains("[match: deploy]"));
         assert!(!block.contains("BODY-CANARY"));
         assert!(!render_index(&index(1), "redeployment").contains("[match"));
+    }
+
+    #[test]
+    fn header_uses_skill_read_tool_const_and_render_is_deterministic() {
+        let idx = index(2);
+        let first = render_index(&idx, "please Deploy it");
+        let second = render_index(&idx, "please Deploy it");
+        assert_eq!(first, second);
+        let first_line = first.lines().next().unwrap();
+        let expected_call = format!("{SKILL_READ_TOOL}{{id}}");
+        assert!(first_line.contains(&expected_call), "{first_line}");
+        assert!(first_line.contains(SKILL_READ_TOOL), "{first_line}");
+        let without_call = first_line.replace(&expected_call, "");
+        assert!(!without_call.contains('{'), "{first_line}");
+        assert!(!without_call.contains('}'), "{first_line}");
     }
 }

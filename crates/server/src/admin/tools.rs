@@ -1,12 +1,11 @@
 use anyhow::bail;
-use harness_core::tools::remote_workspace_tools;
 use serde_json::{Value, json};
 
 pub const ADMIN_BRIDGE_SECRET_ENV: &str = "MINI_HARNESS_ADMIN_BRIDGE_SECRET";
 /// `main` selects the Main Agent schemas; an env var so the `admin-mcp` flags stay unchanged.
 pub const ADMIN_MCP_PROFILE_ENV: &str = "MINI_HARNESS_ADMIN_MCP_PROFILE";
 pub const ADMIN_MCP_SERVER_NAME: &str = "mini-harness-admin";
-pub const ADMIN_TOOL_NAMES: &[&str] = &["admin_tokens", "admin_connections", "fleet"];
+pub use crate::ops::ADMIN_TOOL_NAMES;
 pub const ASK_HUMAN_TOOL_NAME: &str = "ask_human";
 pub const TELEGRAM_TOOL_NAME: &str = "telegram";
 pub const INBOX_TOOL_NAME: &str = harness_agent::tools::INBOX_TOOL;
@@ -32,145 +31,156 @@ pub fn admin_tool_schemas() -> Vec<Value> {
 
 /// Returns the JSON schemas for the Server Main Agent MCP tools according to `opts`.
 pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value> {
-    let mut schemas = vec![
-        json!({
-            "name": "admin_tokens",
-            "description": "Manage mini_harness authentication tokens: list tokens, freeze, unfreeze, or revoke an existing token. Agents cannot create or rotate tokens; a human admin creates them through the bearer Admin API.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "freeze", "unfreeze", "revoke"],
-                        "description": "Token action: 'list' (default), 'freeze', 'unfreeze', or 'revoke'."
-                    },
-                    "id": {
-                        "type": "string",
-                        "description": "Token ID (e.g. 'tk_...' or 'cli:worker') required for 'freeze', 'unfreeze', and 'revoke'."
-                    }
+    crate::ops::admin_tool_schemas_with_opts(opts)
+}
+
+/// JSON schema for the `admin_tokens` tool.
+pub(crate) fn admin_tokens_schema() -> Value {
+    json!({
+        "name": "admin_tokens",
+        "description": "Manage mini_harness authentication tokens: list tokens, freeze, unfreeze, or revoke an existing token. Agents cannot create or rotate tokens; a human admin creates them through the bearer Admin API.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "freeze", "unfreeze", "revoke"],
+                    "description": "Token action: 'list' (default), 'freeze', 'unfreeze', or 'revoke'."
                 },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "admin_connections",
-            "description": "Inspect live connections (workers, clients, controllers, sidecars, admin agent) or forcefully disconnect a connection by conn_id.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "disconnect"],
-                        "description": "Connection action: 'list' (default) or 'disconnect'."
-                    },
-                    "conn_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Numeric connection ID required for 'disconnect'."
-                    }
+                "id": {
+                    "type": "string",
+                    "description": "Token ID (e.g. 'tk_...' or 'cli:worker') required for 'freeze', 'unfreeze', and 'revoke'."
+                }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+/// JSON schema for the `admin_connections` tool.
+pub(crate) fn admin_connections_schema() -> Value {
+    json!({
+        "name": "admin_connections",
+        "description": "Inspect live connections (workers, clients, controllers, sidecars, admin agent) or forcefully disconnect a connection by conn_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "disconnect"],
+                    "description": "Connection action: 'list' (default) or 'disconnect'."
                 },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "fleet",
-            "description": "Inspect connected fleet workers or run commands, harness tools, or agent prompts across remote fleet workers.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "exec", "tool", "prompt"],
-                        "description": "Fleet action: 'list' (default), 'exec' (shell fan-out), 'tool' (harness tool fan-out), or 'prompt' (run agent prompt on a single worker)."
-                    },
-                    "selector": {
-                        "type": "string",
-                        "description": "Worker selector: 'all', 'tag:<name>', '<worker_id>', or comma-separated unions."
-                    },
-                    "command": {
-                        "type": "string",
-                        "description": "Shell command to execute when action='exec'."
-                    },
-                    "tool_name": {
-                        "type": "string",
-                        "description": "Harness tool name ('ls', 'read', 'edit', 'shell', 'search', etc.) when action='tool'."
-                    },
-                    "tool_args": {
-                        "type": "object",
-                        "description": "JSON arguments object for the target harness tool when action='tool'."
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "Task prompt to send to the matched worker when action='prompt'."
-                    },
-                    "backend": {
-                        "type": "string",
-                        "description": "Optional ACP backend preset for action='prompt'."
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "Optional model identifier for action='prompt'."
-                    },
-                    "reasoning": {
-                        "type": "string",
-                        "description": "Optional reasoning / thinking effort level for action='prompt'."
-                    },
-                    "cwd": {
-                        "type": "string",
-                        "description": "Optional working directory relative to each worker's workspace root for action='exec'."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool'; for 'prompt', converted to seconds with 1800s default, or 0 for unlimited / no timeout)."
-                    },
-                    "parallel": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 128,
-                        "description": "Maximum concurrent workers for 'exec'/'tool' fan-out (default 64)."
-                    }
+                "conn_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Numeric connection ID required for 'disconnect'."
+                }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+/// JSON schema for the `fleet` tool.
+pub(crate) fn fleet_schema() -> Value {
+    json!({
+        "name": "fleet",
+        "description": "Inspect connected fleet workers or run commands, harness tools, or agent prompts across remote fleet workers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "exec", "tool", "prompt"],
+                    "description": "Fleet action: 'list' (default), 'exec' (shell fan-out), 'tool' (harness tool fan-out), or 'prompt' (run agent prompt on a single worker)."
                 },
-                "additionalProperties": false
-            }
-        }),
-    ];
-    if opts.with_ask_human {
-        schemas.push(json!({
-            "name": ASK_HUMAN_TOOL_NAME,
-            "description": "Ask an authorized Telegram admin a question with explicit button options and wait for their selection.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["question", "options"],
-                "properties": {
-                    "question": {
-                        "type": "string",
-                        "description": "Question or prompt to display to the human admin."
-                    },
-                    "options": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "maxItems": 8,
-                        "description": "Clickable answer choices shown as inline buttons."
-                    },
-                    "timeout_secs": {
-                        "type": "integer",
-                        "minimum": 5,
-                        "maximum": 3600,
-                        "description": "Optional timeout in seconds (default 120)."
-                    },
-                    "chat_id": {
-                        "type": "integer",
-                        "description": "Optional target allowlisted Admin Telegram chat_id; defaults to configured approval Admin chats."
-                    }
+                "selector": {
+                    "type": "string",
+                    "description": "Worker selector: 'all', 'tag:<name>', '<worker_id>', or comma-separated unions."
                 },
-                "additionalProperties": false
-            }
-        }));
-    }
-    schemas.push(harness_agent::tools::inbox::schema());
-    schemas
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to execute when action='exec'."
+                },
+                "tool_name": {
+                    "type": "string",
+                    "description": "Harness tool name ('ls', 'read', 'edit', 'shell', 'search', etc.) when action='tool'."
+                },
+                "tool_args": {
+                    "type": "object",
+                    "description": "JSON arguments object for the target harness tool when action='tool'."
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Task prompt to send to the matched worker when action='prompt'."
+                },
+                "backend": {
+                    "type": "string",
+                    "description": "Optional ACP backend preset for action='prompt'."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model identifier for action='prompt'."
+                },
+                "reasoning": {
+                    "type": "string",
+                    "description": "Optional reasoning / thinking effort level for action='prompt'."
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory relative to each worker's workspace root for action='exec'."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool'; for 'prompt', converted to seconds with 1800s default, or 0 for unlimited / no timeout)."
+                },
+                "parallel": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 128,
+                    "description": "Maximum concurrent workers for 'exec'/'tool' fan-out (default 64)."
+                }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+/// JSON schema for the `ask_human` tool.
+pub(crate) fn admin_ask_human_schema() -> Value {
+    json!({
+        "name": ASK_HUMAN_TOOL_NAME,
+        "description": "Ask an authorized Telegram admin a question with explicit button options and wait for their selection.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["question", "options"],
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "Question or prompt to display to the human admin."
+                },
+                "options": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "Clickable answer choices shown as inline buttons."
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 3600,
+                    "description": "Optional timeout in seconds (default 120)."
+                },
+                "chat_id": {
+                    "type": "integer",
+                    "description": "Optional target allowlisted Admin Telegram chat_id; defaults to configured approval Admin chats."
+                }
+            },
+            "additionalProperties": false
+        }
+    })
 }
 
 /// Schema of the `telegram` tool. It never exposes the bot token.
@@ -264,23 +274,7 @@ pub(crate) async fn exec_telegram_tool(
 }
 
 fn canonical_admin_tool(name: &str) -> Option<&'static str> {
-    let lower = name.trim().to_ascii_lowercase();
-    // `main_tool_names()` includes the descriptor-derived `worker_*` proxies.
-    for tool in ADMIN_TOOL_NAMES
-        .iter()
-        .copied()
-        .chain(crate::main_agent::tools::main_tool_names())
-    {
-        if tool == lower {
-            return Some(tool);
-        }
-    }
-    match lower.as_str() {
-        "ask_human" => Some(ASK_HUMAN_TOOL_NAME),
-        "telegram" => Some(TELEGRAM_TOOL_NAME),
-        "inbox" => Some(INBOX_TOOL_NAME),
-        _ => None,
-    }
+    crate::ops::canonical_server_op_name(name)
 }
 
 fn is_admin_server_name(name: &str) -> bool {
@@ -447,7 +441,7 @@ pub fn is_admin_mcp_tool(
     Some(found)
 }
 
-fn normalized_action(arguments: &Value) -> Option<String> {
+pub(crate) fn normalized_action(arguments: &Value) -> Option<String> {
     match arguments.get("action") {
         None | Some(Value::Null) => Some("list".to_string()),
         Some(Value::String(s)) => {
@@ -466,34 +460,13 @@ fn normalized_action(arguments: &Value) -> Option<String> {
 /// admission (`ReadPath`/`Traverse` rules cover `ls`/`read`/`search`; `EditPath`/`Shell` rules
 /// and the legacy `subagent` route are never read-only). Opted-out, recursive and unknown tools
 /// are never read-only.
-fn admitted_tool_is_read_only(raw_name: &str) -> bool {
+pub(crate) fn admitted_tool_is_read_only(raw_name: &str) -> bool {
     crate::fleet::server::admit_ctl_tool(raw_name).is_ok_and(|admitted| admitted.is_read_only())
 }
 
 /// Returns `true` iff invoking `name` with `arguments` is strictly read-only.
 pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool {
-    // Direct `worker_*` proxies are classified by their descriptor rule alone; only the exact
-    // canonical proxy name qualifies, never an inner name or alias.
-    if remote_workspace_tools().any(|spec| spec.proxy_name == name) {
-        return admitted_tool_is_read_only(name);
-    }
-    let Some(action) = normalized_action(arguments) else {
-        return false;
-    };
-    match name {
-        "admin_tokens" | "admin_connections" => action == "list",
-        "inbox" => matches!(action.as_str(), "peek" | "read"),
-        "telegram" => is_telegram_read_action(arguments),
-        "fleet" => match action.as_str() {
-            "list" => true,
-            "tool" => arguments
-                .get("tool_name")
-                .and_then(Value::as_str)
-                .is_some_and(admitted_tool_is_read_only),
-            _ => false,
-        },
-        _ => false,
-    }
+    crate::ops::is_admin_tool_read_only(name, arguments)
 }
 
 /// Runs the authenticated admin MCP stdio proxy (`mini_harness admin-mcp --connect <addr>`).
@@ -539,19 +512,13 @@ pub async fn run_admin_mcp_stdio_with_opts(
 /// Schemas served by `admin-mcp`: the Main inventory (including the `worker_*` proxies) for the
 /// `main` profile, otherwise the ordinary Admin tools, which never list workspace proxies.
 fn admin_mcp_schemas(main_profile: bool, opts: AdminMcpOptions, telegram: bool) -> Vec<Value> {
-    if main_profile {
-        return crate::main_agent::tools::main_tool_schemas();
-    }
-    let mut schemas = admin_tool_schemas_with_opts(opts);
-    if telegram {
-        schemas.push(telegram_tool_schema());
-    }
-    schemas
+    crate::ops::admin_mcp_schemas(main_profile, opts, telegram)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness_core::tools::remote_workspace_tools;
 
     #[test]
     fn schemas_contain_only_three_admin_tools_and_no_server_shell_or_files() {
