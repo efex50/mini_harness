@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: b7b71fc -->
 
 ### telegram
 
@@ -1067,7 +1067,7 @@ impl InteractionStore {
 
 Related server types — [`AdminAgent`](../admin/API.md#adminagent), [`AdminLevel`](../fleet/API.md#adminlevel), [`ChatCap`](#chatcap), [`InlineKeyboardMarkup`](#inlinekeyboardmarkup), [`Update`](#update), [`UpdateMode`](../update/API.md#updatemode), [`UserRole`](#userrole), [`UserTarget`](#usertarget), [`YoloTarget`](#yolotarget).
 
-Workspace types → [crates/harness-agent/API.md#Account](../../../harness-agent/API.md#accounts-mod).
+Workspace types → [crates/harness-agent/API.md#Account](../../../harness-agent/API.md#accounts-mod), [`AccountBackend`](../../../harness-agent/API.md#accounts-mod).
 
 ### telegram::media
 

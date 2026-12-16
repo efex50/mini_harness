@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: b7b71fc -->
 
 ### db
 
@@ -68,7 +68,9 @@ impl ServerDb {
 
 Related server types — [`AclFile`](../telegram/API.md#aclfile), [`AuditQuery`](../fleet/API.md#auditquery), [`AuditRecord`](../fleet/API.md#auditrecord), [`ChatTargetEntry`](../telegram/API.md#chattargetentry), [`Handoff`](../main_agent/API.md#handoff), [`MainSchedule`](../main_agent/API.md#mainschedule), [`Project`](../projects/API.md#project), [`TokenRecord`](../fleet/API.md#tokenrecord).
 
-Workspace types → [crates/harness-agent/API.md#Account](../../../harness-agent/API.md#accounts-mod).
+Workspace types → [crates/harness-agent/API.md#Account](../../../harness-agent/API.md#accounts-mod), [`AccountBackend`](../../../harness-agent/API.md#accounts-mod).
+
+- `load_accounts_mirror` (and `sync_accounts_mirror` writes) encode/decode `accounts_mirror.backend` via the strict family DB codec (`AccountBackend::as_db_str` / `AccountBackend::from_db_str`, rejecting unknown or non-lowercase strings with `FromSqlConversionFailure`).
 
 ### db::audit
 

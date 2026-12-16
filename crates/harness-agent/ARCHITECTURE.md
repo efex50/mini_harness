@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: b7b71fc -->
 # harness-agent — Architecture
 
 **Crate:** `crates/harness-agent` (`0.1.0`, edition 2024, library only). Public API: [`API.md`](API.md).
@@ -24,7 +24,7 @@ Does **not** implement filesystem tools, shell sandboxing, RPC framing or TLS; t
 | Config/registries | `config`, `backends::{catalog, selection, preferences, claude, codex, gemini, opencode}`, `settings` (+ `account_isolation`, `role_candidates`, `schema`), `capabilities` |
 | ACP/MCP | `acp::{mod, process, callbacks, types}`, `mcp` (+ per-session bridge) |
 | Tool plane | `tools::{mod, descriptor, roles, role_catalog, schemas, subagent, subagent_pool, subagent_broker, inbox, scope, design, fleet, browser, container, knowledge, tg_reply, web}` |
-| Accounts/agents | `accounts::{mod, router, weight, usage, launch, isolation}`, `agy_store`, `skills`, `oneshot`, `primer` |
+| Accounts/agents | `accounts::{mod, family, families, router, weight, usage, launch, isolation, chatgpt}`, `agy_store`, `skills`, `oneshot`, `primer` |
 | Fleet/telemetry | `fleet::{ctl, profiles}`, `usage`, `history` |
 
 ## 4. Core flows
@@ -45,7 +45,7 @@ Tree-wide pool/budget (`max_depth` 2, `max_tasks`/`max_tokens` 0=unlimited, `max
 `fleet::ctl` resolves target/TLS from flags/env/profiles and runs `RpcClient` commands (`list/exec/tool/prompt/cancel/ls/cp/pull/push/forward`); RPC errors map to exit codes. `tools::fleet` exposes the `fleet` MCP tool; profiles save atomically (`0600`).
 
 ### 4.6 Accounts & routing
-`AccountStore` keeps `registry.json`, `state.json`, `usage.json` and `quota.json` under `<data>/accounts` (**human-only mutations**). Strategies: `failover`, `least_loaded`, `round_robin`, `highest_quota`, `cache_robin` (default, sticky per `"{family}:{model_class}:{fnv1a64(cwd)}"`). Weighted uses rendezvous hashing (`priority_factor × quota_factor × urgency_boost`); reserves (`priority ≥ reserve_priority`) run last. Role candidates resolve `main_agent/role_candidates.json` → `settings.role_candidates` → defaults. In-band agy quota errors set cooldown and exit 75 in `-p`.
+`AccountStore` keeps `registry.json`, `state.json`, `usage.json` and `quota.json` under `<data>/accounts` (**human-only mutations**). `accounts::family` (`register_account_families!`, `AccountFamily`/`AccountFamilySpec`, `families/{claude,agy,chatgpt}`) owns per-family specs, status/quota dispatch, `all_named_env_remove()`, and `in_band_quota_warnings` (ACP in-band `⚠` cooldown + exit 75 in `-p`). Strategies: `failover`, `least_loaded`, `round_robin`, `highest_quota`, `cache_robin` (default, sticky per `"{family}:{model_class}:{fnv1a64(cwd)}"`). Weighted uses rendezvous hashing (`priority_factor × quota_factor × urgency_boost`); reserves (`priority ≥ reserve_priority`) run last. Role candidates resolve `main_agent/role_candidates.json` → `settings.role_candidates` → defaults.
 
 **Isolation:** `settings/account_isolation.rs` builds a bwrap prefix from `AccountIsolationMode` (`dotfiles` default / `strict`) and `Option<ConfigMountKind>` (from `accounts::family`; fail-closed without bwrap/paths; `strict` masks account root and `~/.claude`/`~/.codex`). `backends::codex::confine_codex` also wraps local Codex (`src/accounts/ARCH.md`).
 

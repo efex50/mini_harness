@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: b7b71fc -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
@@ -640,7 +640,7 @@ pub fn family_for(backend: AccountBackend) -> &'static dyn AccountFamily;
 pub fn parse_account_family_id(raw: &str) -> Option<AccountBackend>;
 pub fn all_named_env_remove() -> &'static [&'static str];
 ```
-`parse_account_family_id` / `AccountBackend::from_db_str` are strict case-sensitive ASCII matches against `spec.id` (`"claude"`, `"agy"`, `"chatgpt"`). `remote_login_hosts` is empty for `LocalDeviceOnly`.
+`parse_account_family_id` / `AccountBackend::from_db_str` are strict case-sensitive ASCII matches against `spec.id` (`"claude"`, `"agy"`, `"chatgpt"`). `remote_login_hosts` is empty for `LocalDeviceOnly` and non-empty lowercase bare hostnames otherwise; `all_named_env_remove()` is the deduplicated union of `env_remove` across `all_families()`.
 
 ### accounts::router
 ```rust
@@ -812,7 +812,7 @@ pub async fn launch_plan(store: &AccountStore, account: Option<&Account>, progra
 pub async fn login_plan(store: &AccountStore, account: &Account) -> anyhow::Result<LaunchPlan>;
 pub async fn check(store: &AccountStore, account: &Account) -> anyhow::Result<CheckReport>;
 ```
-`login_plan`: Claude `claude auth login`, Agy `agy`, ChatGPT `codex login --device-auth`. `check`: `claude auth status` / `agy usage` / `codex login status` (combined stdout+stderr). All named launches scrub `NAMED_ENV_REMOVE`.
+`login_plan` and `check` read `family_for(account.backend).spec()` (`cli_program`, `login_args`, `status_args`) and `AccountFamily::parse_status` (Claude `claude auth login` / `claude auth status`, Agy `agy` / `agy usage`, ChatGPT `codex login --device-auth` / `codex login status` combined stdout+stderr). All named launches scrub `all_named_env_remove()` (checked equal to `NAMED_ENV_REMOVE`).
 
 ## agy_store (`crate::agy_store`)
 

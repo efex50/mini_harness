@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: b7b71fc -->
 # accounts — Internal ARCH
 
 Owns the named-account registry, routing, quota snapshots, per-account isolation and launch planning. Public contract: [`../../API.md`](../../API.md). Detailed rationale below is moved from the old crate overview.
@@ -10,12 +10,12 @@ Owns the named-account registry, routing, quota snapshots, per-account isolation
 | `mod.rs` | `AccountStore` (registry/state/usage/quota under `<data>/accounts`), `Account`, `AccountSummary`, `AffinityEntry`, name/priority validation; re-exports `family::*` (incl. `AccountBackend`). `AccountStore::add` derives any private config subdir from `family_for(backend).spec().isolation.home_subdir()`. Mutations are human-only. |
 | `family.rs` | Read/plan/probe-only `AccountFamily` trait (no mutation APIs), `AccountFamilySpec`, `ConfigMountKind`, `LoginMode`, `QuotaGroupSpec`, `QuotaReadResult`, `BoxFuture`, `register_account_families!`, `AccountBackend` (`from_preset`, `label`, `as_db_str`, `from_db_str`, `quota_max_age`, `requires_local_device_login`), `all_families`, `family_for`, `parse_account_family_id`, `all_named_env_remove`. `backends::catalog::account_family` is the single source of truth for preset → family mapping. |
 | `families/{mod,claude,agy,chatgpt}.rs` | Static `AccountFamily` specs and read/status/health/quota implementations (`CLAUDE_FAMILY`, `AGY_FAMILY`, `CHATGPT_FAMILY`). |
-| `router.rs` | Strategies, session bindings, cooldown/health, `select*` entry points, affinity hints. |
-| `weight.rs` | Weighted `cache_robin`: weights, rendezvous score, caps, reserves, candidate tier/score evaluation, explanation tables. |
-| `usage.rs` | Quota buckets/snapshots, in-band quota detection, usage windows, provider fetchers, health probes, text formatting. |
+| `router.rs` | Strategies, session bindings, cooldown/health (reading `family_for` / `quota_groups` / `quota_group_for_model`), `select*` entry points, affinity hints. |
+| `weight.rs` | Weighted `cache_robin`: weights, rendezvous score, caps, reserves, candidate tier/score evaluation, `quota_bucket_label` (via `family_for`), explanation tables. |
+| `usage.rs` | Quota buckets/snapshots, in-band quota detection, usage windows, `family_for`/`all_families` dispatch (plus Claude OAuth helper, standalone `opencode/deepseek` host balance reader, and parsers), health probes, text formatting. |
 | `launch.rs` | One local/remote launch path: quota refresh, account selection, command wrapping, pinned-account validation. |
-| `isolation.rs` | bwrap launch plans and login/status probes driven by `family_for(...).spec()` and `AccountFamily::parse_status`; named launches scrub `all_named_env_remove()` (checked equal to `NAMED_ENV_REMOVE`). |
-| `chatgpt.rs` | Codex app-server quota fetch and `codex login status` parsing. |
+| `isolation.rs` | bwrap launch plans and login/status probes driven by `family_for(...).spec()` and `AccountFamily::parse_status` (incl. `chatgpt_status`); named launches scrub `all_named_env_remove()` (checked equal to `NAMED_ENV_REMOVE`). |
+| `chatgpt.rs` | Codex app-server quota fetch (`fetch_chatgpt_usage`). |
 
 ## State files
 
@@ -44,15 +44,15 @@ urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)
 - **Overload spillover** (keeps affinity): `cap_i = max(min_cap, ceil(overload_factor · (L+1) · w_i/Σw))`, `L` = total in-flight. Equal weights reproduce `(L+1)/n`.
 - **Legacy mode** (`weighted = false`): round-robin cold allocation, unweighted rendezvous, old cap, no reserves.
 - **Tunables** in `settings.json` → `cache_robin` (`weighted`, `urgency_alpha_pct` 50, `urgency_reference_hours` 168, `reserve_priority` 9999, `parent_affinity_min_quota_pct` 25); `CacheRobinTuning::effective()` reads them, defaults under `cfg!(test)`. Fixed: `ttl_secs` 300, `min_cap` 4, `overload_factor` 1.25, `low_quota_pct` 10.
-- **Explanation:** `mini_harness account usage -v` appends `explain_cache_robin` “Routing weights” tables (split by agy group so displayed percentages match routing) plus a “Role candidates” section with source and selection.
+- **Explanation:** `mini_harness account usage -v` appends `explain_cache_robin` “Routing weights” tables (split per `AccountFamilySpec::quota_groups`, e.g. `agy` groups so displayed percentages match routing) plus a “Role candidates” section with source and selection.
 
 ### Dynamic role ranking
 `evaluate_account_candidate_in_store` returns a `CandidateTier` (`primary` → `reserve` → `default` → `low` → `unavailable` → `missing`) and the winning account's effective weight as `score` (0.0 unavailable/missing, 1.0 untracked default login). Pure read of registry/state/quota. Role candidate precedence: `<config>/server/main_agent/role_candidates.json` → `settings.role_candidates` → built-in defaults. Priority and all mutations stay human-only.
 
 ## In-band quota and resume rebinding
 
-- An `agy` turn may end “successfully” with a warning (`⚠ Individual quota reached. ... Resets in 2h9m7s.`). `AcpSession::send_prompt` checks the last `⚠` line with `in_band_quota_warning_text`, calls `note_failure` and returns `InBandQuotaError`. The cooldown persists in `state.json`; `parse_reset_time` parses the reset. `-p` exits `QUOTA_EXIT_CODE` (75).
-- Every strategy skips accounts whose fresh (≤ 30 min) `quota.json` is below 1 % while a healthy family account exists (`exhausted_accounts`; read only). With no model hint the lower of the default and Gemini groups counts. If all are exhausted, prior behavior is kept.
+- Families with `in_band_quota_warnings = true` (currently `agy`) may end a turn “successfully” with a warning (`⚠ Individual quota reached. ... Resets in 2h9m7s.`). `AcpSession::send_prompt` (and server `remote.rs`) gates on `family_for(family).spec().in_band_quota_warnings`, checks the last `⚠` line with `in_band_quota_warning_text`, calls `note_failure_for_model` (`note_failure_for_model_capped` remotely) and returns `InBandQuotaError`. The cooldown persists in `state.json`; `parse_reset_time` parses the reset. `-p` exits `QUOTA_EXIT_CODE` (75).
+- Every strategy skips accounts whose fresh (≤ 30 min) `quota.json` is below 1 % while a healthy family account exists (`exhausted_accounts`; read only). With no model hint, the default bucket and all `quota_groups` across `all_families()` are checked. If all are exhausted, prior behavior is kept.
 - An unpinned `-r <session>` bound to a cooling/exhausted account moves to another healthy same-family account; `session/load` then fails on that home, so the ACP layer falls back to `session/new` + JSONL replay and a status event names both accounts. A pinned account or no healthy alternative keeps the binding.
 
 ## Health probes
@@ -61,21 +61,21 @@ urgency_boost   = 1 + α · clamp(ratio − 1, 0, 2)
 
 ## Account isolation modes
 
-`settings/account_isolation.rs` builds the bwrap prefix policy. `HarnessSettings.account_isolation` defaults to `dotfiles`; `strict` is opt-in. With `B0 = --die-with-parent --unshare-pid --bind / / --dev-bind /dev /dev --proc /proc`, `R = root`, `Hm = home`, `C = Hm/codex`, `U = user_home`:
+`settings/account_isolation.rs` builds the bwrap prefix policy from `Option<ConfigMountKind>`. `HarnessSettings.account_isolation` defaults to `dotfiles`; `strict` is opt-in. With `B0 = --die-with-parent --unshare-pid --bind / / --dev-bind /dev /dev --proc /proc`, `R = root`, `Hm = home`, `Cfg = Hm` or `Hm/<sub>` (`C = Hm/codex` for ChatGPT), `U = user_home`:
 
-| Target | `dotfiles` (default) | `strict` |
+| `ConfigMountKind` | `dotfiles` (default) | `strict` |
 |---|---|---|
-| `Host` | direct (`None`) | direct if `!has_accounts`, else `B0 --tmpfs R` |
-| `Claude` | direct (`None`) | `B0 --tmpfs R --bind Hm Hm --tmpfs U/.claude` |
-| `Gemini` | `B0 --bind Hm U/.gemini` | `B0 --tmpfs R --bind Hm U/.gemini` |
-| `Codex` | direct (`None`) | `B0 --tmpfs R --bind C C --tmpfs U/.codex` |
+| `None` (host) | direct (`None`) | direct if `!has_accounts`, else `B0 --tmpfs R` |
+| `EnvDir { home_subdir: None, host_dotdir }` (`claude`) | direct (`None`) | `B0 --tmpfs R --bind Hm Hm --tmpfs U/<host_dotdir>` |
+| `BindOverHostDotdir { host_dotdir }` (`agy`) | `B0 --bind Hm U/<host_dotdir>` | `B0 --tmpfs R --bind Hm U/<host_dotdir>` |
+| `EnvDir { home_subdir: Some(sub), host_dotdir }` (`chatgpt`) | direct (`None`) | `B0 --tmpfs R --bind Cfg Cfg --tmpfs U/<host_dotdir>` |
 
 - Wrapped rows fail closed when bwrap or a required path (`R`, `Hm`, `U`) is missing or not UTF-8; direct rows need no bwrap.
-- Native-tool risk: `dotfiles` has no `--tmpfs R` mask, so agent built-in tools running as the same OS user can read other profiles. `strict` restores the mask and masks host `~/.claude` / `~/.codex`.
+- Native-tool risk: `dotfiles` has no `--tmpfs R` mask, so agent built-in tools running as the same OS user can read other profiles. `strict` restores the mask and masks host dotdirs (`U/<host_dotdir>`, e.g. `~/.claude`, `~/.codex`).
 - `WorkspaceGuard::check_scope` (hard-deny `<data>/accounts`) and the core shell sandbox are unchanged.
 
 ### Mandatory Codex confinement (bug 007)
 Every local `BackendPreset::Codex` launch (direct or pooled, named or unnamed, either isolation mode, outside-workspace regardless) is wrapped by `backends::codex::confine_codex` inside `acp::account_launch`, after account selection and before spawn. It starts from an empty bwrap root (never the `--bind / /` B0), binds the workspace read-only (read-write only for `auto-all`), masks the shared secret policy, and clears the inherited environment. Codex therefore bypasses the warm process pool.
 
 ## Launch
-`plan_account_launch` / `plan_account_launch_with_store` unify local and remote selection, quota-cache refresh and command wrapping; `validate_pinned_account` validates a pinned name/family/enabled without leasing (for the remote handshake). `launch_plan`/`login_plan`/`check` build and run per-backend commands; named launches scrub `NAMED_ENV_REMOVE`.
+`plan_account_launch` / `plan_account_launch_with_store` unify local and remote selection, quota-cache refresh and command wrapping; `validate_pinned_account` validates a pinned name/family/enabled without leasing (for the remote handshake). `launch_plan`/`login_plan`/`check` build and run per-family commands from `family_for(backend)`; named launches scrub `all_named_env_remove()` (checked equal to `NAMED_ENV_REMOVE`).

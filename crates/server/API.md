@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: b7b71fc -->
 # server API
 
 [Architecture](ARCHITECTURE.md) · [CLI](#cli) · [Admin HTTP](#admin-http) · [Fleet and ACP RPC](#fleet-and-acp-rpc) · [MCP](#mcp) · [Rust library](#rust-library)
@@ -47,7 +47,7 @@ The first newline-delimited JSON object selects `worker_hello` (→ [crates/harn
 | Tunnel | `tunnel/open` accepts `worker` and nonzero `port` and returns `tunnel_id`. `tunnel/data` (`b64`), `tunnel/credit` (`bytes`) and `tunnel/close` (`reason`) use that ID, bound to the owning connection. |
 | Controller Main Agent | `main/attach` (optional `since`, returns status and streams `main/event`), `main/prompt` (`text`), `main/cancel`, `main/approve` (`req_id`, `allow`), `main/history` (`limit`, default 100, max 500). Requires explicit `main` scope and a running hub. The caller acts at Operator level. |
 | Worker to server | `fleet/permission_request` is a request. Notifications include `fleet/event`, `fleet/exec_out`, `fleet/task_done`, `shell/output`, `shell/exit`, `tunnel/data`, `tunnel/credit`, `tunnel/close`, `worker/interrupted_tasks` and `worker/goodbye`. See → [crates/harness-core/API.md#PermissionRequestParams](../harness-core/API.md#permissionrequestparams) and the fleet protocol types in that crate. |
-| Legacy ACP | Standard ACP session methods are forwarded with server-side session ID mapping, neutral cwd and the MCP proxy. `harness/tool_call` is the MCP reverse bridge and `harness/account` conveys selected-account changes. The bridge handles `remote/file_transfer_start`, `remote/file_transfer_chunk` and `remote/file_transfer_finish` before allocating ACP capacity. The 32 MiB transfer cap, 128 KiB chunk cap, confined paths and digest checks apply. |
+| Legacy ACP | Standard ACP session methods are forwarded with server-side session ID mapping, neutral cwd and the MCP proxy. `harness/tool_call` is the MCP reverse bridge and `harness/account` conveys selected-account changes; in-band `⚠` quota warnings on turns are gated by `family_for(family).spec().in_band_quota_warnings`. The bridge handles `remote/file_transfer_start`, `remote/file_transfer_chunk` and `remote/file_transfer_finish` before allocating ACP capacity. The 32 MiB transfer cap, 128 KiB chunk cap, confined paths and digest checks apply. |
 
 Protocol errors include `ERR_INVALID_PARAMS` (-32602) for malformed arguments, `ERR_METHOD_NOT_FOUND` (-32601) for unknown methods, `ERR_NO_WORKERS` (-32001) for empty eligible worker sets, `ERR_WORKER_BUSY` (-32003), `ERR_ACP_CAPACITY` (-32004), `ERR_WORKER_DISCONNECTED` (-32005), `ERR_DENIED` (-32006), `ERR_TIMEOUT` (-32008), and `ERR_TARGET_EXISTS` (-32009).
 
