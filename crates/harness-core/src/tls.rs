@@ -13,8 +13,12 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::TlsConnector;
+
+/// Tokio Rustls server-side handle returned by [`build_tls_acceptor`].
+pub type TlsAcceptor = tokio_rustls::TlsAcceptor;
+
+/// Tokio Rustls client-side handle returned by [`build_tls_connector`].
+pub type TlsConnector = tokio_rustls::TlsConnector;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 

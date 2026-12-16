@@ -71,8 +71,7 @@ pub async fn run_poller(
                 eprintln!(
                     "[telegram] poller 409 conflict (another poller or active webhook; use --telegram-reset-webhook if intended): {description}"
                 );
-                let sleep_dur = Duration::from_secs(conflict_backoff_secs);
-                conflict_backoff_secs = (conflict_backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                let sleep_dur = next_delay(&mut conflict_backoff_secs);
                 if wait_or_shutdown(&mut shutdown_rx, sleep_dur).await {
                     break;
                 }
@@ -92,8 +91,7 @@ pub async fn run_poller(
             Err(err) => {
                 on_poll_error();
                 eprintln!("[telegram] poller error (retrying in {error_backoff_secs}s): {err}");
-                let sleep_dur = Duration::from_secs(error_backoff_secs);
-                error_backoff_secs = (error_backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                let sleep_dur = next_delay(&mut error_backoff_secs);
                 if wait_or_shutdown(&mut shutdown_rx, sleep_dur).await {
                     break;
                 }
@@ -102,9 +100,32 @@ pub async fn run_poller(
     }
 }
 
+fn next_delay(backoff_secs: &mut u64) -> Duration {
+    let delay = Duration::from_secs(*backoff_secs);
+    *backoff_secs = (*backoff_secs * 2).min(MAX_BACKOFF_SECS);
+    delay
+}
+
 async fn wait_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, dur: Duration) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(dur) => *shutdown_rx.borrow(),
         res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_delay_doubles_both_backoffs_up_to_sixty_seconds() {
+        for (mut backoff_secs, expected) in [
+            (1, [1, 2, 4, 8, 16, 32, 60, 60]),
+            (2, [2, 4, 8, 16, 32, 60, 60, 60]),
+        ] {
+            for secs in expected {
+                assert_eq!(next_delay(&mut backoff_secs), Duration::from_secs(secs));
+            }
+        }
     }
 }

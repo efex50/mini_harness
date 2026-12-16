@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -38,6 +38,46 @@ pub struct RpcError {
     pub data: Option<Value>,
 }
 
+/// Builds a JSON-RPC 2.0 success response, echoing the supplied ID.
+pub fn rpc_result(id: &Value, result: Value) -> Value {
+    Value::Object(Map::from_iter([
+        ("jsonrpc".into(), Value::String("2.0".into())),
+        ("id".into(), id.clone()),
+        ("result".into(), result),
+    ]))
+}
+
+/// Builds a JSON-RPC 2.0 error response with a code and message.
+pub fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+}
+
+fn rpc_notification(method: &str, params: Value) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    })
+}
+
+/// Outgoing tool call for the MCP proxy bridge.
+pub struct BridgeToolCall<'a> {
+    pub name: &'a str,
+    pub arguments: &'a Value,
+}
+
+impl BridgeToolCall<'_> {
+    pub const METHOD: &'static str = "harness/tool_call";
+
+    pub fn params(&self) -> Value {
+        serde_json::json!({ "name": self.name, "arguments": self.arguments })
+    }
+}
+
 /// Single-use handle for replying to an incoming JSON-RPC request.
 #[derive(Debug)]
 pub struct RpcResponder {
@@ -48,11 +88,7 @@ pub struct RpcResponder {
 impl RpcResponder {
     /// Sends a successful JSON-RPC 2.0 result response for this request.
     pub async fn ok(self, result: Value) -> anyhow::Result<()> {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": self.id,
-            "result": result,
-        });
+        let payload = rpc_result(&serde_json::json!(self.id), result);
         let line = serde_json::to_string(&payload)?;
         self.writer_tx
             .send(line)
@@ -62,14 +98,8 @@ impl RpcResponder {
 
     /// Sends a JSON-RPC 2.0 error response for this request.
     pub async fn err(self, code: i64, message: impl Into<String>) -> anyhow::Result<()> {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": self.id,
-            "error": {
-                "code": code,
-                "message": message.into(),
-            },
-        });
+        let message = message.into();
+        let payload = rpc_error(&serde_json::json!(self.id), code, &message);
         let line = serde_json::to_string(&payload)?;
         self.writer_tx
             .send(line)
@@ -349,21 +379,13 @@ impl RpcClient {
 
     /// Sends a JSON-RPC 2.0 notification (without an `id`).
     pub async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
+        let payload = rpc_notification(method, params);
         self.send_raw(payload).await
     }
 
     /// Synchronously queues a JSON-RPC 2.0 notification (without an `id`).
     pub fn notify_sync(&self, method: &str, params: Value) -> anyhow::Result<()> {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
+        let payload = rpc_notification(method, params);
         let line = serde_json::to_string(&payload)?;
         self.writer_tx
             .send(line)
@@ -469,6 +491,28 @@ mod tests {
         assert_eq!(text.to_string(), "req-1");
         assert_eq!(serde_json::to_string(&num).unwrap(), "42");
         assert_eq!(serde_json::to_string(&text).unwrap(), "\"req-1\"");
+    }
+
+    #[test]
+    fn envelopes_preserve_ids_and_fields() {
+        for id in [Value::Null, json!(42), json!("req-1"), json!({"key": [1]})] {
+            assert_eq!(
+                rpc_result(&id, json!({ "value": 1 })),
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "value": 1 } })
+            );
+            assert_eq!(
+                rpc_error(&id, -32601, "Method not found"),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                })
+            );
+        }
+        assert_eq!(
+            rpc_notification("event", Value::Null),
+            json!({ "jsonrpc": "2.0", "method": "event", "params": null })
+        );
     }
 
     #[tokio::test]

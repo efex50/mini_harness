@@ -15,6 +15,7 @@ use crate::fleet::proto::{
     b64_decode, b64_encode, build_auth_transcript, constant_time_eq, random_hex_secure,
     validate_worker_id,
 };
+use crate::paths::resolve_app_dir;
 
 pub const WORKER_CREDENTIAL_VERSION: u32 = 1;
 const MAX_ID_PART_LEN: usize = 24;
@@ -145,30 +146,12 @@ pub fn default_worker_identity_path() -> PathBuf {
     )
 }
 
-fn non_empty_os_str(val: Option<&OsStr>) -> Option<&OsStr> {
-    val.filter(|s| !s.to_string_lossy().trim().is_empty())
-}
-
 fn resolve_worker_identity_path(
     override_dir: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> PathBuf {
-    if let Some(dir) = non_empty_os_str(override_dir) {
-        return PathBuf::from(dir).join("worker-identity.json");
-    }
-    if let Some(xdg) = non_empty_os_str(xdg_config_home) {
-        return PathBuf::from(xdg)
-            .join("mini_harness")
-            .join("worker-identity.json");
-    }
-    if let Some(home_dir) = non_empty_os_str(home) {
-        return PathBuf::from(home_dir)
-            .join(".config")
-            .join("mini_harness")
-            .join("worker-identity.json");
-    }
-    PathBuf::from(".mini_harness").join("worker-identity.json")
+    resolve_app_dir(override_dir, xdg_config_home, home, &[".config"]).join("worker-identity.json")
 }
 
 fn verify_secure_file_permissions(path: &Path) -> anyhow::Result<()> {

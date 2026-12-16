@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 8712929 -->
 
 ### fleet
 
@@ -1837,6 +1837,7 @@ pub fn now_unix() -> u64;
 
 - `sibling` — `<dir of tokens.json>/<name>`; `None` for memory-only servers.
 - `load` — Loads `path`, returning the default when there is no path or no file yet. A corrupt file is an error so it is never silently overwritten.
+- `save` skips serialization without a path. It writes compact JSON to an exclusive 0600 sibling, syncs and renames it. New directories request 0700 on Unix. The fixed .tmp name is removed before opening and retained on write or rename failure. A destination ending in .tmp uses a random sibling instead.
 - `save_logged` — `save` that only logs failures (the in-memory state stays authoritative).
 
 ### fleet::task_history

@@ -12,6 +12,7 @@ pub mod net_policy;
 pub mod paths;
 pub mod permission;
 pub mod policy;
+pub mod private_file;
 pub mod proxy_proto;
 pub mod rpc;
 pub mod sync;

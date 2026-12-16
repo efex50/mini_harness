@@ -148,6 +148,34 @@ pub type EscalationEnvelope = (
     tokio::sync::oneshot::Sender<EscalationDecision>,
 );
 
+/// Receives requests queued by a [`ChannelEscalator`].
+pub struct EscalationReceiver(tokio::sync::mpsc::UnboundedReceiver<EscalationEnvelope>);
+
+impl EscalationReceiver {
+    /// Receives the next request and its reply handle, or `None` once the channel is closed and drained.
+    pub async fn recv(&mut self) -> Option<(EscalationRequest, EscalationReply)> {
+        self.0
+            .recv()
+            .await
+            .map(|(request, reply)| (request, EscalationReply(reply)))
+    }
+}
+
+/// Sends a decision back to the requester.
+pub struct EscalationReply(tokio::sync::oneshot::Sender<EscalationDecision>);
+
+impl EscalationReply {
+    /// Sends the decision, returning it if the requester has gone away.
+    pub fn send(self, decision: EscalationDecision) -> Result<(), EscalationDecision> {
+        self.0.send(decision)
+    }
+
+    /// Waits until the requester is no longer listening for a decision.
+    pub async fn closed(&mut self) {
+        self.0.closed().await;
+    }
+}
+
 /// [`Escalator`] that queues requests on a channel for a UI or RPC loop to answer.
 pub struct ChannelEscalator(pub(super) tokio::sync::mpsc::UnboundedSender<EscalationEnvelope>);
 
@@ -158,6 +186,12 @@ impl ChannelEscalator {
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (Arc::new(Self(tx)), rx)
+    }
+
+    /// Creates an escalator and a handle for receiving its requests.
+    pub fn with_receiver() -> (Arc<Self>, EscalationReceiver) {
+        let (escalator, receiver) = Self::new();
+        (escalator, EscalationReceiver(receiver))
     }
 }
 

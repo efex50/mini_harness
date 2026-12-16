@@ -1,14 +1,12 @@
 //! Restart-completion trigger: the apply job leaves `<data>/main_agent/pending_update.json`; the
 //! next server start consumes it exactly once, tells the initiating chat and wakes the Main Agent.
 
-use std::fs::File;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::private_file::{self, RenameMode, create_private_dir_all};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -147,25 +145,14 @@ pub(super) fn write_private_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
-    std::fs::create_dir_all(dir)?;
+    create_private_dir_all(dir)?;
     let tmp = dir.join(format!(".tmp-{}", random_hex(8)));
-    let result = (|| -> anyhow::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        File::open(dir)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    private_file::write_private_atomic(path, &tmp, bytes, RenameMode::SyncParent).map_err(
+        |(_, err)| {
+            let _ = std::fs::remove_file(&tmp);
+            err.into()
+        },
+    )
 }
 
 /// Takes the pending update, if any. The file is renamed to

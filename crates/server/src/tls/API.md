@@ -1,4 +1,4 @@
-<!-- synced_at: 61aa028 -->
+<!-- synced_at: 8712929 -->
 
 ### tls
 
@@ -6,7 +6,7 @@
 
 `ServerStream` has a blanket implementation for types satisfying Tokio `AsyncRead + AsyncWrite + Unpin + Send`. PROXY policy is evaluated before TLS.
 
-→ [crates/harness-core/API.md#tls](../../../harness-core/API.md#tls)
+The explicit [core TLS](../../../harness-core/API.md#tls) re-exports are `TlsClientOptions`, `TlsServerOptions`, `TransportStream`, `accept_stream`, `build_tls_acceptor`, `build_tls_connector`, `connect_stream` and `extract_server_host`. The listener takes the core `TlsAcceptor` handle.
 
 ```rust
 pub async fn accept_client( stream: TcpStream, peer: SocketAddr, proxy: &ProxyProtocolConfig, acceptor: Option<&TlsAcceptor>, ) -> anyhow::Result<(SocketAddr, Box<dyn ServerStream>)>;

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::rpc::RpcClient;
+use crate::rpc::{BridgeToolCall, RpcClient, rpc_error, rpc_result};
 use crate::tools::inbox::{INBOX_TOOL, run_inbox};
 use crate::tools::knowledge::{KNOWLEDGE_TOOL, KnowledgeSink, run_knowledge};
 use crate::tools::tg_reply::{TELEGRAM_REPLY_TOOL, TgReplySink, run_tg_reply};
@@ -386,12 +386,13 @@ async fn handle_proxy_request(
                 &format!("Tool `{name}` is not enabled on this MCP server"),
             ));
         }
+        let call = BridgeToolCall {
+            name,
+            arguments: &args,
+        };
         let mut images = Vec::new();
         let (output, is_error) = match bridge_rpc
-            .request(
-                "harness/tool_call",
-                json!({ "name": name, "arguments": args }),
-            )
+            .request(BridgeToolCall::METHOD, call.params())
             .await
         {
             Ok(val) => {
@@ -461,31 +462,20 @@ fn handle_common_method(
                 .get("protocolVersion")
                 .and_then(|v| v.as_str())
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
+            Some(rpc_result(
+                id,
+                json!({
                     "protocolVersion": protocol_version,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
                         "name": "mini-harness",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
-                }
-            }))
+                }),
+            ))
         }
-        "ping" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {}
-        })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": schemas
-            }
-        })),
+        "ping" => Some(rpc_result(id, json!({}))),
+        "tools/list" => Some(rpc_result(id, json!({ "tools": schemas }))),
         _ => None,
     }
 }
@@ -502,25 +492,13 @@ fn parse_tool_call_params<'a>(id: &Value, params: &'a Value) -> Result<(&'a str,
 }
 
 fn call_tool_response(id: &Value, output: String, is_error: bool) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
+    rpc_result(
+        id,
+        json!({
             "content": [{ "type": "text", "text": output }],
             "isError": is_error,
-        }
-    })
-}
-
-fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    })
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -561,7 +539,13 @@ mod tests {
 
         let ping = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" });
         let ping_resp = handle_mcp_request(&guard, &ping).await.unwrap();
-        assert_eq!(ping_resp["result"], json!({}));
+        assert_eq!(
+            ping_resp,
+            json!({ "jsonrpc": "2.0", "id": 3, "result": {} })
+        );
+
+        let null_id = json!({ "id": null, "method": "ping" });
+        assert!(handle_mcp_request(&guard, &null_id).await.is_none());
     }
 
     #[tokio::test]
@@ -667,15 +651,17 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
 
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 99,
-            "method": "nonexistent/method"
-        });
+        let id = json!({ "opaque": [99, null] });
+        let req = json!({ "id": id, "method": "nonexistent/method" });
         let resp = handle_mcp_request(&guard, &req).await.unwrap();
-        assert_eq!(resp["id"], 99);
-        assert_eq!(resp["error"]["code"], -32601);
-        assert_eq!(resp["error"]["message"], "Method not found");
+        assert_eq!(
+            resp,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" }
+            })
+        );
     }
 
     #[tokio::test]

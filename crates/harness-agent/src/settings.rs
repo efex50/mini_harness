@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
+use harness_core::paths::resolve_app_dir;
 use serde::{Deserialize, Serialize};
 
 mod account_isolation;
@@ -1251,32 +1252,6 @@ fn resolve_repl_history_path(
     home: Option<&OsStr>,
 ) -> PathBuf {
     resolve_app_dir(override_dir, xdg_state_home, home, &[".local", "state"]).join("repl_history")
-}
-
-fn resolve_app_dir(
-    override_dir: Option<&OsStr>,
-    xdg_dir: Option<&OsStr>,
-    home: Option<&OsStr>,
-    home_subpath: &[&str],
-) -> PathBuf {
-    if let Some(dir) = non_empty_os_str(override_dir) {
-        return PathBuf::from(dir);
-    }
-    if let Some(xdg) = non_empty_os_str(xdg_dir) {
-        return PathBuf::from(xdg).join("mini_harness");
-    }
-    if let Some(home_dir) = non_empty_os_str(home) {
-        let mut path = PathBuf::from(home_dir);
-        for segment in home_subpath {
-            path.push(segment);
-        }
-        return path.join("mini_harness");
-    }
-    PathBuf::from(".mini_harness")
-}
-
-fn non_empty_os_str(val: Option<&OsStr>) -> Option<&OsStr> {
-    val.filter(|s| !s.to_string_lossy().trim().is_empty())
 }
 
 fn non_empty_str(val: Option<&str>) -> Option<&str> {

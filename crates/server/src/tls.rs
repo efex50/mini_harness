@@ -1,14 +1,17 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-pub use harness_core::tls::*;
+pub use harness_core::tls::{
+    TlsClientOptions, TlsServerOptions, TransportStream, accept_stream, build_tls_acceptor,
+    build_tls_connector, connect_stream, extract_server_host,
+};
 
 use std::net::SocketAddr;
 
 use harness_core::proxy_proto::{ProxyProtocolConfig, accept_with_proxy_protocol};
+use harness_core::tls::TlsAcceptor;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsAcceptor;
 
 const PROXIED_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -100,7 +103,6 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
 
     async fn echo_once(
         listener: &TcpListener,

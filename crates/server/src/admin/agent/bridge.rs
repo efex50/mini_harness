@@ -1,4 +1,5 @@
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::rpc::{BridgeToolCall, rpc_error, rpc_result};
 
 use super::*;
 
@@ -263,31 +264,20 @@ impl AdminAgent {
                         // handler task is spawned, so a turn that starts later cannot adopt it.
                         let turn_gen = agent_req.turn_generation.load(Ordering::SeqCst);
                         tokio::spawn(async move {
-                            let resp = if method == "harness/tool_call" {
+                            let resp = if method == BridgeToolCall::METHOD {
                                 match agent_req
                                     .handle_admin_tool_call_at(&params, bridge_epoch, turn_gen)
                                     .await
                                 {
-                                    Ok(result) => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": result,
-                                    }),
-                                    Err((code, message)) => json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "error": { "code": code, "message": message },
-                                    }),
+                                    Ok(result) => rpc_result(&id, result),
+                                    Err((code, message)) => rpc_error(&id, code, &message),
                                 }
                             } else {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {
-                                        "code": -32601,
-                                        "message": format!("unsupported admin bridge method: {method}"),
-                                    }
-                                })
+                                rpc_error(
+                                    &id,
+                                    -32601,
+                                    &format!("unsupported admin bridge method: {method}"),
+                                )
                             };
                             if let Ok(encoded) = serde_json::to_string(&resp) {
                                 let _ = tx.send(encoded);
@@ -335,27 +325,33 @@ mod tests {
         )
     }
 
-    /// One authenticated `harness/tool_call` over a fresh loopback bridge connection.
-    async fn bridge_call(addr: &str, secret: &str, name: &str, arguments: Value) -> Value {
+    async fn bridge_request_line(addr: &str, secret: &str, request: Value) -> String {
         let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let (reader, mut writer) = stream.into_split();
         let auth = json!({ "type": "admin_bridge_auth", "secret": secret });
+        writer
+            .write_all(format!("{auth}\n{request}\n").as_bytes())
+            .await
+            .expect("write");
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        let count = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("bridge reply in time")
+            .expect("read");
+        assert!(count > 0, "expected a reply line");
+        line
+    }
+
+    /// One authenticated `harness/tool_call` over a fresh loopback bridge connection.
+    async fn bridge_call(addr: &str, secret: &str, name: &str, arguments: Value) -> Value {
         let request = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "harness/tool_call",
             "params": { "name": name, "arguments": arguments },
         });
-        writer
-            .write_all(format!("{auth}\n{request}\n").as_bytes())
-            .await
-            .expect("write");
-        let mut lines = BufReader::new(reader).lines();
-        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-            .await
-            .expect("bridge reply in time")
-            .expect("read")
-            .expect("reply line");
+        let line = bridge_request_line(addr, secret, request).await;
         serde_json::from_str(&line).expect("json reply")
     }
 
@@ -368,6 +364,41 @@ mod tests {
         assert!(!acp_permission_admits(false, "worker_read"));
         assert!(acp_permission_admits(true, "worker_read"));
         assert!(acp_permission_admits(false, "fleet"));
+    }
+
+    #[tokio::test]
+    async fn bridge_error_lines_preserve_ids_and_messages() {
+        let agent = test_agent();
+        let epoch = agent.session_epoch.load(Ordering::SeqCst);
+        let secret = "bridge-secret";
+        let (addr, task) = agent
+            .spawn_admin_mcp_bridge(secret.to_string(), epoch)
+            .await
+            .expect("bridge");
+
+        let unknown = json!({ "id": null, "method": "custom/missing" });
+        let expected = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32601, "message": "unsupported admin bridge method: custom/missing" }
+        });
+        assert_eq!(
+            bridge_request_line(&addr, secret, unknown).await,
+            format!("{expected}\n")
+        );
+
+        let id = json!({ "opaque": [1, null] });
+        let missing_name = json!({ "jsonrpc": "1.0", "id": id, "method": "harness/tool_call" });
+        let expected = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32602, "message": "missing 'name' parameter" }
+        });
+        assert_eq!(
+            bridge_request_line(&addr, secret, missing_name).await,
+            format!("{expected}\n")
+        );
+        task.abort();
     }
 
     #[tokio::test]

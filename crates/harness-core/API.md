@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 8712929 -->
 # harness-core API
 
 The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Types show public fields and variant payloads. Method signatures appear under their owning types. The crate declares no feature flags or workspace-crate dependencies. Platform gates are called out where they affect the contract. HTTP server endpoints are owned by consuming crates. Core supplies the HTTP client, Fleet payloads and local tool APIs.
@@ -17,6 +17,7 @@ The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Typ
 - [paths](#paths)
 - [permission](#permission)
 - [policy](#policy)
+- [private_file](#private_file)
 - [proxy_proto](#proxy_proto)
 - [rpc](#rpc)
 - [sync](#sync)
@@ -2329,9 +2330,11 @@ pub enum NetMode {
 
 ## paths
 
-Resolvers return `None` when the relevant environment/config roots are unavailable. Config and data use absolute XDG roots, then HOME fallbacks, with dedicated override variables for config, accounts, role candidates and host secret policy. Account and Telegram checks include canonical directory aliases. Role-candidate checks recognize the standard primary/fallback layouts and custom Main Agent layouts. The host secret policy path is human-owned.
+The optional root resolvers return `None` when the relevant environment/config roots are unavailable. Config and data use absolute XDG roots, then HOME fallbacks, with dedicated override variables for config, accounts, role candidates and host secret policy. Account and Telegram checks include canonical directory aliases. Role-candidate checks recognize the standard primary/fallback layouts and custom Main Agent layouts. The host secret policy path is human-owned.
 
 [Source](src/paths.rs)
+
+`resolve_app_dir(override_dir: Option<&OsStr>, xdg_dir: Option<&OsStr>, home: Option<&OsStr>, home_subpath: &[&str]) -> PathBuf` selects the first nonblank root. An override is used verbatim. XDG permits relative paths and appends `mini_harness`. HOME appends the supplied segments and `mini_harness`. The final fallback is `.mini_harness`. Settings, REPL history, worker identity and token storage use this convention.
 
 Public constants
 
@@ -2597,6 +2600,15 @@ pub struct PolicyEnvelope {
 }
 ```
 
+## private_file
+
+[Source](src/private_file.rs)
+
+- `create_private_dir_all(&Path) -> io::Result<()>` recursively creates missing directories with Unix mode 0700. Existing permissions stay in place.
+- `write_private_atomic(path: &Path, tmp: &Path, bytes: &[u8], mode: RenameMode) -> Result<(), (WriteStage, io::Error)>` requires distinct sibling files and an existing parent. The caller supplies a temp name and handles cleanup. Creation is exclusive with Unix mode 0600. The writer syncs all bytes before the rename. Non-Unix creation uses the platform defaults.
+- `RenameMode::KeepOpen` keeps the handle through rename. `CloseFirst` releases it before rename. `SyncParent` keeps the handle through directory sync and sets Unix `O_NOFOLLOW`.
+- `WriteStage` distinguishes `Open`, `Write`, `Sync`, `Rename` and `SyncParent`. Failure at the last stage means the new file was published but directory durability is uncertain.
+
 ## proxy_proto
 
 A nonempty CIDR allowlist enables PROXY processing. Trusted peers must send a valid v1 or v2 header before the configured timeout (3 s by default). Invalid address families, commands, lengths and encodings fail parsing. V1 requires CRLF, valid addresses and decimal ports without leading zeros. Untrusted peers are briefly peeked for spoofed headers and other bytes flow through untouched. `PrefixedStream` reads buffered bytes first and sends writes directly to the inner stream. `into_inner` discards any unread prefix. Async traits use the bounds shown below.
@@ -2687,6 +2699,10 @@ pub fn get_mut(&mut self) -> &mut S;
 JSON-RPC 2.0 over NDJSON, with number/string IDs and incoming requests/notifications. Spawn requires a Tokio runtime and moves `Send + Unpin + 'static` readers/writers into background tasks. Clones share the writer, pending requests and shutdown state. `spawn` uses an unbounded frame cap, while `spawn_with_limit` closes on an oversized frame. Invalid JSON lines are skipped with diagnostics. EOF/reader failure fails pending requests with code `-32000`. Subsequent calls fail immediately. Remote errors are formatted with redaction and a single RPC prefix. Responders are one-use. `close` aborts the I/O tasks and fails pending requests, while `close_and_wait` waits for task termination. No caller-held lock is needed.
 
 [Source](src/rpc.rs)
+
+`rpc_result(id: &Value, result: Value) -> Value` and `rpc_error(id: &Value, code: i64, message: &str) -> Value` construct JSON-RPC 2.0 responses. They echo the supplied ID and leave validation and framing to the transport. The error object contains only the code and message.
+
+`BridgeToolCall<'a>` borrows `name: &'a str` and `arguments: &'a Value`. Its `METHOD` is `harness/tool_call` and `params()` produces the corresponding JSON object. The receiving surface retains responsibility for schema and authorization checks.
 
 Free functions
 
@@ -2820,6 +2836,8 @@ pub fn write_or_recover<'a, T>(l: &'a RwLock<T>, label: &str) -> RwLockWriteGuar
 Transport streams implement Tokio `AsyncRead` and `AsyncWrite`. TCP_NODELAY is attempted for both directions. Optional TLS uses a 10-second handshake timeout. The server takes a PEM chain and key and uses no client certificates. The client validates against built-in roots plus an optional custom CA, unless explicit insecure verification bypass is enabled. `is_enabled` is true for an enabled flag, a custom CA or verification bypass. Errors cover TCP/connect, invalid PEM/config/server name, handshake and timeout. Worker CLI options include `--tls`, `--tls-ca`, `--tls-server-name` and `--tls-insecure`. See [worker CLI](../worker/src/cli.rs).
 
 [Source](src/tls.rs)
+
+The builders return the core aliases `TlsAcceptor` and `TlsConnector`. These name `tokio_rustls::TlsAcceptor` and `tokio_rustls::TlsConnector` and preserve compatibility with callers using the underlying types.
 
 Free functions
 

@@ -6,6 +6,9 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, bail};
+use harness_core::private_file::{
+    RenameMode, WriteStage, create_private_dir_all, write_private_atomic,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -511,7 +514,7 @@ fn save_overrides(path: &Path, overrides: &SettingsPatch) -> anyhow::Result<()> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    create_private_dir_all(parent)?;
     let tmp = parent.join(format!(
         ".{SETTINGS_FILE_NAME}.tmp.{}.{}",
         std::process::id(),
@@ -519,12 +522,17 @@ fn save_overrides(path: &Path, overrides: &SettingsPatch) -> anyhow::Result<()> 
     ));
     let mut bytes = serde_json::to_vec_pretty(overrides)?;
     bytes.push(b'\n');
-    let result = write_new_private(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, path).map_err(Into::into));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.with_context(|| format!("failed to write {}", path.display()))
+    write_private_atomic(path, &tmp, &bytes, RenameMode::CloseFirst)
+        .map_err(|(stage, err)| {
+            let _ = std::fs::remove_file(&tmp);
+            let err = anyhow::Error::new(err);
+            if stage == WriteStage::Open {
+                err.context(format!("failed to create {}", tmp.display()))
+            } else {
+                err
+            }
+        })
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Creates `path` (which must not exist) with mode 0600 and writes `bytes`.

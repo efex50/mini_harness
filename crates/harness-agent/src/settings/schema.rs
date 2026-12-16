@@ -2,14 +2,15 @@
 //! JSON-preserving atomic updates.
 
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::private_file::{
+    RenameMode, WriteStage, create_private_dir_all, write_private_atomic,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -1132,39 +1133,27 @@ fn write_atomic_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
+    create_private_dir_all(parent)
         .with_context(|| format!("failed to create directory {}", parent.display()))?;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let written = (|| -> Result<()> {
-        let mut file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, path).with_context(|| {
-            format!(
+    write_private_atomic(path, &tmp_path, bytes, RenameMode::KeepOpen).map_err(|(stage, err)| {
+        let _ = std::fs::remove_file(&tmp_path);
+        let context = match stage {
+            WriteStage::Open => format!("failed to create temp file {}", tmp_path.display()),
+            WriteStage::Write => format!("failed to write temp file {}", tmp_path.display()),
+            WriteStage::Sync => format!("failed to sync temp file {}", tmp_path.display()),
+            WriteStage::Rename => format!(
                 "failed to replace {} with {}",
                 path.display(),
                 tmp_path.display()
-            )
-        })
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    written
+            ),
+            WriteStage::SyncParent => format!("failed to sync directory {}", parent.display()),
+        };
+        anyhow::Error::new(err).context(context)
+    })
 }
 
 #[cfg(test)]

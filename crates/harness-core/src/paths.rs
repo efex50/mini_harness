@@ -1,6 +1,6 @@
 //! Location of harness data directories (accounts, telegram state) and checks for paths inside them.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Overrides the accounts directory when set to a non-empty value.
@@ -24,6 +24,38 @@ pub const SECRET_POLICY_FILE: &str = "secret_policy.json";
 /// Serializes unit tests in this crate that temporarily mutate process-wide environment variables.
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Resolves an application directory using the first nonblank input.
+///
+/// The override is used directly. The XDG directory gets a `mini_harness` suffix,
+/// and the home directory gets `home_subpath` followed by `mini_harness`.
+/// Relative inputs and the original bytes of nonblank inputs are preserved.
+/// If no directory is available, returns the relative path `.mini_harness`.
+pub fn resolve_app_dir(
+    override_dir: Option<&OsStr>,
+    xdg_dir: Option<&OsStr>,
+    home: Option<&OsStr>,
+    home_subpath: &[&str],
+) -> PathBuf {
+    if let Some(dir) = non_empty_os_str(override_dir) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = non_empty_os_str(xdg_dir) {
+        return PathBuf::from(xdg).join("mini_harness");
+    }
+    if let Some(home_dir) = non_empty_os_str(home) {
+        let mut path = PathBuf::from(home_dir);
+        for segment in home_subpath {
+            path.push(segment);
+        }
+        return path.join("mini_harness");
+    }
+    PathBuf::from(".mini_harness")
+}
+
+fn non_empty_os_str(val: Option<&OsStr>) -> Option<&OsStr> {
+    val.filter(|s| !s.to_string_lossy().trim().is_empty())
+}
 
 /// Base harness data directory, or `None` when no location can be determined.
 ///
@@ -226,6 +258,50 @@ mod tests {
 
     fn os(s: &str) -> Option<OsString> {
         Some(OsString::from(s))
+    }
+
+    #[test]
+    fn resolve_app_dir_accepts_relative_xdg_and_ignores_blank_inputs() {
+        let blank = Some(OsStr::new(" \t"));
+        let home = Some(OsStr::new("home"));
+        let xdg = OsStr::new(" relative-xdg ");
+        assert_eq!(
+            resolve_app_dir(blank, Some(xdg), home, &[".local", "state"]),
+            PathBuf::from(xdg).join("mini_harness")
+        );
+        assert_eq!(
+            resolve_app_dir(blank, Some(OsStr::new("")), home, &[".local", "state"]),
+            PathBuf::from("home/.local/state/mini_harness")
+        );
+        assert_eq!(
+            resolve_app_dir(blank, blank, blank, &[".config"]),
+            PathBuf::from(".mini_harness")
+        );
+        assert_eq!(
+            resolve_app_dir(None, None, None, &[".config"]),
+            PathBuf::from(".mini_harness")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_app_dir_preserves_non_utf8_paths() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = OsStr::from_bytes(b" \xff ");
+        let xdg = Some(OsStr::new("xdg"));
+        assert_eq!(
+            resolve_app_dir(Some(dir), xdg, None, &[".config"]),
+            PathBuf::from(dir)
+        );
+        assert_eq!(
+            resolve_app_dir(None, Some(dir), None, &[".config"]),
+            PathBuf::from(dir).join("mini_harness")
+        );
+        assert_eq!(
+            resolve_app_dir(None, None, Some(dir), &[".config"]),
+            PathBuf::from(dir).join(".config/mini_harness")
+        );
     }
 
     #[test]

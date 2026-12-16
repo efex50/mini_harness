@@ -1,4 +1,4 @@
-<!-- synced_at: 3b853f5 -->
+<!-- synced_at: 8712929 -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
@@ -1163,7 +1163,7 @@ pub fn stagger_registry() -> &'static StaggerRegistry;
 ```
 
 ### tools::subagent_broker
-Re-exports: `BrokerClient`, `BrokerProgress`, `ForwardError`, `ForwardedRun`, `Runner`, `RunnerFuture`, `ChannelEscalator`, `EscalationBinding`, `EscalationContext`, `EscalationDecider`, `EscalationDecision`, `EscalationEnvelope`, `EscalationFuture`, `EscalationKind`, `EscalationLedger`, `EscalationRequest`, `Escalator`, `ParentDecider`, `ParentNotify`, `PendingEscalation`, `ScopeLevel`, `classify_scope_level`, `current_escalation_context`, `with_escalation_context`, `Broker`, `Budget`, `TaskSnapshot`, `Ticket`, `broker`, `BrokerServer`, `shutdown_root_broker`.
+Re-exports: `BrokerClient`, `BrokerProgress`, `ForwardError`, `ForwardedRun`, `Runner`, `RunnerFuture`, `ChannelEscalator`, `EscalationBinding`, `EscalationContext`, `EscalationDecider`, `EscalationDecision`, `EscalationEnvelope`, `EscalationFuture`, `EscalationKind`, `EscalationLedger`, `EscalationReceiver`, `EscalationReply`, `EscalationRequest`, `Escalator`, `ParentDecider`, `ParentNotify`, `PendingEscalation`, `ScopeLevel`, `classify_scope_level`, `current_escalation_context`, `with_escalation_context`, `Broker`, `Budget`, `TaskSnapshot`, `Ticket`, `broker`, `BrokerServer`, `shutdown_root_broker`.
 ```rust
 pub const SOCK_ENV: &str = "MINI_HARNESS_BROKER_SOCK";
 pub const TOKEN_ENV: &str = "MINI_HARNESS_BROKER_TOKEN";
@@ -1217,6 +1217,14 @@ pub trait Escalator: Send + Sync { fn escalate(&self, req: EscalationRequest) ->
 pub type EscalationEnvelope = (EscalationRequest, tokio::sync::oneshot::Sender<EscalationDecision>);
 pub struct ChannelEscalator(/* sender */);
 impl ChannelEscalator { pub fn new() -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<EscalationEnvelope>); }
+impl ChannelEscalator { pub fn with_receiver() -> (Arc<Self>, EscalationReceiver); }
+pub struct EscalationReceiver(/* private */);
+impl EscalationReceiver { pub async fn recv(&mut self) -> Option<(EscalationRequest, EscalationReply)>; }
+pub struct EscalationReply(/* private */);
+impl EscalationReply {
+    pub fn send(self, decision: EscalationDecision) -> Result<(), EscalationDecision>;
+    pub async fn closed(&mut self);
+}
 pub struct EscalationLedger { /* pending/total/denied */ }
 pub struct EscalationContext { pub escalator: Arc<dyn Escalator>, pub worker_root: Option<PathBuf>, /* ledger */ }
 impl EscalationContext { pub fn new(escalator: Arc<dyn Escalator>, worker_root: Option<PathBuf>) -> Self; }

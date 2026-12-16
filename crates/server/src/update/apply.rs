@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::private_file::create_private_dir_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -119,7 +120,7 @@ fn write_job(job: &UpdateJob) -> anyhow::Result<PathBuf> {
         bail!("invalid update id");
     }
     let dir = jobs_dir(&job.data_dir);
-    std::fs::create_dir_all(&dir)?;
+    create_private_dir_all(&dir)?;
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     let path = job_path(&job.data_dir, &job.id);
     write_private_atomic(&path, &serde_json::to_vec_pretty(job)?)?;

@@ -26,7 +26,7 @@ const MAX_SUMMARY_LINES: usize = 12;
 /// Creates a decider that raises its requests on `events`. The forwarding task ends once every
 /// clone of the returned context has been dropped. Must be called inside a Tokio runtime.
 pub fn local_escalation_context(events: mpsc::UnboundedSender<HarnessEvent>) -> EscalationContext {
-    let (escalator, mut requests) = ChannelEscalator::new();
+    let (escalator, mut requests) = ChannelEscalator::with_receiver();
     tokio::spawn(async move {
         while let Some((request, mut answer)) = requests.recv().await {
             let (reply, decided) = oneshot::channel();

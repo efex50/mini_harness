@@ -40,9 +40,9 @@ pub use self::client::{
 use self::escalation::*;
 pub use self::escalation::{
     ChannelEscalator, EscalationBinding, EscalationContext, EscalationDecider, EscalationDecision,
-    EscalationEnvelope, EscalationFuture, EscalationKind, EscalationLedger, EscalationRequest,
-    Escalator, ParentDecider, ParentNotify, PendingEscalation, ScopeLevel, classify_scope_level,
-    current_escalation_context, with_escalation_context,
+    EscalationEnvelope, EscalationFuture, EscalationKind, EscalationLedger, EscalationReceiver,
+    EscalationReply, EscalationRequest, Escalator, ParentDecider, ParentNotify, PendingEscalation,
+    ScopeLevel, classify_scope_level, current_escalation_context, with_escalation_context,
 };
 #[allow(unused_imports)]
 use self::tree::*;
