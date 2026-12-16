@@ -4,17 +4,15 @@
 
 Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middle Manager ve subagent çalıştırılabilir (hızlı referans: `mini_harness -h agent`):
 
-- **Crate Bazlı Kalıcı Sonnet Middle Manager:** Her crate (`harness-core`, `harness-agent`, `worker`, `server`, `client`, `workflow-core`) için ayrı bir kalıcı oturum başlatıp sonraki görevlerde `-r <session_id>` ile **aynı sohbet bağlamından** devam et:
+- **Crate Bazlı Kalıcı `designer` Middle Manager (yalnızca kullanıcı açıkça `-p` istediğinde):** Her crate (`harness-core`, `harness-agent`, `worker`, `server`, `client`, `workflow-core`) için ayrı bir kalıcı oturum başlatıp sonraki görevlerde `-r <session_id>` ile **aynı sohbet bağlamından** devam et (backend/model sabitlenmez; kota router'ı seçer):
   ```bash
   # İlk görev (oturum ID'sini `mini_harness history` ile al ve sakla)
-  CLAUDE_ACP_CMD=/path/to/claude-agent-acp \
-  mini_harness --backend claude --model sonnet --cwd /home/efe/projeler/mini_harness \
-    --permission auto-all --output-filter clean -p "<crate-scoped prompt>"
+  mini_harness --role designer --permission auto-all --output-filter clean \
+    --cwd /home/efe/projeler/mini_harness -p "<crate-scoped prompt>"
 
   # Aynı crate Middle Manager'ına devam
-  CLAUDE_ACP_CMD=/path/to/claude-agent-acp \
-  mini_harness --backend claude --model sonnet --cwd /home/efe/projeler/mini_harness \
-    --permission auto-all --output-filter clean -r <session_id> -p "<yeni görev>"
+  mini_harness --role designer --permission auto-all --output-filter clean \
+    --cwd /home/efe/projeler/mini_harness -r <session_id> -p "<yeni görev>"
   ```
 - **Zorunlu Subagent Delegasyonu & Kota Dağıtımı (Kalıcı Kural):**
   - Proje Yöneticisi / Middle Manager oturumları tüm inceleme, tasarım ve kodlamayı tek bir oturumda (tek hesabın 5 saatlik kotasını tüketerek) monolitik olarak yapmaz; işleri `subagent` MCP aracıyla rol bazlı alt ajanlara delege eder: `fast` (hızlı tarama/arama/özet), `designer` (mimari/şartname/prompt/UI tasarımı), `coder` (kodlama ve testler), `advisor` (kıdemli teknik inceleme/ikinci görüş/risk analizi), `research` (yerel web araştırması).
@@ -28,4 +26,4 @@ Bu projede dogfooding olarak doğrudan `mini_harness` CLI'ı üzerinden de Middl
   - Çalışan arka plan işçisine yön vermek için `subagent(action="message", job_id="...", prompt="...", mode="queue"|"steer"|"interrupt")`: `queue` (varsayılan) tur bitince otomatik işlenir (çoklu mesaj tek turda birleştirilir); `steer` sonraki araç çağrısı sonucuna `<queued_messages>` bloğu olarak enjekte edilir; `interrupt` çalışan turu iptal edip aynı oturumda (`session/load`/resume) mesajla devam eder (boşta ise kuyruğa alır). `status` çıktısı `queued=N` gösterir. `subagent` ayrıca opt-in `inbox(action="peek"|"read")` aracıyla çalışan ajanın bekleyen kuyruk/steer mesajlarını okumasına izin verir.
   - Paralel subagent'lara **her zaman ayrık dosya kümeleri** ver (aynı dosyada edit çakışmasını önle).
   - Aynı backend'deki paralel subagent'lar havuzdaki ACP sürecini `session_cap` (`5`) sınırına kadar paylaşır.
-- **Öğrenilen Sınırlama (Önemli):** `mini_harness` içinden açılan `subagent` varsayılan `auto-read` modundaysa dosya yazma/düzenleme çağrıları reddedilebilir veya onay bekleyip takılabilir; `bwrap` sandbox `$HOME`'u çalışma dizinine yönlendirip host `~/.cargo` ve `~/.rustup`'ı salt-okunur bağlar (`CARGO_HOME` / `RUSTUP_HOME` otomatik ayarlanır, XDG dizinleri `/tmp` tmpfs'ine gider) — çevrimdışı `cargo check`/`cargo test` sandbox içinde çalışır, ancak ağ gerektiren bağımlılık indirmeleri host shell'den yapılmalıdır. Yazma yapan mekanik Haiku görevleri takılırsa dışarıdan paralel `claude -p --model haiku --allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ile devam et.
+- **Öğrenilen Sınırlama (Önemli):** `mini_harness` içinden açılan `subagent` varsayılan `auto-read` modundaysa dosya yazma/düzenleme çağrıları reddedilebilir veya onay bekleyip takılabilir; `bwrap` sandbox `$HOME`'u çalışma dizinine yönlendirip host `~/.cargo` ve `~/.rustup`'ı salt-okunur bağlar (`CARGO_HOME` / `RUSTUP_HOME` otomatik ayarlanır, XDG dizinleri `/tmp` tmpfs'ine gider) — çevrimdışı `cargo check`/`cargo test` sandbox içinde çalışır, ancak ağ gerektiren bağımlılık indirmeleri host shell'den yapılmalıdır. Dosya düzenleyecek subagent'ları baştan yazma izniyle başlat (`--permission auto-all` ya da `subagent` aracının izin/mod alanı); salt-okunur başlatılan coder'ların tüm düzenlemeleri reddedilir ve iş boşa gider.

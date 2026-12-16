@@ -60,7 +60,7 @@ flowchart TB
 | **Neovim Native Buffer UI** (v2) | `mini_harness ui` | İzole Neovim (`--clean`, `NVIM_APPNAME=mini-harness`), gömülü Lua; durum Rust tarafında `nvim-bridge` + `repl-core` |
 | **Terminal REPL** | `mini_harness` / `-p` | `crates/client/src/repl.rs`; Neovim olmayan ortamlar, SSH ve otomasyon için. Henüz `repl-core` üzerinde çalışmaz |
 
-Tasarım ve uygulama durumu: [`nvim_repl_ui_plan.md`](nvim_repl_ui_plan.md). `ratatui` TUI kaldırılmıştır.
+Tasarım ve uygulama durumu: [`nvim_repl_ui_plan.md`](archive/nvim_repl_ui_plan.md). `ratatui` TUI kaldırılmıştır.
 
 ---
 

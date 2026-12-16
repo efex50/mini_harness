@@ -2,7 +2,7 @@
 
 - **Durum:** açık — **next up** (first job when quotas refresh; `script-tabanli-arac-cagrisi-code-mode.md` follows and builds on it)
 - **Tarih:** 2026-12-14
-- **Evidence:** [`docs/research/repo-backbone-audit-2026-12-14.md`](../../docs/research/repo-backbone-audit-2026-12-14.md) (read-only audit, file:line references)
+- **Evidence:** [`docs/archive/research/repo-backbone-audit-2026-12-14.md`](../../docs/archive/research/repo-backbone-audit-2026-12-14.md) (read-only audit, file:line references)
 - **Related:** `todo/açık/script-tabanli-arac-cagrisi-code-mode.md` (the `mh` module tree and `help()` discovery need exactly the registry described here), `todo/biten/yeni-dokumantasyon-semasi.md` (per-crate `API.md` is where the central types are documented)
 
 > Written in English on purpose (the user allowed it: types, traits and code terms read more naturally). Talk to the user in Turkish.

@@ -1,4 +1,4 @@
-//! Path 2 executor of `workflow_core::DesignLoop` (`docs/design_loop_plan.md` §6).
+//! Path 2 executor of `workflow_core::DesignLoop` (`docs/archive/design_loop_plan.md` §6).
 //!
 //! The workflow decides; this module only runs its effects: panelists through
 //! [`harness_agent::oneshot`] on a [`JoinSet`], artifacts under

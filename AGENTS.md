@@ -11,7 +11,7 @@ Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
 - **Crate Mimarileri:** `crates/<crate>/ARCHITECTURE.md` (genel bakış) + `crates/<crate>/API.md` (dış sözleşme) + büyük modüller için `crates/<crate>/src/<modül>/ARCH.md` (`harness-core`, `harness-agent`, `workflow-core`, `repl-core`, `harness-diag`, `worker`, `worker-lite`, `server`, `client`). Her doküman `<!-- synced_at: <sha> -->` ile başlar; kapsamındaki dosyalar o SHA'dan sonra değiştiyse bayattır. Harita: kök `architecture.md` → "Documentation Map".
 - **Açık İşler & Fikirler:** `TODO.md` ve `todo/info.md` (`todo/açık/`, `todo/biten/`, `todo/fikir/`)
 - **Bilinen Hatalar:** `bug/` klasörü (her hata ayrı `NNN-*.md`; kurallar `bug/README.md`, düzeltilip doğrulanan hatanın dosyası silinir)
-- **Detaylı Tasarım Planları:** `docs/orchestrator_architecture_plan.md`, `docs/design_loop_plan.md`, `docs/telegram_api_plan.md`
+- **Güncel Tasarım/Karar Kayıtları:** `docs/architecture_design.md`, `docs/sql_store_architecture.md`, `docs/research/` (redesign `s*-*.md` karar kayıtları). **Arşiv:** `docs/archive/` tamamlanmış planlar ve eski raporlardır (ör. orchestrator, design loop, Telegram API planları); yalnızca tarihçe içindir, kod ve crate dokümanlarıyla çelişirse onlar geçerlidir.
 - **Ajan CLI Rehberi:** `mini_harness -h agent` (`src/agent_help.rs`)
 - **Ajan Parça Dokümanları (`docs/agents/`):** Bu dosya her oturumda yüklenen kısa çekirdektir; uzun ayrıntılar linkli parçalardadır ve parçalar birbirine link verebilir. `AGENTS.md`'ye bilgi eklemeden önce **[docs/agents/agents-md-kurallari.md](docs/agents/agents-md-kurallari.md)** kurallarını oku.
 
@@ -32,15 +32,12 @@ Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
 
 ## 2. Proje Yönetimi & Model Delegasyon Stratejisi
 
-### Rol Dağılımı
-1. **Opus (`claude -p --model opus --permission-mode plan --allowedTools "Read,Glob,Grep"`):**
-   - **Yalnızca** mimari tasarım, güvenlik sınırları, risk/tehdit analizi ve son güvenlik denetimi için kullanılır.
-   - **Asla** kodlama veya test yazımı için kullanılmaz.
-2. **Sonnet (`claude -p --model sonnet`):**
-   - API / veri tipi / trait / RPC sözleşmelerinin kesinleştirilmesi.
-   - Crate bazlı Middle Manager rolü (planlama, kod inceleme, orta/büyük kodlama, tüm birim/entegrasyon testleri).
-3. **Haiku (`claude -p --model haiku`):**
-   - Küçük/mekanik kodlama görevleri, visibility (`pub(super)`) geçişleri, log/dosya tarama, doküman güncelleme.
+### Rol Dağılımı (`subagent` / `--role`)
+1. **`designer`:** Planlama ve delegasyon yapan yönetici rolüdür; **kodlama yapmaz**. Büyük veya çok dosyalı işler `designer` yöneticisine verilir.
+2. **`coder`:** Küçük dilimler (1–3 dosya) üzerinde kodlama ve test yazımı.
+3. **`fast`:** Tarama, arama, özetleme ve mekanik düzenlemeler.
+4. **`advisor`:** Kıdemli teknik inceleme, ikinci görüş ve risk analizi.
+5. **`research`:** Yerel web araştırması.
 
 ### `mini_harness` ile Orkestrasyon (özet)
 - **Zorunlu subagent delegasyonu:** Yönetici/Middle Manager işi tek oturumda monolitik yapmaz; `subagent` aracıyla `fast` / `designer` / `coder` / `advisor` / `research` rollerine delege eder. Rol çağrılarında backend/model sabitlenmez; kota router'ı (`role_candidates.json` + `cache_robin`) dağıtır.
@@ -49,7 +46,7 @@ Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
 - Komut örnekleri, kalıcı crate oturumları (`-r`), `message` modları (`queue`/`steer`/`interrupt`), `inbox` ve sandbox sınırlamaları: **[docs/agents/orkestrasyon.md](docs/agents/orkestrasyon.md)**.
 
 ### Kota & Paralellik Disiplini
-- **Claude içinde `Bash` açma:** `claude -p` çağrılarında yalnızca `--allowedTools "Read,Edit,Write,Glob,Grep" -- '<prompt>'` ver; `cargo`, `git` ve test komutlarını her zaman dışarıdan kendin çalıştır. (Not: `--` ayırıcısı zorunludur, aksi halde prompt `--allowedTools` argümanı sanılır.)
+- **Subagent'lar `cargo`/`git` çalıştırmaz:** Doğrulama kapılarını (`cargo`, `git`, testler) her zaman host oturumunda kendin çalıştır.
 - **Ayrık crate'lerde paralel, aynı crate'te seri çalış:** Farklı crate'lerde sıfır dosya çakışmasıyla paralel ajan çalıştırılabilir; aynı crate içindeki bir dosyayı aynı anda iki ajana verme.
 - **Godfile bölme kuralı:** Büyük dosyaları Rust 2018 sibling modül yapısıyla (`foo.rs` + `foo/<submod>.rs`) böl. Önce scratch dizinine snapshot al, kesin satır aralıklarını Python scriptiyle birebir kes (asla binlerce satırı elle yeniden yazma), `pub use` re-export'larla dış yolları koru, private yardımcıları en fazla `pub(super)` yap ve `cargo fmt` çalıştır.
 - **Asla yıkıcı git komutu çalıştırma:** `git checkout`, `git restore`, `git stash`, `git reset --hard` kullanma; çalışma ağacında başka paralel değişiklikler olabilir.

@@ -1,6 +1,6 @@
 -- mini-harness Neovim UI: isolated native configuration (loaded with --clean -u).
 --
--- Section 5/6/8 of docs/nvim_repl_ui_plan.md: one native chat + prompt layout per
+-- Section 5/6/8 of docs/archive/nvim_repl_ui_plan.md: one native chat + prompt layout per
 -- tab, a responsive six-panel sidebar, custom tabline/winbar/statusline, and no
 -- legacy prompt-scratch chat path.
 

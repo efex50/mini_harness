@@ -25,7 +25,7 @@ Kullanıcı isteği (2026-12-13): **"bwrap sadece dotfile ayarlamak için kullan
 
 - `AGENTS.md` §3.2 değişmezi: "`<data>/accounts` … `bwrap --tmpfs` ile maskelenir". `dotfiles` varsayılanıyla bu değişmez **ajan sürecinin kendisi için** gevşer: ajanın **yerel** (native) araçları (Codex shell/apply_patch, agy `read_file`, Claude native araçları açıksa) diğer hesapların kimlik dosyalarını okuyabilir. Değişmez metni buna göre güncellenmeli.
 - Etkilenmeyen katman: mini_harness'ın kendi `shell` aracı sandbox'ı (`harness_core::tools::shell` bwrap) ve `WorkspaceGuard::check_scope` hard-deny'ı ayrı; `<data>/accounts` orada yasaklı kalmalı.
-- Codex entegrasyonu planındaki (`docs/research/codex-chatgpt-entegrasyon-plani.md` §3) "minimal mount namespace + tmpfs" önerisi bu kararla çelişir → `dotfiles` varsayılanına göre güncellenecek (`strict` modda uygulanır).
+- Codex entegrasyonu planındaki (`docs/archive/research/codex-chatgpt-entegrasyon-plani.md` §3) "minimal mount namespace + tmpfs" önerisi bu kararla çelişir → `dotfiles` varsayılanına göre güncellenecek (`strict` modda uygulanır).
 
 ## Yapılacaklar
 

@@ -38,7 +38,7 @@ Gözlenen sınırlar (koddan çıkarım, canlı doğrulanmadı):
 
 ## Deneme Sonucu (2026-12-12) — Karar: Ollama + Bilge "uyumlu" Q8_0 + Vulkan
 
-Tam rapor: `docs/research/embedding-ollama-gpu-test.md`.
+Tam rapor: `docs/archive/research/embedding-ollama-gpu-test.md`.
 
 - Model: [rabitrabi/rabitrabi-Bilge-embedding-1B-GGUF](https://huggingface.co/rabitrabi/rabitrabi-Bilge-embedding-1B-GGUF) → `rabitrabi-Bilge-embedding-1B-uyumlu-Q8_0.gguf` (1.35 GB, gayriresmî dönüşüm, stok ollama/llama.cpp ile çalışır; yamalı sürüme gerek yok). sha256 HF LFS oid ile eşleşti. `~/models/bilge/` (LICENSE/NOTICE yanında), ollama modelleri `~/models/ollama`.
 - GPU: `library=Vulkan name=Vulkan0 (RADV REMBRANDT)`, `offloaded 17/17 layers to GPU`, `ollama ps` → `100% GPU`.
@@ -95,7 +95,7 @@ Sonuç: Asıl kazanç vektör vs kelime aramasında; Bilge, bge-m3'ün biraz ön
 ## Yapılacaklar (Yalnızca Onay Sonrası)
 
 - [x] Model indirme + ollama'ya yükleme (`bilge-embed`, `bge-m3`, `embeddinggemma`) — 2026-12-12.
-- [x] Gerçek hız ölçümü (GPU/CPU) ve 20 soruluk karşılaştırma — `docs/research/embedding-ollama-gpu-test.md`.
+- [x] Gerçek hız ölçümü (GPU/CPU) ve 20 soruluk karşılaştırma — `docs/archive/research/embedding-ollama-gpu-test.md`.
 - [ ] İnsan (sudo): sistem ollama servisine `Environment="OLLAMA_IGPU_ENABLE=1"` ekle (veya kullanıcı düzeyinde ollama servisi, `OLLAMA_MODELS=~/models/ollama`); modeller şu an yalnız `~/models/ollama`'da, sistem servisinde (11434) yok.
 - [ ] 100+ soruluk genişletilmiş değerlendirme; FTS5-only vs vektör vs karma (RRF).
 - [ ] Tasarım kesinleştirme (şema, parçalama, RRF ağırlıkları, fallback, `[knowledge.embedding]` ayar/CLI yüzeyi) → `yeni-dokumantasyon-semasi` ile birlikte uygulama.

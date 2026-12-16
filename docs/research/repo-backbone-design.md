@@ -2,7 +2,7 @@
 
 **2026-12-14 · redesign · Proposed for user approval**
 
-[Decision record §2.5](../../todo/açık/repo-omurga-redesign.md) takes precedence over the earlier review. [Repository audit](repo-backbone-audit-2026-12-14.md) supplies the baseline. [AGENTS.md §3](../../AGENTS.md) supplies the invariants. This is a design document. All Rust below describes proposed interfaces. Line numbers refer to the inspected source tree.
+[Decision record §2.5](../../todo/açık/repo-omurga-redesign.md) takes precedence over the earlier review. [Repository audit](../archive/research/repo-backbone-audit-2026-12-14.md) supplies the baseline. [AGENTS.md §3](../../AGENTS.md) supplies the invariants. This is a design document. All Rust below describes proposed interfaces. Line numbers refer to the inspected source tree.
 
 **Freeze dynamic execution and explicit admission.** One operation owns its arguments, behavior and result. A surface projects its schema, supplies a policy and registers the decorated object. Adding a descriptor propagates discovery only to eligible surfaces. Calling by name, alias or nested RPC always goes through the same admission path. A new read-like tool should cost two production edits, down from nine locally and twelve with fleet.
 

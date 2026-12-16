@@ -6,7 +6,7 @@
 > (large-module internals). This describes the workspace as implemented.
 >
 > Related: [docs/architecture_design.md](docs/architecture_design.md) (design summary and
-> rationale), [docs/nvim_repl_ui_plan.md](docs/nvim_repl_ui_plan.md) (Neovim UI / `repl-core`
+> rationale), [docs/archive/nvim_repl_ui_plan.md](docs/archive/nvim_repl_ui_plan.md) (Neovim UI / `repl-core`
 > design and status), [TODO.md](TODO.md) (open work).
 
 ## Documentation Map

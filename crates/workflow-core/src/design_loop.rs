@@ -1,4 +1,4 @@
-//! Revision-bound multi-model design review (`docs/design_loop_plan.md`).
+//! Revision-bound multi-model design review (`docs/archive/design_loop_plan.md`).
 //!
 //! One non-voting Chair edits a single living draft; panelists vote on its exact SHA-256 through
 //! validated payloads; a harness-owned ledger tracks every objection. The whole machine is
