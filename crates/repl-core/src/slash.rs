@@ -66,9 +66,15 @@ const fn spec(
 
 const SETTINGS_WORDS: &[(&str, &str)] = &[
     ("show", "Show current settings & file path"),
+    ("account-strategy", "Set account selection strategy"),
+    ("compact", "Set compaction options (native|stale-ttl)"),
+    ("rtk", "Toggle shell output condensation (on|off)"),
+    ("thoughts", "Toggle thought display"),
     ("compact-model", "Set compaction model"),
     ("compact-reasoning", "Set compaction reasoning level"),
     ("advisor-model", "Set advisor model"),
+    ("role", "Set subagent role model or candidate list"),
+    ("subagent", "Set subagent options"),
     ("replay", "Set replay budgets"),
     ("reset", "Reset all settings to defaults"),
 ];

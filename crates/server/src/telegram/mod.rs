@@ -25,6 +25,7 @@ pub mod relay;
 pub mod render;
 mod role_cmd;
 pub mod session;
+mod settings_cmd;
 pub mod state;
 pub mod targets;
 #[cfg(test)]

@@ -3006,6 +3006,18 @@ do
     end
   end)
 
+  test('settings_model: fallback defaults match S9 schema', function()
+    local strategy = settings_model.find(nil, 'account_strategy')
+    eq(strategy.field.default, 'cache_robin')
+    eq(strategy.value, 'cache_robin')
+    local ttl = settings_model.find(nil, 'compact_stale_ttl_secs')
+    eq(ttl.field.default, 172800)
+    eq(ttl.value, 172800)
+    eq(ttl.field.kind.min, 0)
+    eq(ttl.field.kind.max, 604800)
+    eq(ttl.field.kind.step, 300)
+  end)
+
   test('settings_model: backend and reasoning choices come from the bridge', function()
     local view = { rev = 'r1', values = {}, schema = {} }
     for key, option in pairs({ default_backend = 'new-provider', default_reasoning = 'new-level' }) do

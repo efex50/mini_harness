@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use harness_agent::backends::selection::settings_ids;
 use harness_agent::settings::{
-    HarnessSettings, apply_compact_setting, apply_subagent_setting, load_settings, save_settings,
+    HarnessSettings, SettingSurface, descriptors_for_surface, load_settings, save_settings,
+    setting_descriptor, validate_json_value,
 };
 use harness_core::fleet::redact::redact_secrets;
 use harness_core::net_policy::{NetPolicy, PodmanPolicy};
@@ -515,64 +515,39 @@ fn config_view(hub: &MainAgentHub, settings: &HarnessSettings) -> Value {
     })
 }
 
-/// Applies a `PATCH /api/main/config` body to `settings` through the shared settings parsers.
-/// `compact_stale_ttl_secs`: `null`/`"default"` clears, `0` disables, a positive integer sets.
-/// `subagent_default_backend`: one of [`settings_ids`] or `default` to clear the override.
+/// Applies a `PATCH /api/main/config` body to `settings` using the S9 settings schema
+/// (`SettingSurface::AdminApi`).
 fn apply_config_patch(settings: &mut HarnessSettings, body: &Value) -> Result<(), String> {
     let Some(map) = body.as_object() else {
         return Err("body must be a JSON object".to_string());
     };
+    let editable = descriptors_for_surface(SettingSurface::AdminApi);
     if map.is_empty() {
-        return Err(
-            "nothing to change (expected compact_stale_ttl_secs or subagent_default_backend)"
-                .to_string(),
-        );
+        let keys: Vec<&str> = editable.iter().map(|d| d.key).collect();
+        return Err(format!(
+            "nothing to change (expected {})",
+            keys.join(" or ")
+        ));
     }
-    if let Some(key) = map.keys().find(|k| {
-        !matches!(
-            k.as_str(),
-            "compact_stale_ttl_secs" | "subagent_default_backend"
-        )
-    }) {
-        return Err(format!("unknown field `{key}`"));
+    let mut validated = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        let desc = setting_descriptor(key)
+            .filter(|d| d.supports(SettingSurface::AdminApi))
+            .ok_or_else(|| format!("unknown field `{key}`"))?;
+        let val = validate_json_value(desc, SettingSurface::AdminApi, value)
+            .map_err(|e| e.to_string())?;
+        validated.push((desc.key, val));
     }
-    if let Some(v) = map.get("compact_stale_ttl_secs") {
-        let arg = match v {
-            Value::Null => "stale-ttl default".to_string(),
-            Value::String(s) if s.trim().eq_ignore_ascii_case("default") => {
-                "stale-ttl default".to_string()
+    for (key, val) in validated {
+        match key {
+            "compact_stale_ttl_secs" => {
+                settings.compact_stale_ttl_secs = val.and_then(|v| v.as_u64());
             }
-            Value::Number(n) => match n.as_u64() {
-                Some(secs) => format!("stale-ttl {secs}"),
-                None => {
-                    return Err("compact_stale_ttl_secs must be a non-negative integer".to_string());
-                }
-            },
-            _ => {
-                return Err(
-                    "compact_stale_ttl_secs must be null, \"default\" or a non-negative integer"
-                        .to_string(),
-                );
+            "subagent_default_backend" => {
+                settings.subagent_default_backend = val.and_then(|v| v.as_str().map(str::to_owned));
             }
-        };
-        apply_compact_setting(settings, &arg).map_err(|e| format!("{e:#}"))?;
-    }
-    if let Some(v) = map.get("subagent_default_backend") {
-        let backend = match v {
-            Value::Null => "default".to_string(),
-            Value::String(s) => s.trim().to_ascii_lowercase(),
-            _ => return Err("subagent_default_backend must be a string".to_string()),
-        };
-        let mut allowed_backends = settings_ids();
-        allowed_backends.push("default");
-        if !allowed_backends.contains(&backend.as_str()) {
-            return Err(format!(
-                "subagent_default_backend must be one of {}",
-                allowed_backends.join(" | ")
-            ));
+            other => return Err(format!("unknown field `{other}`")),
         }
-        apply_subagent_setting(settings, &format!("default-backend {backend}"))
-            .map_err(|e| format!("{e:#}"))?;
     }
     Ok(())
 }
@@ -778,6 +753,67 @@ mod tests {
         assert!(patch(&mut s, json!({ "compact_model": "haiku" })).is_err());
         assert!(patch(&mut s, json!([1])).is_err());
         assert_eq!(s.compact_model, None);
+    }
+
+    #[test]
+    fn config_patch_matches_admin_api_schema_descriptors() {
+        use harness_agent::settings::setting_descriptors;
+
+        let body_for =
+            |key: &str| Value::Object(serde_json::Map::from_iter([(key.to_string(), Value::Null)]));
+        let expected: Vec<&str> = descriptors_for_surface(SettingSurface::AdminApi)
+            .into_iter()
+            .map(|d| d.key)
+            .collect();
+        assert!(!expected.is_empty());
+
+        let mut accepted = Vec::new();
+        for desc in setting_descriptors() {
+            let mut s = HarnessSettings::default();
+            let res = apply_config_patch(&mut s, &body_for(desc.key));
+            if desc.supports(SettingSurface::AdminApi) {
+                assert!(
+                    res.is_ok(),
+                    "expected `{}` to be accepted: {res:?}",
+                    desc.key
+                );
+                accepted.push(desc.key);
+            } else {
+                assert_eq!(
+                    res,
+                    Err(format!("unknown field `{}`", desc.key)),
+                    "expected `{}` to be rejected",
+                    desc.key
+                );
+            }
+        }
+        assert_eq!(accepted, expected);
+
+        for forbidden in [
+            "custom_backends",
+            "account_strategy",
+            "trusted_skill_dirs",
+            "account_isolation",
+        ] {
+            assert!(
+                setting_descriptors().iter().any(|d| d.key == forbidden),
+                "missing descriptor `{forbidden}`"
+            );
+            let mut s = HarnessSettings::default();
+            assert_eq!(
+                apply_config_patch(&mut s, &body_for(forbidden)),
+                Err(format!("unknown field `{forbidden}`"))
+            );
+        }
+
+        let mut s = HarnessSettings::default();
+        assert_eq!(
+            apply_config_patch(&mut s, &json!({})),
+            Err(format!(
+                "nothing to change (expected {})",
+                expected.join(" or ")
+            ))
+        );
     }
 
     #[tokio::test]

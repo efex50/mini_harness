@@ -21,9 +21,9 @@ local function enum(...)
   return { kind = 'enum', options = { ... } }
 end
 
--- Mirrors `SETTINGS_SCHEMA` in nvim_bridge/settings.rs. Only used to draw the
--- tab before `settings/get` has answered; it has no `rev`, so nothing is saved.
--- Backend and reasoning choices come from the bridge schema.
+-- Mirrors `harness_agent::settings::schema` (via `nvim_bridge/settings.rs`).
+-- Only used to draw the tab before `settings/get` has answered; it has no `rev`,
+-- so nothing is saved. Backend and reasoning choices come from the bridge schema.
 M.FALLBACK_SCHEMA = {
   field('default_backend', 'Model', 'Varsayılan backend', 'Yeni oturumlarda kullanılacak backend.',
     enum('auto'), 'auto', 'next_session'),
@@ -32,7 +32,7 @@ M.FALLBACK_SCHEMA = {
   field('default_reasoning', 'Model', 'Varsayılan akıl yürütme', 'Akıl yürütme seviyesi.',
     enum('auto'), 'auto', 'next_session'),
   field('account_strategy', 'Hesaplar', 'Hesap seçme stratejisi', 'Birden çok hesap varken hangisinin seçileceği.',
-    enum('failover', 'least_loaded', 'round_robin', 'highest_quota', 'cache_robin'), 'failover', 'next_session'),
+    enum('failover', 'least_loaded', 'round_robin', 'highest_quota', 'cache_robin'), 'cache_robin', 'next_session'),
   field('show_thoughts', 'Görünüm', 'Düşünceleri göster', 'Ajanın düşünce akışını transkriptte gösterir.',
     BOOL, false, 'live'),
   field('rtk_condense', 'Görünüm', 'Komut çıktısını sıkıştır (rtk)', 'Shell çıktısını rtk ile kısaltır.',
@@ -40,7 +40,7 @@ M.FALLBACK_SCHEMA = {
   field('native_compact', 'Bağlam', 'Yerel /compact', 'Ajanın kendi /compact komutunu kullanır.',
     BOOL, false, 'live'),
   field('compact_stale_ttl_secs', 'Bağlam', 'Eski oturum süresi (sn)', 'Boşta kalan oturum süresi; 0 kapatır.',
-    { kind = 'int', min = 0, max = 86400, step = 300 }, 3600, 'next_session'),
+    { kind = 'int', min = 0, max = 604800, step = 300 }, 172800, 'next_session'),
   field('backend_switch_replay', 'Bağlam', 'Backend değişiminde geçmişi aktar', 'Önceki konuşmayı yeni oturuma aktarır.',
     BOOL, true, 'next_session'),
   field('primer_enabled', 'Bağlam', "Proje primer'ı", 'Alt ajan istemlerine proje özetini ekler.',

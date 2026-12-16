@@ -113,6 +113,11 @@ define_commands! {
         menu: true,
         description: "Manage role candidate lists (Admin DM)",
     },
+    Settings => {
+        name: "settings",
+        menu: true,
+        description: "View or update harness settings (Admin DM)",
+    },
     Project => {
         name: "project",
         menu: true,
@@ -290,7 +295,7 @@ mod tests {
     #[test]
     fn menu_commands_pass_bot_command_validation() {
         let menu = menu_commands();
-        assert_eq!(menu.len(), 21);
+        assert_eq!(menu.len(), 22);
         BotCommand::validate_list(&menu).unwrap();
 
         let names: Vec<&str> = menu.iter().map(|c| c.command.as_str()).collect();
@@ -306,6 +311,7 @@ mod tests {
                 "mode",
                 "accounts",
                 "role",
+                "settings",
                 "project",
                 "projects",
                 "yolo",
@@ -371,6 +377,7 @@ mod tests {
         assert_eq!(lookup_command("help"), Some(CommandKind::Help));
         assert_eq!(lookup_command("start"), Some(CommandKind::Start));
         assert_eq!(lookup_command("bugs"), Some(CommandKind::Bugs));
+        assert_eq!(lookup_command("settings"), Some(CommandKind::Settings));
         assert_eq!(lookup_command("nonexistent"), None);
     }
 
@@ -395,6 +402,14 @@ mod tests {
     #[test]
     fn parsed_command_implements_telegram_command_trait() {
         assert_eq!(ParsedCommand::Status.spec().map(|s| s.name), Some("status"));
+        assert_eq!(
+            ParsedCommand::Settings {
+                args: String::new()
+            }
+            .spec()
+            .map(|s| s.name),
+            Some("settings")
+        );
         assert_eq!(
             ParsedCommand::Yolo {
                 args: "main".to_string()

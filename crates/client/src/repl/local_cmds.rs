@@ -205,8 +205,9 @@ pub(super) fn handle_settings_command_at(
     {
         if arg.is_empty() {
             println!(
-                "{}Usage: /settings account-strategy <failover|least_loaded|round_robin|highest_quota|cache_robin|default>{}",
+                "{}Usage: /settings account-strategy <{}|default>{}",
                 out_pal.yellow(),
+                crate::settings::ACCOUNT_STRATEGIES.join("|"),
                 out_pal.reset()
             );
             return;

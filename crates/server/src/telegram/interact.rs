@@ -34,6 +34,12 @@ pub enum PendingAction {
     RoleCandidates {
         args: String,
     },
+    /// `/settings` harness setting mutation (Admin DM + step-up), run by `settings_cmd::execute_settings_action`.
+    HarnessSetting {
+        key: String,
+        /// Canonical JSON-encoded value to set, or `None` to reset to default.
+        value_json: Option<String>,
+    },
     /// `/update`: replace the running binaries (Admin + private chat; re-checked on confirm).
     Update(crate::update::UpdateMode),
     /// `/dangerously-skip-permissions` / `/yolo` (Admin + private chat; re-checked on confirm).

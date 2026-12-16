@@ -37,6 +37,7 @@ use crate::telegram::render::{
     render_text, safe_html,
 };
 use crate::telegram::role_cmd;
+use crate::telegram::settings_cmd;
 use crate::telegram::targets::ChatTarget;
 use crate::telegram::types::{BotCommand, CallbackQuery, InlineKeyboardMarkup, Message, Update};
 use crate::telegram::update_cmd;
@@ -73,6 +74,9 @@ pub enum ParsedCommand {
         args: String,
     },
     Role {
+        args: String,
+    },
+    Settings {
         args: String,
     },
     Update {
@@ -144,6 +148,7 @@ impl TelegramCommand for ParsedCommand {
             ParsedCommand::Mode { .. } => CommandKind::Mode,
             ParsedCommand::Accounts { .. } => CommandKind::Accounts,
             ParsedCommand::Role { .. } => CommandKind::Role,
+            ParsedCommand::Settings { .. } => CommandKind::Settings,
             ParsedCommand::Update { .. } => CommandKind::Update,
             ParsedCommand::Bugs { .. } => CommandKind::Bugs,
             ParsedCommand::Project { .. } => CommandKind::Project,
@@ -417,6 +422,9 @@ pub fn parse_message_command(
             Some(CommandKind::Role) => ParsedCommand::Role {
                 args: rest.trim().to_string(),
             },
+            Some(CommandKind::Settings) => ParsedCommand::Settings {
+                args: rest.trim().to_string(),
+            },
             Some(CommandKind::Update) => ParsedCommand::Update {
                 args: rest.trim().to_string(),
             },
@@ -543,6 +551,15 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
         }
         ParsedCommand::Role { args } => {
             Box::pin(role_cmd::handle_role(
+                hub,
+                &principal,
+                msg.message_id,
+                &args,
+            ))
+            .await;
+        }
+        ParsedCommand::Settings { args } => {
+            Box::pin(settings_cmd::handle_settings(
                 hub,
                 &principal,
                 msg.message_id,
@@ -3184,6 +3201,19 @@ async fn execute_confirmed_action(
         }
         PendingAction::RoleCandidates { args } => {
             let text = role_cmd::execute_role_action(hub, &principal, args).await;
+            let _ = hub
+                .send_html(
+                    chat_id,
+                    principal.thread_id,
+                    Some(reply_to_msg_id),
+                    hub.safe_html(&text),
+                    None,
+                )
+                .await;
+        }
+        PendingAction::HarnessSetting { key, value_json } => {
+            let text =
+                settings_cmd::execute_settings_action(hub, &principal, key, value_json).await;
             let _ = hub
                 .send_html(
                     chat_id,

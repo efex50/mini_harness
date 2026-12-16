@@ -435,13 +435,24 @@ impl UiActor {
             apply_subagent_setting(&mut settings, rest)
         } else if subcmd.eq_ignore_ascii_case("replay") {
             apply_replay_setting(&mut settings, rest)
+        } else if subcmd.eq_ignore_ascii_case("account-strategy")
+            || subcmd.eq_ignore_ascii_case("account_strategy")
+        {
+            if rest.is_empty() {
+                Err(anyhow::anyhow!(
+                    "Usage: /settings account-strategy <{}|default>",
+                    crate::settings::ACCOUNT_STRATEGIES.join("|")
+                ))
+            } else {
+                crate::settings::apply_account_strategy_setting(&mut settings, rest)
+            }
         } else if subcmd.eq_ignore_ascii_case("reset") && rest.is_empty() {
             settings = HarnessSettings::default();
             show_thoughts = Some(false);
             Ok("settings reset to defaults".to_string())
         } else {
             Err(anyhow::anyhow!(
-                "Usage: /settings [show | rtk on|off | thoughts on|off | compact native on|off | compact stale-ttl <secs|default> | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role ... | subagent ... | replay ... | reset]"
+                "Usage: /settings [show | account-strategy <name> | rtk on|off | thoughts on|off | compact native on|off | compact stale-ttl <secs|default> | compact-model <spec> | compact-reasoning <level> | advisor-model <spec> | role ... | subagent ... | replay ... | reset]"
             ))
         };
 

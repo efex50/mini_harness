@@ -1636,6 +1636,22 @@ async fn slash_settings_persists_all_keys_and_updates_status_and_panel() {
         ui.expect_text(expected).await;
     }
 
+    // /settings account-strategy failover & default
+    ui.notifications.clear();
+    ui.submit("/settings account-strategy failover").await;
+    ui.expect_text("account_strategy = failover").await;
+    assert_eq!(
+        load_settings_from(&settings_path).account_strategy,
+        harness_agent::accounts::AccountStrategy::Failover
+    );
+    ui.notifications.clear();
+    ui.submit("/settings account-strategy default").await;
+    ui.expect_text("account_strategy = cache_robin").await;
+    assert_eq!(
+        load_settings_from(&settings_path).account_strategy,
+        harness_agent::accounts::AccountStrategy::CacheRobin
+    );
+
     // Verify disk persistence at custom settings_path.
     let persisted = load_settings_from(&settings_path);
     assert!(persisted.rtk_condense);
@@ -2435,7 +2451,10 @@ async fn settings_view_is_allowlisted_and_redacted() {
         .keys()
         .map(String::as_str)
         .collect();
-    let mut allowed: Vec<&str> = settings::SETTINGS_SCHEMA.iter().map(|f| f.key).collect();
+    let mut allowed: Vec<&str> = crate::settings::neovim_ui_schema()
+        .iter()
+        .map(|f| f.key)
+        .collect();
     keys.sort_unstable();
     allowed.sort_unstable();
     assert_eq!(keys, allowed);
@@ -2482,6 +2501,31 @@ async fn settings_schema_matches_backend_catalog_without_commands_or_secrets() {
     let Some(schema) = res["result"]["schema"].as_array() else {
         panic!("expected settings/get schema array: {res}");
     };
+
+    let expected_keys: Vec<&str> = crate::settings::neovim_ui_schema()
+        .iter()
+        .map(|f| f.key)
+        .collect();
+    assert_eq!(expected_keys.len(), 11);
+    let schema_keys: Vec<&str> = schema
+        .iter()
+        .map(|f| f["key"].as_str().expect("string schema key"))
+        .collect();
+    assert_eq!(schema_keys, expected_keys);
+
+    let strategy = schema
+        .iter()
+        .find(|f| f["key"] == "account_strategy")
+        .expect("account_strategy schema entry");
+    assert_eq!(strategy["default"], "cache_robin");
+
+    let stale_ttl = schema
+        .iter()
+        .find(|f| f["key"] == "compact_stale_ttl_secs")
+        .expect("compact_stale_ttl_secs schema entry");
+    assert_eq!(stale_ttl["default"], 172_800);
+    assert_eq!(stale_ttl["kind"]["max"], 604_800);
+    assert_eq!(stale_ttl["kind"]["step"], 300);
 
     let backend_ids = crate::backends::selection::settings_ids();
     assert_eq!(backend_ids, ["auto", "claude", "agy", "opencode", "codex"]);
@@ -2674,6 +2718,37 @@ fn settings_read_only_fields_are_rejected() {
     let err = settings::check_value(&spec, &json!(true)).unwrap_err();
     assert_eq!(err.0, ERR_DENIED);
     assert!(settings::check_value(&spec, &Value::Null).is_err());
+}
+
+#[test]
+fn settings_slash_completion_covers_active_subcommands() {
+    let spec = repl_core::slash::SLASH_COMMANDS
+        .iter()
+        .find(|s| s.name == "/settings")
+        .expect("missing /settings slash spec");
+    let repl_core::slash::ArgKind::Words(words) = spec.args else {
+        panic!("expected ArgKind::Words for /settings, got {:?}", spec.args);
+    };
+    let listed: Vec<&str> = words.iter().map(|(word, _)| *word).collect();
+    for expected in [
+        "show",
+        "account-strategy",
+        "compact",
+        "rtk",
+        "thoughts",
+        "compact-model",
+        "compact-reasoning",
+        "advisor-model",
+        "role",
+        "subagent",
+        "replay",
+        "reset",
+    ] {
+        assert!(
+            listed.contains(&expected),
+            "/settings ArgKind::Words missing `{expected}`: {listed:?}"
+        );
+    }
 }
 
 #[tokio::test]

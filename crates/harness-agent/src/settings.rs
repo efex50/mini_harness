@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod account_isolation;
 mod role_candidates;
+mod schema;
 
 pub use account_isolation::{
     AccountIsolationMode, ConfigTarget, account_isolation_from, isolation_prefix,
@@ -28,6 +29,7 @@ pub use role_candidates::{
     load_role_candidates_file_map, load_role_candidates_from, migrate_role_candidates_to_file,
     resolve_read_role_candidates_path, save_role_candidates_to,
 };
+pub use schema::*;
 
 pub const CONFIG_DIR_ENV: &str = "MINI_HARNESS_CONFIG_DIR";
 pub const STATE_DIR_ENV: &str = "MINI_HARNESS_STATE_DIR";

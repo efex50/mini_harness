@@ -1,57 +1,21 @@
 //! Schema-driven `settings/get` and `settings/update` for the Neovim settings editor.
 //!
-//! Only the keys in [`SETTINGS_SCHEMA`] are ever read into a view or written. Updates patch the
+//! Only the keys in [`neovim_ui_schema`] are ever read into a view or written. Updates patch the
 //! raw JSON object, so keys this module does not know about survive. These methods are
 //! reachable only through the Lua JSON-RPC channel, never from agent or model output.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use std::sync::LazyLock;
-
 use super::*;
-use crate::backends::selection::{settings_ids, settings_levels};
-use crate::history::DEFAULT_COMPACT_STALE_TTL_SECS;
+use crate::settings::{
+    SettingApplies as Applies, SettingValidationError, UiFieldSpec as FieldSpec,
+    effective_json_value, neovim_field_spec, neovim_ui_schema, setting_descriptor,
+    validate_ui_field_value,
+};
 use serde::Serialize;
 use serde_json::Map;
 
 const REV_MISSING: &str = "none";
 const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_MODEL_LEN: usize = 128;
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum FieldKind {
-    Bool,
-    Enum { options: &'static [&'static str] },
-    Int { min: i64, max: i64, step: i64 },
-    Str { max_len: usize },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Applies {
-    Live,
-    NextSession,
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(untagged)]
-pub(super) enum DefaultValue {
-    Bool(bool),
-    Int(u64),
-    Str(&'static str),
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-pub(super) struct FieldSpec {
-    pub(super) key: &'static str,
-    pub(super) section: &'static str,
-    pub(super) label: &'static str,
-    pub(super) help: &'static str,
-    pub(super) kind: FieldKind,
-    pub(super) default: DefaultValue,
-    pub(super) applies: Applies,
-    pub(super) read_only: bool,
-}
 
 #[derive(Debug, Serialize)]
 pub(super) struct SettingsView {
@@ -60,198 +24,16 @@ pub(super) struct SettingsView {
     pub(super) schema: &'static [FieldSpec],
 }
 
-const fn field(
-    key: &'static str,
-    section: &'static str,
-    label: &'static str,
-    help: &'static str,
-    kind: FieldKind,
-    default: DefaultValue,
-    applies: Applies,
-) -> FieldSpec {
-    FieldSpec {
-        key,
-        section,
-        label,
-        help,
-        kind,
-        default,
-        applies,
-        read_only: false,
-    }
-}
-
-static BACKEND_OPTIONS: LazyLock<Vec<&'static str>> = LazyLock::new(settings_ids);
-static REASONING_OPTIONS: LazyLock<Vec<&'static str>> = LazyLock::new(settings_levels);
-
-/// The only settings the UI can see or change.
-pub(super) static SETTINGS_SCHEMA: LazyLock<Vec<FieldSpec>> = LazyLock::new(|| {
-    vec![
-        field(
-            "default_backend",
-            "Model",
-            "Varsayılan backend",
-            "Yeni oturumlarda kullanılacak backend.",
-            FieldKind::Enum {
-                options: BACKEND_OPTIONS.as_slice(),
-            },
-            DefaultValue::Str("auto"),
-            Applies::NextSession,
-        ),
-        field(
-            "default_model",
-            "Model",
-            "Varsayılan model",
-            "Boş bırakılırsa backend varsayılanı kullanılır.",
-            FieldKind::Str {
-                max_len: MAX_MODEL_LEN,
-            },
-            DefaultValue::Str(""),
-            Applies::NextSession,
-        ),
-        field(
-            "default_reasoning",
-            "Model",
-            "Varsayılan akıl yürütme",
-            "Akıl yürütme seviyesi.",
-            FieldKind::Enum {
-                options: REASONING_OPTIONS.as_slice(),
-            },
-            DefaultValue::Str("auto"),
-            Applies::NextSession,
-        ),
-        field(
-            "account_strategy",
-            "Hesaplar",
-            "Hesap seçme stratejisi",
-            "Birden çok hesap varken hangisinin seçileceği.",
-            FieldKind::Enum {
-                options: crate::settings::ACCOUNT_STRATEGIES,
-            },
-            DefaultValue::Str("failover"),
-            Applies::NextSession,
-        ),
-        field(
-            "show_thoughts",
-            "Görünüm",
-            "Düşünceleri göster",
-            "Ajanın düşünce akışını transkriptte gösterir.",
-            FieldKind::Bool,
-            DefaultValue::Bool(false),
-            Applies::Live,
-        ),
-        field(
-            "rtk_condense",
-            "Görünüm",
-            "Komut çıktısını sıkıştır (rtk)",
-            "Basit shell komutlarının çıktısını rtk ile kısaltır.",
-            FieldKind::Bool,
-            DefaultValue::Bool(false),
-            Applies::Live,
-        ),
-        field(
-            "native_compact",
-            "Bağlam",
-            "Yerel /compact",
-            "Destekleyen backend'lerde ajanın kendi /compact komutunu kullanır.",
-            FieldKind::Bool,
-            DefaultValue::Bool(false),
-            Applies::Live,
-        ),
-        field(
-            "compact_stale_ttl_secs",
-            "Bağlam",
-            "Eski oturum süresi (sn)",
-            "Bu kadar boşta kalan oturum eski sayılır; 0 kapatır.",
-            FieldKind::Int {
-                min: 0,
-                max: 604_800,
-                step: 300,
-            },
-            DefaultValue::Int(DEFAULT_COMPACT_STALE_TTL_SECS),
-            Applies::NextSession,
-        ),
-        field(
-            "backend_switch_replay",
-            "Bağlam",
-            "Backend değişiminde geçmişi aktar",
-            "Backend değişince önceki konuşmayı yeni oturuma aktarır.",
-            FieldKind::Bool,
-            DefaultValue::Bool(true),
-            Applies::NextSession,
-        ),
-        field(
-            "primer_enabled",
-            "Bağlam",
-            "Proje primer'ı",
-            "Alt ajan istemlerine proje özetini ekler.",
-            FieldKind::Bool,
-            DefaultValue::Bool(true),
-            Applies::NextSession,
-        ),
-        field(
-            "skills_repo",
-            "Skills",
-            "Depo skill'leri",
-            "Çalışma dizinindeki skill'lerin yüklenme kuralı.",
-            FieldKind::Enum {
-                options: &["ask", "on", "off"],
-            },
-            DefaultValue::Str("ask"),
-            Applies::NextSession,
-        ),
-    ]
-});
-
 pub(super) fn field_spec(key: &str) -> Option<&'static FieldSpec> {
-    SETTINGS_SCHEMA.iter().find(|f| f.key == key)
+    neovim_field_spec(key)
 }
 
 /// Validates `value` for `spec`. `Ok(None)` removes the key, restoring the default.
 pub(super) fn check_value(spec: &FieldSpec, value: &Value) -> Result<Option<Value>, RpcError> {
-    if spec.read_only {
-        return Err((ERR_DENIED, format!("`{}` is read-only", spec.key)));
-    }
-    if value.is_null() {
-        return Ok(None);
-    }
-    let bad = |what: &str| invalid_params(format!("`{}` {what}", spec.key));
-    match spec.kind {
-        FieldKind::Bool => {
-            let flag = value
-                .as_bool()
-                .ok_or_else(|| bad("must be true or false"))?;
-            Ok(Some(Value::Bool(flag)))
-        }
-        FieldKind::Enum { options } => {
-            let text = value.as_str().ok_or_else(|| bad("must be a string"))?;
-            if !options.contains(&text) {
-                return Err(bad(&format!("must be one of {}", options.join(", "))));
-            }
-            // `auto` is how the UI says "unset".
-            Ok((text != "auto").then(|| json!(text)))
-        }
-        FieldKind::Int { min, max, step } => {
-            let number = value.as_i64().ok_or_else(|| bad("must be an integer"))?;
-            if number < min || number > max {
-                return Err(bad(&format!("must be between {min} and {max}")));
-            }
-            if step > 0 && (number - min) % step != 0 {
-                return Err(bad(&format!("must be a multiple of {step}")));
-            }
-            Ok(Some(json!(number)))
-        }
-        FieldKind::Str { max_len } => {
-            let text = value.as_str().ok_or_else(|| bad("must be a string"))?;
-            if text.len() > max_len {
-                return Err(bad(&format!("is longer than {max_len} bytes")));
-            }
-            if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                return Err(bad("must not contain spaces or control characters"));
-            }
-            Ok((!text.is_empty()).then(|| json!(text)))
-        }
-    }
+    validate_ui_field_value(spec, value).map_err(|err| match err {
+        SettingValidationError::Denied(msg) => (ERR_DENIED, msg),
+        SettingValidationError::Invalid(msg) => invalid_params(msg),
+    })
 }
 
 /// Reads the raw settings object and its revision. Errors never name the path.
@@ -291,25 +73,13 @@ fn typed(map: &Map<String, Value>) -> Result<HarnessSettings, RpcError> {
 
 /// Builds the view field by field, so a new settings field never leaks by default.
 fn view_values(settings: &HarnessSettings, show_thoughts: bool) -> Map<String, Value> {
-    let text =
-        |v: &Option<String>, unset: &str| json!(redact_secrets(v.as_deref().unwrap_or(unset)));
     let mut values = Map::new();
-    for spec in SETTINGS_SCHEMA.iter() {
-        let value = match spec.key {
-            "default_backend" => text(&settings.default_backend, "auto"),
-            "default_model" => text(&settings.default_model, ""),
-            "default_reasoning" => text(&settings.default_reasoning, "auto"),
-            "account_strategy" => json!(settings.account_strategy),
-            "show_thoughts" => json!(show_thoughts),
-            "rtk_condense" => json!(settings.rtk_condense),
-            "native_compact" => json!(settings.native_compact),
-            "compact_stale_ttl_secs" => json!(settings.compact_stale_ttl_secs()),
-            "backend_switch_replay" => json!(settings.backend_switch_replay_enabled()),
-            "primer_enabled" => json!(settings.primer_enabled()),
-            "skills_repo" => json!(settings.skills_repo),
-            _ => continue,
-        };
-        values.insert(spec.key.to_string(), value);
+    for spec in neovim_ui_schema() {
+        if let Some(value) = setting_descriptor(spec.key)
+            .and_then(|desc| effective_json_value(desc, settings, show_thoughts))
+        {
+            values.insert(spec.key.to_string(), value);
+        }
     }
     values
 }
@@ -354,7 +124,7 @@ impl UiActor {
         view_json(&SettingsView {
             rev,
             values: view_values(&settings, raw_thoughts(&map).unwrap_or(false)),
-            schema: SETTINGS_SCHEMA.as_slice(),
+            schema: neovim_ui_schema(),
         })
     }
 
@@ -392,7 +162,7 @@ impl UiActor {
         let view = SettingsView {
             rev: sha256_hex(json.as_bytes()),
             values: view_values(&settings, thoughts.unwrap_or(false)),
-            schema: SETTINGS_SCHEMA.as_slice(),
+            schema: neovim_ui_schema(),
         };
         self.cache_settings(spec, settings, thoughts);
         view_json(&view)
