@@ -1,4 +1,4 @@
-<!-- synced_at: HEAD_AFTER_COMMIT -->
+<!-- synced_at: 7461fc4 -->
 # Main Agent internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Main Agent API](API.md#main_agent)

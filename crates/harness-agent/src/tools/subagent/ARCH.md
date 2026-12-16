@@ -1,4 +1,4 @@
-<!-- synced_at: HEAD_AFTER_COMMIT -->
+<!-- synced_at: 7461fc4 -->
 # tools/subagent — Internal ARCH
 
 Subagent delegation, its pools, background jobs, advisor and the tree-wide broker. Public contract: [`../../../API.md`](../../../API.md). Details moved from the old crate overview.

@@ -1,4 +1,4 @@
-<!-- synced_at: HEAD_AFTER_COMMIT -->
+<!-- synced_at: 7461fc4 -->
 # harness-core architecture
 
 `harness-core` supplies the shared wire types and local mechanics used by the

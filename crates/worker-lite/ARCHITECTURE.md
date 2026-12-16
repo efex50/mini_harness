@@ -1,4 +1,4 @@
-<!-- synced_at: HEAD_AFTER_COMMIT -->
+<!-- synced_at: 7461fc4 -->
 # worker-lite — Architecture
 
 `crates/worker-lite` is a thin binary crate: its entire implementation is `src/main.rs` (71 lines).

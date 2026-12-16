@@ -1,4 +1,4 @@
-<!-- synced_at: HEAD_AFTER_COMMIT -->
+<!-- synced_at: 7461fc4 -->
 # Client API
 
 Rust paths are relative to `client`. Signatures list public fields and variants and show inherent methods under their owning type. Imports, private fields, and bodies are omitted. Fallible operations use `anyhow::Result` unless the signature specifies a different result. Async bridges and executors use Tokio. Conditional platform behavior is called out with the relevant module. Internal and test helpers are outside this contract.

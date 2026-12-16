@@ -1,4 +1,4 @@
-<!-- synced_at: HEAD_AFTER_COMMIT -->
+<!-- synced_at: 7461fc4 -->
 # harness-wire — API
 
 Public contract, verified from `crates/harness-wire/src`. Modules: `tokens`, `main_events`, `fleet_alert`. All JSON enums use `snake_case` spellings unless noted.

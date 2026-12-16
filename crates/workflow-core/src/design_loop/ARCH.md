@@ -1,4 +1,4 @@
-<!-- synced_at: HEAD_AFTER_COMMIT -->
+<!-- synced_at: 7461fc4 -->
 # design_loop — internal architecture
 
 Sub-architecture of `crates/workflow-core/src/design_loop/`. Entry and public contract are in
