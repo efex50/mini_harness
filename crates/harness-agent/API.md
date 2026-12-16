@@ -1,4 +1,4 @@
-<!-- synced_at: 6fd5a19 -->
+<!-- synced_at: 3b853f5 -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
@@ -521,6 +521,37 @@ pub fn apply_role_candidates_file_command(path: &Path, settings: &HarnessSetting
 pub fn migrate_role_candidates_to_file(settings: &HarnessSettings, target_path: &Path, force: bool) -> Result<String>;
 ```
 Precedence: Main Agent JSON → `settings.role_candidates` → defaults; a malformed/symlinked file yields a visible `warning` and fails open.
+
+### settings::schema
+Private module `schema`, glob re-exported (`pub use schema::*`); single source of truth for per-key metadata, surface allowlists and validation. Option lists come from `backends::selection::{settings_ids, settings_levels}`.
+```rust
+pub enum SettingSurface { Cli, Neovim, Telegram, AdminApi }
+pub enum SettingApplies { Live, NextSession, Restart } // snake_case serde
+pub enum SettingKind { Bool, Enum { options: &'static [&'static str] }, Int { min: i64, max: i64, step: i64 }, Str { max_len: usize }, Structured } // tag="kind"
+pub enum SettingDefault { Bool(bool), Int(u64), Str(&'static str), Unset } // untagged
+pub enum ResetBehavior { RemoveKey, SetDefault }
+pub struct SettingDescriptor { pub key, pub section, pub label, pub help: &'static str, pub kind: SettingKind, pub default: SettingDefault, pub reset: ResetBehavior, pub editable_surfaces: &'static [SettingSurface], pub human_only: bool, pub applies: SettingApplies, pub unset_sentinel: Option<&'static str>, pub ui_step_only: bool }
+impl SettingDescriptor { pub fn supports(&self, s: SettingSurface) -> bool; pub fn ui_field_spec(&self) -> Option<UiFieldSpec>; pub fn is_reset_token(raw: &str) -> bool /* default|reset|clear */ }
+pub struct UiFieldSpec { pub key, pub section, pub label, pub help: &'static str, pub kind: SettingKind, pub default: SettingDefault, pub applies: SettingApplies, pub read_only: bool } // Serialize; the 8-field Neovim wire row
+pub enum SettingValidationError { Denied(String), Invalid(String) } // Display + Error
+pub static SETTINGS_DESCRIPTORS: LazyLock<Vec<SettingDescriptor>>; // all HarnessSettings keys + UI-only `show_thoughts`
+pub const MAX_MODEL_LEN: usize = 128; pub const MAX_COMPACT_STALE_TTL_SECS: i64 = 604_800; pub const COMPACT_STALE_TTL_STEP_SECS: i64 = 300;
+pub fn setting_descriptors() -> &'static [SettingDescriptor];
+pub fn setting_descriptor(key: &str) -> Option<&'static SettingDescriptor>;
+pub fn descriptors_for_surface(surface: SettingSurface) -> Vec<&'static SettingDescriptor>; // table order
+pub fn neovim_ui_schema() -> &'static [UiFieldSpec]; // Neovim-visible, non-Structured keys
+pub fn neovim_field_spec(key: &str) -> Option<&'static UiFieldSpec>;
+pub fn validate_ui_field_value(spec: &UiFieldSpec, value: &Value) -> Result<Option<Value>, SettingValidationError>;
+pub fn validate_json_value(desc: &SettingDescriptor, surface: SettingSurface, value: &Value) -> Result<Option<Value>, SettingValidationError>;
+pub fn parse_text_value(desc: &SettingDescriptor, surface: SettingSurface, raw: &str) -> Result<Option<Value>, SettingValidationError>;
+pub fn effective_json_value(desc: &SettingDescriptor, settings: &HarnessSettings, show_thoughts: bool) -> Option<Value>;
+pub fn patch_json_setting_in_file(path: &Path, desc: &SettingDescriptor, surface: SettingSurface, patch: Option<Value>) -> Result<HarnessSettings>;
+```
+- `Ok(None)` from validators means *remove the key* (restore the default): JSON `null`, a descriptor `unset_sentinel` (`auto`/`""`), or on the Neovim surface the enum value `auto`. Unsupported surface or `Structured` kind → `Denied`; type/range/step/length errors → `Invalid`. `Str` rejects whitespace/control characters. `ui_step_only` skips the step check on Cli/Telegram. `AdminApi` accepts only `compact_stale_ttl_secs` (`null`/`"default"`/non-negative int) and `subagent_default_backend` (`settings_ids()` or `default`).
+- `parse_text_value` (CLI/Telegram text) maps reset tokens to `Ok(None)`, bools from `on|off|true|false|yes|no|1|0`, and lower-cases enums.
+- `effective_json_value` returns the display value with strings passed through `redact_secrets`; `Structured`/operator-only keys give `None`.
+- `patch_json_setting_in_file` validates, patches one key in the on-disk JSON object (unknown keys preserved; corrupt/non-object file rejected untouched), re-checks via `HarnessSettings` deserialization and writes atomically (tmp + fsync + rename, `0600`).
+- Surfaces: `human_only` keys (`account_strategy`, `skills_repo`, `custom_backends`, `trusted_skill_dirs`, `account_isolation`, `cache_robin`) are never agent-editable; `custom_backends`, `trusted_skill_dirs`, `account_isolation`, `cache_robin` and `role_candidates` have no editable surface. Telegram/Neovim edit `default_{backend,model,reasoning}`, `account_strategy`, `rtk_condense`, `native_compact`, `backend_switch_replay`, `primer_enabled`, `compact_stale_ttl_secs`, `skills_repo` (Neovim also `show_thoughts`; `skills_repo` is not CLI-editable); `subagent_default_backend` is CLI/Telegram/AdminApi; CLI additionally the compact/advisor/subagent/replay numeric keys.
 
 ## accounts (`crate::accounts`)
 

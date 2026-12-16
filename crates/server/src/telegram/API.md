@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 3b853f5 -->
 
 ### telegram
 
@@ -861,6 +861,7 @@ pub enum ParsedCommand {
     Mode { args: String },
     Accounts { args: String },
     Role { args: String },
+    Settings { args: String },
     Update { args: String },
     Bugs { args: String },
     Project { args: String },
@@ -915,6 +916,7 @@ pub enum PendingAction {
     ExecCmd { worker_id: String, command: String, },
     Account(super::accounts::AccountAction),
     RoleCandidates { args: String, },
+    HarnessSetting { key: String, value_json: Option<String>, },
     Update(crate::update::UpdateMode),
     YoloEnable { target: super::yolo_cmd::YoloTarget, ttl_mins: u64, },
     MainModeFullAuto,

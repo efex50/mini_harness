@@ -1,4 +1,4 @@
-<!-- synced_at: 970cefe -->
+<!-- synced_at: 3b853f5 -->
 # repl-core — API
 
 Public contract, verified from `crates/repl-core/src`. Crate-root re-exports are noted; items not
@@ -236,6 +236,8 @@ Registered commands: `/help /backend /model /mode /net /session` (aliases `/sess
 `/compact /settings` (alias `/config`) `/role /subagent /primer /skills /workers /fleet /ls /read
 /shell /thoughts /history /status /stats` (alias `/usage`) `/debug /open /diff /servers /recordings
 /replay /record /clear /exit /quit`.
+
+`/settings` uses `ArgKind::Words(SETTINGS_WORDS)` (private const, `(word, description)` pairs completing the first argument: `show`, `account-strategy`, `compact`, `rtk`, `thoughts`, `compact-model`, `compact-reasoning`, `advisor-model`, `role`, `subagent`, `replay`, `reset`). The list is static and hand-maintained: `repl-core` has no `harness-agent` dependency, so it is not generated from `harness_agent::settings::SETTINGS_DESCRIPTORS`.
 
 ## Module `approval` (`src/approval.rs`) — fully re-exported
 

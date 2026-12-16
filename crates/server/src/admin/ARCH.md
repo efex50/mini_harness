@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 3b853f5 -->
 # Admin server internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Admin HTTP contract](../../API.md#admin-http)
@@ -9,7 +9,7 @@
 
 `GET /` returns JSON 404. Telegram webhook ingress uses the configured Telegram webhook secret. For Admin requests the listener validates Host, authenticates the bearer and checks Origin when supplied. It charges the per-token request budget, checks the central RBAC and group-scope table, dispatches the request, and audits mutations and denials. Authentication failures have a separate limiter.
 
-Routes are split between `api/routes_*.rs`, `main_api` and `rmm_api`. `main_api` handles Main Agent control (`PATCH /api/main/config` validates `subagent_default_backend` via `harness_agent::backends::selection::settings_ids()`), projects, skills and provisioning. `rmm_api` handles inventory, usage, roles/accounts, jobs, groups, webhooks and device owners. `api/helpers.rs` (`build_agent_config_payload`) populates `GET /api/agent/config` backends and models from `crate::backends` (`picker_backends()`, `merge_models`, `catalog_models_for`, `reasoning_levels_for_model`).
+Routes are split between `api/routes_*.rs`, `main_api` and `rmm_api`. `main_api` handles Main Agent control (`PATCH /api/main/config` is Admin-only and audited as `main.config`; `apply_config_patch` accepts only keys whose `harness_agent::settings` descriptor supports `SettingSurface::AdminApi` (today `compact_stale_ttl_secs`, `subagent_default_backend`), validates every field with `validate_json_value` before applying any, rejects unknown or empty bodies with 400, and saves `settings.json`; `null` resets a key. `subagent_default_backend` is checked against `backends::selection::settings_ids()` through the schema. The response is `config_view`: mode, backend, model, stored vs effective TTL and the default backend), projects, skills and provisioning. `rmm_api` handles inventory, usage, roles/accounts, jobs, groups, webhooks and device owners. `api/helpers.rs` (`build_agent_config_payload`) populates `GET /api/agent/config` backends and models from `crate::backends` (`picker_backends()`, `merge_models`, `catalog_models_for`, `reasoning_levels_for_model`).
 
 ## Roles and claims
 
