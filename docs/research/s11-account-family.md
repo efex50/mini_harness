@@ -351,3 +351,12 @@ S11 is cleanly scoped, eliminates ~23–30 scattered per-family edit sites down 
 5. **D5 — `ConfigTarget` public API (`settings/account_isolation.rs:28`):**
    - *Option A (Recommended):* Replace `ConfigTarget` with `Option<ConfigMountKind>` internally (and re-export `ConfigMountKind`), updating internal callers in `harness-agent` (`settings/account_isolation.rs` + `accounts/isolation.rs` — no external crate imports `ConfigTarget`).
    - *Option B:* Keep `ConfigTarget` as a thin compatibility enum delegating to `ConfigMountKind`.
+
+## Human decisions (2026-12-16)
+
+- **Go with conditions:** approved (all five conditions above are binding).
+- **D1:** YES — Telegram OAuth `LOGIN_HOSTS` scoped per family.
+- **D2:** YES — `account cli` scrubs the full `NAMED_ENV_REMOVE` list for `claude`/`agy` too.
+- **D3:** keep `backend: Agy, provider_label: Some("opencode")` wire shape (no change).
+- **D4:** NOT in S11 — `agy_usage`/`refresh_idle_accounts` `cfg!(test)` gaps and AGY `native` redaction keep today's behaviour (deferred; to be filed separately).
+- **D5:** replace internal-only `ConfigTarget` with `Option<ConfigMountKind>` (internal, no behaviour change).
