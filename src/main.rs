@@ -1668,6 +1668,65 @@ struct OneshotQuotaRetry {
 const MAX_ONESHOT_QUOTA_ATTEMPTS: usize = 4;
 
 #[cfg(feature = "client")]
+fn pick_failover_role_target<F>(
+    role: Option<SubagentRole>,
+    explicit_reasoning: Option<&str>,
+    settings: &HarnessSettings,
+    seen_accounts: &[String],
+    eval_with_exclude: F,
+) -> Option<(ResolvedCliTarget, Vec<String>)>
+where
+    F: Fn(
+        &str,
+        Option<&str>,
+        Option<&str>,
+        &[String],
+    ) -> mini_harness::accounts::CandidateQuotaEval,
+{
+    // 1. Prefer a DIFFERENT healthy/usable account outside `seen_accounts` first.
+    if !seen_accounts.is_empty()
+        && let Ok(resolved) = resolve_root_target_with_eval(
+            role,
+            None,
+            None,
+            None,
+            explicit_reasoning,
+            settings,
+            |b, m, a| eval_with_exclude(b, m, a, seen_accounts),
+        )
+    {
+        let eval = eval_with_exclude(
+            preset_id(resolved.backend),
+            resolved.model.as_deref(),
+            resolved.account.as_deref(),
+            seen_accounts,
+        );
+        if eval.tier.is_usable() {
+            return Some((resolved, seen_accounts.to_vec()));
+        }
+    }
+    // 2. Fallback: no other healthy account exists; re-evaluate without account exclusion
+    // (the hit `(account, quota_group)` remains marked session-exhausted).
+    let resolved = resolve_root_target_with_eval(
+        role,
+        None,
+        None,
+        None,
+        explicit_reasoning,
+        settings,
+        |b, m, a| eval_with_exclude(b, m, a, &[]),
+    )
+    .ok()?;
+    let eval = eval_with_exclude(
+        preset_id(resolved.backend),
+        resolved.model.as_deref(),
+        resolved.account.as_deref(),
+        &[],
+    );
+    eval.tier.is_usable().then_some((resolved, Vec::new()))
+}
+
+#[cfg(feature = "client")]
 #[allow(clippy::too_many_arguments)]
 async fn run_oneshot_with_quota_failover(
     switcher: &SessionSwitcher,
@@ -1680,6 +1739,7 @@ async fn run_oneshot_with_quota_failover(
 ) -> anyhow::Result<()> {
     let mut cfg = switcher.base_config.clone();
     let mut seen_accounts: Vec<String> = Vec::new();
+    let mut retry_exclude: Vec<String> = Vec::new();
     let mut seen_targets: Vec<(BackendPreset, Option<String>, Option<String>)> = Vec::new();
     let mut attempt = 0usize;
     let mut last_quota_err: Option<anyhow::Error> = None;
@@ -1688,7 +1748,12 @@ async fn run_oneshot_with_quota_failover(
         // Each one-shot attempt needs its own channel so `switcher.events_tx` never keeps `ev_rx`
         // open after `session` drops (otherwise `run_oneshot` hangs awaiting `event_task`).
         let (tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut session = match switcher.connect_initial_with_events(guard, &cfg, tx).await {
+        let mut session = match mini_harness::accounts::with_excluded_accounts(
+            retry_exclude.clone(),
+            switcher.connect_initial_with_events(guard, &cfg, tx),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(connect_err) => {
                 if attempt > 0
@@ -1702,9 +1767,9 @@ async fn run_oneshot_with_quota_failover(
         };
         let used_account = session.account();
         if attempt > 0
-            && remote_addr.is_some()
             && let Some(ref acct) = used_account
-            && seen_accounts.iter().any(|a| a == acct)
+            && ((remote_addr.is_some() && seen_accounts.iter().any(|a| a == acct))
+                || (remote_addr.is_none() && retry_exclude.iter().any(|a| a == acct)))
         {
             session.shutdown().await;
             if let Some(quota_err) = last_quota_err.take() {
@@ -1755,46 +1820,69 @@ async fn run_oneshot_with_quota_failover(
             continue;
         }
 
+        if let (Some(acct), Some(family), Ok(store)) = (
+            failed_account.as_deref(),
+            mini_harness::accounts::AccountBackend::from_preset(cfg.backend),
+            mini_harness::accounts::AccountStore::open_for_runtime(),
+        ) {
+            mini_harness::accounts::mark_session_quota_group_exhausted(
+                &store,
+                acct,
+                family,
+                cfg.model.as_deref(),
+                mini_harness::accounts::parse_reset_time_now(&in_band.warning),
+            );
+        }
+
         let mut next_cfg = cfg.clone();
+        let mut next_exclude = seen_accounts.clone();
         if retry.role.is_some()
             && cfg.resume_session.is_none()
             && !retry.explicit_backend
             && !retry.explicit_model
         {
             let settings = load_settings();
-            if let Ok(resolved) = resolve_root_target_with_eval(
+            let Some((resolved, chosen_exclude)) = pick_failover_role_target(
                 retry.role,
-                None,
-                None,
-                None,
                 retry.explicit_reasoning.as_deref(),
                 &settings,
-                |b, m, a| roles::local_candidate_eval(&settings, b, m, a),
-            ) {
-                next_cfg.backend = resolved.backend;
-                next_cfg.model = resolved.model;
-                next_cfg.reasoning = resolved.reasoning;
-                next_cfg.account = resolved.account;
-                next_cfg.role_fallback = resolved.role_fallback;
-            }
+                &seen_accounts,
+                |b, m, a, ex| roles::local_candidate_eval_excluding(&settings, b, m, a, ex),
+            ) else {
+                return Err(err);
+            };
+            next_cfg.backend = resolved.backend;
+            next_cfg.model = resolved.model;
+            next_cfg.reasoning = resolved.reasoning;
+            next_cfg.account = resolved.account;
+            next_cfg.role_fallback = resolved.role_fallback;
+            next_exclude = chosen_exclude;
         }
 
         let same_target = next_cfg.backend == cfg.backend && next_cfg.model == cfg.model;
         if same_target {
-            if failed_account.is_none() || next_cfg.account.is_some() {
+            if failed_account.is_none()
+                || next_cfg
+                    .account
+                    .as_deref()
+                    .is_some_and(|a| seen_accounts.iter().any(|s| s == a))
+            {
                 return Err(err);
             }
-            let has_other_account = mini_harness::accounts::AccountStore::open_for_runtime()
-                .ok()
-                .is_some_and(|store| {
-                    client::session::local_has_eligible_account_outside(
-                        &store,
-                        &next_cfg,
-                        &seen_accounts,
-                    )
-                });
-            if !has_other_account {
-                return Err(err);
+            if next_cfg.account.is_none() {
+                let has_other_account = mini_harness::accounts::AccountStore::open_for_runtime()
+                    .ok()
+                    .is_some_and(|store| {
+                        client::session::local_has_eligible_account_outside(
+                            &store,
+                            &next_cfg,
+                            &seen_accounts,
+                        )
+                    });
+                if !has_other_account {
+                    return Err(err);
+                }
+                next_exclude = seen_accounts.clone();
             }
         } else if seen_targets.iter().any(|(b, m, a)| {
             *b == next_cfg.backend
@@ -1811,6 +1899,7 @@ async fn run_oneshot_with_quota_failover(
             next_cfg.model.as_deref().unwrap_or("default"),
         );
         last_quota_err = Some(err);
+        retry_exclude = next_exclude;
         cfg = next_cfg;
     }
 }
@@ -4509,6 +4598,165 @@ done
         .await
         .expect("run_interactive_or_oneshot must not hang waiting on switcher.events_tx");
         res.expect("oneshot run should succeed");
+    }
+
+    #[test]
+    fn pick_failover_role_target_prefers_unseen_healthy_account_then_falls_back_to_other_group() {
+        use mini_harness::accounts::{
+            AccountBackend, AccountStore, QuotaBucket, QuotaSnapshot,
+            mark_session_quota_group_exhausted,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let now = 1_800_000_000u64;
+        let qb = |label: &str, pct: f64| QuotaBucket {
+            label: label.into(),
+            remaining_pct: Some(pct),
+            resets_at: None,
+            detail: None,
+            disabled: false,
+        };
+        let write_quotas = |store: &AccountStore, entries: Vec<(&str, Vec<QuotaBucket>)>| {
+            let mut map: BTreeMap<String, QuotaSnapshot> = BTreeMap::new();
+            for (name, buckets) in entries {
+                map.insert(
+                    name.to_string(),
+                    QuotaSnapshot {
+                        fetched_at: now,
+                        buckets,
+                    },
+                );
+            }
+            std::fs::write(
+                store.root().join("quota.json"),
+                serde_json::to_vec(&map).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let mut settings = HarnessSettings::default();
+        settings.role_candidates.insert(
+            "coder".into(),
+            vec![
+                "agy/sonnet-high".into(),
+                "agy/gemini-4-hydrogen-xhigh".into(),
+            ],
+        );
+
+        // Case 1: Two agy accounts — mustafa-gemini's Claude/GPT group is exhausted, efe-gemini is
+        // healthy. Must keep `mustafa-gemini` excluded so the retry switches to `efe-gemini`.
+        let two_dir = tempfile::tempdir().unwrap();
+        let two_store = AccountStore::open(two_dir.path().join("accounts"));
+        for name in ["mustafa-gemini", "efe-gemini"] {
+            two_store
+                .add(name, AccountBackend::Agy, BTreeSet::new())
+                .unwrap();
+            two_store.set_enabled(name, true).unwrap();
+            two_store.set_priority(name, 100).unwrap();
+        }
+        write_quotas(
+            &two_store,
+            vec![
+                (
+                    "mustafa-gemini",
+                    vec![qb("Claude/GPT 5h", 0.0), qb("Gemini 5h", 80.0)],
+                ),
+                (
+                    "efe-gemini",
+                    vec![qb("Claude/GPT 5h", 97.0), qb("Gemini 5h", 90.0)],
+                ),
+            ],
+        );
+        mark_session_quota_group_exhausted(
+            &two_store,
+            "mustafa-gemini",
+            AccountBackend::Agy,
+            Some("sonnet"),
+            Some(now + 1800),
+        );
+
+        let seen = vec!["mustafa-gemini".to_string()];
+        let (resolved, chosen_exclude) = pick_failover_role_target(
+            Some(SubagentRole::Coder),
+            None,
+            &settings,
+            &seen,
+            |b, m, a, ex| {
+                roles::candidate_eval_in_store_excluding_at(
+                    Some(&two_store),
+                    &settings,
+                    b,
+                    m,
+                    a,
+                    ex,
+                    now,
+                    |_| true,
+                )
+            },
+        )
+        .expect("should pick failover target on efe-gemini");
+        assert_eq!(chosen_exclude, vec!["mustafa-gemini".to_string()]);
+        assert_eq!(resolved.backend, BackendPreset::Agy);
+        let eval = roles::candidate_eval_in_store_excluding_at(
+            Some(&two_store),
+            &settings,
+            preset_id(resolved.backend),
+            resolved.model.as_deref(),
+            resolved.account.as_deref(),
+            &chosen_exclude,
+            now,
+            |_| true,
+        );
+        assert!(eval.tier.is_usable(), "{eval:?}");
+        assert_eq!(eval.best_account.as_deref(), Some("efe-gemini"));
+
+        // Case 2: Single agy account — its Claude/GPT group is session-exhausted while Gemini is
+        // still healthy (80%). Must drop account exclusion and switch to `agy/gemini-4-hydrogen-xhigh`.
+        let single_dir = tempfile::tempdir().unwrap();
+        let single_store = AccountStore::open(single_dir.path().join("accounts"));
+        single_store
+            .add("mustafa-gemini", AccountBackend::Agy, BTreeSet::new())
+            .unwrap();
+        single_store.set_enabled("mustafa-gemini", true).unwrap();
+        single_store.set_priority("mustafa-gemini", 100).unwrap();
+        write_quotas(
+            &single_store,
+            vec![(
+                "mustafa-gemini",
+                vec![qb("Claude/GPT 5h", 80.0), qb("Gemini 5h", 80.0)],
+            )],
+        );
+        mark_session_quota_group_exhausted(
+            &single_store,
+            "mustafa-gemini",
+            AccountBackend::Agy,
+            Some("sonnet"),
+            Some(now + 1800),
+        );
+
+        let (single_resolved, single_exclude) = pick_failover_role_target(
+            Some(SubagentRole::Coder),
+            None,
+            &settings,
+            &seen,
+            |b, m, a, ex| {
+                roles::candidate_eval_in_store_excluding_at(
+                    Some(&single_store),
+                    &settings,
+                    b,
+                    m,
+                    a,
+                    ex,
+                    now,
+                    |_| true,
+                )
+            },
+        )
+        .expect("should fall back to healthy Gemini group on mustafa-gemini");
+        assert!(single_exclude.is_empty(), "{single_exclude:?}");
+        assert_eq!(single_resolved.backend, BackendPreset::Agy);
+        assert_eq!(single_resolved.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(single_resolved.reasoning.as_deref(), Some("xhigh"));
     }
 }
 

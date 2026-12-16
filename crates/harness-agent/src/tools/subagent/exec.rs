@@ -72,7 +72,14 @@ pub async fn run_subagent_with_allowed(
             )
         }
         SubagentAction::Advise => {
-            handle_advise(guard, &args, current_depth, remote, advisor_runtime).await
+            Box::pin(handle_advise(
+                guard,
+                &args,
+                current_depth,
+                remote,
+                advisor_runtime,
+            ))
+            .await
         }
         SubagentAction::Run => {
             if args.dry_run == Some(true) {
@@ -153,7 +160,7 @@ pub async fn run_subagent_with_allowed(
             if args.background == Some(true) {
                 return spawn_background_run(prepared).await;
             }
-            execute_prepared_run(prepared, None).await
+            Box::pin(execute_prepared_run(prepared, None)).await
         }
     }
 }
@@ -190,7 +197,14 @@ pub(crate) async fn run_forwarded(
             if let Some(context) = parent.and_then(|b| b.context) {
                 prepared.context = Some(context);
             }
-            execute_admitted(prepared, None, run.task_id, run.progress_tx, &mut used).await
+            Box::pin(execute_admitted(
+                prepared,
+                None,
+                run.task_id,
+                run.progress_tx,
+                &mut used,
+            ))
+            .await
         }
         Err(err) => Err(err),
     };
@@ -253,7 +267,13 @@ pub(super) async fn execute_prepared_run(
     let mut used = crate::acp::TokenUsage::default();
     let cancelled = ticket.cancelled();
     let result = tokio::select! {
-        result = execute_admitted(prepared, bg_job, ticket.id(), None, &mut used) => result,
+        result = Box::pin(execute_admitted(
+            prepared,
+            bg_job,
+            ticket.id(),
+            None,
+            &mut used,
+        )) => result,
         _ = cancelled => bail!("subagent task was cancelled with its parent"),
     };
     ticket.finish(used).await;
@@ -270,6 +290,7 @@ pub(super) async fn execute_admitted(
     used: &mut crate::acp::TokenUsage,
 ) -> anyhow::Result<String> {
     let mut seen_accounts: Vec<String> = Vec::new();
+    let mut retry_exclude: Vec<String> = Vec::new();
     let mut seen_candidates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut attempt = 0usize;
     let job_inbox = bg_job
@@ -282,13 +303,16 @@ pub(super) async fn execute_admitted(
         let prev_model = prepared.requested_model.clone();
         let prev_pin = prepared.config.account.clone();
         let mut attempt_used = crate::acp::TokenUsage::default();
-        let res = execute_admitted_once(
-            &prepared,
-            bg_job.clone(),
-            task_id,
-            progress_tx.clone(),
-            &mut attempt_used,
-            &job_inbox,
+        let res = crate::accounts::with_excluded_accounts(
+            retry_exclude.clone(),
+            Box::pin(execute_admitted_once(
+                &prepared,
+                bg_job.clone(),
+                task_id,
+                progress_tx.clone(),
+                &mut attempt_used,
+                &job_inbox,
+            )),
         )
         .await;
         used.add(&attempt_used);
@@ -319,14 +343,71 @@ pub(super) async fn execute_admitted(
             failed_account.clone(),
         ));
 
-        let Ok(mut next) = prepare_run_with_allowed(
-            &prepared.parent_guard,
-            &prepared.original_args,
-            prepared.next_depth.saturating_sub(1),
-            prepared.remote.clone(),
-            prepared.parent_allowed_tools.clone(),
-        ) else {
-            return Err(err);
+        if prepared.remote.is_none()
+            && let (Some(acct), Some(family), Ok(store)) = (
+                failed_account.as_deref(),
+                crate::accounts::AccountBackend::from_preset(prepared.config.backend),
+                crate::accounts::AccountStore::open_for_runtime(),
+            )
+        {
+            crate::accounts::mark_session_quota_group_exhausted(
+                &store,
+                acct,
+                family,
+                prev_model.as_deref(),
+                crate::accounts::parse_reset_time_now(&in_band.warning),
+            );
+        }
+
+        let mut next_exclude = seen_accounts.clone();
+        let next_res = crate::accounts::with_excluded_accounts(
+            seen_accounts.clone(),
+            Box::pin(async {
+                prepare_run_with_allowed(
+                    &prepared.parent_guard,
+                    &prepared.original_args,
+                    prepared.next_depth.saturating_sub(1),
+                    prepared.remote.clone(),
+                    prepared.parent_allowed_tools.clone(),
+                )
+            }),
+        )
+        .await;
+        let mut next = if prepared.remote.is_none() {
+            let settings = crate::settings::load_settings();
+            match next_res {
+                Ok(cand)
+                    if crate::tools::roles::local_candidate_eval_excluding(
+                        &settings,
+                        &cand.backend_label,
+                        cand.requested_model.as_deref(),
+                        cand.config.account.as_deref(),
+                        &seen_accounts,
+                    )
+                    .tier
+                    .is_usable() =>
+                {
+                    cand
+                }
+                _ => {
+                    let Ok(fallback) = prepare_run_with_allowed(
+                        &prepared.parent_guard,
+                        &prepared.original_args,
+                        prepared.next_depth.saturating_sub(1),
+                        prepared.remote.clone(),
+                        prepared.parent_allowed_tools.clone(),
+                    ) else {
+                        return Err(err);
+                    };
+                    next_exclude = Vec::new();
+                    fallback
+                }
+            }
+        } else {
+            let Ok(cand) = next_res else {
+                return Err(err);
+            };
+            cand
         };
         next.parent_task = prepared.parent_task;
         next.context = prepared.context.clone();
@@ -389,6 +470,7 @@ pub(super) async fn execute_admitted(
             }
             None => next.selection.note = Some(failover_note),
         }
+        retry_exclude = next_exclude;
         prepared = next;
     }
 }
@@ -784,7 +866,7 @@ async fn execute_admitted_once(
     ));
 
     let started = Instant::now();
-    let prompt_fut = session.prompt(&effective_prompt);
+    let prompt_fut = Box::pin(session.prompt(&effective_prompt));
     let prompt_result = match prepared.timeout_ms {
         Some(ms) => tokio::time::timeout(Duration::from_millis(ms), prompt_fut).await,
         None => Ok(prompt_fut.await),

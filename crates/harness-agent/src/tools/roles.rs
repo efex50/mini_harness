@@ -11,8 +11,9 @@ use serde::Serialize;
 
 use crate::accounts::{
     AccountStore, CacheRobinTuning, CandidateQuotaEval, CandidateTier, FamilyHealth,
-    account_health_for_model, agy_quota_group_for_model, evaluate_account_candidate_in_store,
-    family_health, family_health_for_model, quota_bucket_label, validate_name,
+    account_health_for_model, agy_quota_group_for_model,
+    evaluate_account_candidate_in_store_excluding, family_health, family_health_for_model,
+    quota_bucket_label, validate_name,
 };
 use crate::backends::selection::EXTERNAL_CLI_EXAMPLES;
 use crate::backends::{account_family, all_backends, auto_backends, preset_id, role_id};
@@ -337,13 +338,16 @@ pub fn candidate_quota_bucket(backend: &str, model: Option<&str>) -> String {
     }
 }
 
-/// Evaluates binary availability plus live priority tier and `cache_robin` quota score at `now`.
-pub fn candidate_eval_in_store_at(
+/// Evaluates binary availability plus live priority tier and `cache_robin` quota score at `now`,
+/// skipping any account listed in `exclude_accounts`.
+#[allow(clippy::too_many_arguments)]
+pub fn candidate_eval_in_store_excluding_at(
     store: Option<&AccountStore>,
     settings: &HarnessSettings,
     backend: &str,
     model: Option<&str>,
     account: Option<&str>,
+    exclude_accounts: &[String],
     now: u64,
     installed: impl Fn(&str) -> bool,
 ) -> CandidateQuotaEval {
@@ -355,6 +359,8 @@ pub fn candidate_eval_in_store_at(
             score: 0.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: Some(format!("{backend}: not installed")),
         };
     }
@@ -366,6 +372,8 @@ pub fn candidate_eval_in_store_at(
                 score: 0.0,
                 quota_bucket,
                 best_account: None,
+                best_q5h: None,
+                best_q7d: None,
                 reason: Some(format!("{backend}: account pinning is not supported")),
             }
         } else {
@@ -375,6 +383,8 @@ pub fn candidate_eval_in_store_at(
                 score: 1.0,
                 quota_bucket,
                 best_account: None,
+                best_q5h: None,
+                best_q7d: None,
                 reason: None,
             }
         };
@@ -386,11 +396,69 @@ pub fn candidate_eval_in_store_at(
             score: 1.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: None,
         };
     };
     let tuning = CacheRobinTuning::from_settings(&settings.cache_robin);
-    evaluate_account_candidate_in_store(store, family, model, account, now, &tuning)
+    evaluate_account_candidate_in_store_excluding(
+        store,
+        family,
+        model,
+        account,
+        exclude_accounts,
+        now,
+        &tuning,
+    )
+}
+
+/// Evaluates binary availability plus live priority tier and `cache_robin` quota score at `now`.
+pub fn candidate_eval_in_store_at(
+    store: Option<&AccountStore>,
+    settings: &HarnessSettings,
+    backend: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+    now: u64,
+    installed: impl Fn(&str) -> bool,
+) -> CandidateQuotaEval {
+    candidate_eval_in_store_excluding_at(
+        store,
+        settings,
+        backend,
+        model,
+        account,
+        &[],
+        now,
+        installed,
+    )
+}
+
+/// Evaluates binary availability plus live priority tier and `cache_robin` quota score against
+/// `store`, skipping any account listed in `exclude_accounts`.
+pub fn candidate_eval_in_store_excluding(
+    store: Option<&AccountStore>,
+    settings: &HarnessSettings,
+    backend: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+    exclude_accounts: &[String],
+) -> CandidateQuotaEval {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    candidate_eval_in_store_excluding_at(
+        store,
+        settings,
+        backend,
+        model,
+        account,
+        exclude_accounts,
+        now,
+        backend_command_installed,
+    )
 }
 
 /// Evaluates binary availability plus live priority tier and `cache_robin` quota score against `store`.
@@ -401,18 +469,26 @@ pub fn candidate_eval_in_store(
     model: Option<&str>,
     account: Option<&str>,
 ) -> CandidateQuotaEval {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    candidate_eval_in_store_at(
-        store,
+    candidate_eval_in_store_excluding(store, settings, backend, model, account, &[])
+}
+
+/// Evaluates binary availability plus live priority tier and `cache_robin` quota score using the
+/// runtime [`AccountStore`], skipping any account listed in `exclude_accounts`.
+pub fn local_candidate_eval_excluding(
+    settings: &HarnessSettings,
+    backend: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+    exclude_accounts: &[String],
+) -> CandidateQuotaEval {
+    let store = AccountStore::open_for_runtime().ok();
+    candidate_eval_in_store_excluding(
+        store.as_ref(),
         settings,
         backend,
         model,
         account,
-        now,
-        backend_command_installed,
+        exclude_accounts,
     )
 }
 
@@ -424,8 +500,13 @@ pub fn local_candidate_eval(
     model: Option<&str>,
     account: Option<&str>,
 ) -> CandidateQuotaEval {
-    let store = AccountStore::open_default().ok();
-    candidate_eval_in_store(store.as_ref(), settings, backend, model, account)
+    local_candidate_eval_excluding(
+        settings,
+        backend,
+        model,
+        account,
+        &crate::accounts::current_excluded_accounts(),
+    )
 }
 
 /// Converts a binary [`BackendHealth`] probe into a [`CandidateQuotaEval`] (neutral score `1.0`
@@ -443,6 +524,8 @@ pub fn eval_from_backend_health(
             score: 1.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: None,
         },
         BackendHealth::Degraded(reason) => CandidateQuotaEval {
@@ -451,6 +534,8 @@ pub fn eval_from_backend_health(
             score: 0.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: Some(reason),
         },
         BackendHealth::Missing => CandidateQuotaEval {
@@ -459,6 +544,8 @@ pub fn eval_from_backend_health(
             score: 0.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: Some(format!("{backend}: not installed")),
         },
     }
@@ -486,6 +573,10 @@ pub struct RankedRoleCandidate {
     pub score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_q5h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_q7d: Option<f64>,
     pub status: String,
     pub selected: bool,
 }
@@ -579,11 +670,22 @@ where
                 quota_bucket: eval.quota_bucket,
                 score: eval.score,
                 best_account: eval.best_account,
+                best_q5h: eval.best_q5h,
+                best_q7d: eval.best_q7d,
                 status,
                 selected: rank_idx == 0,
             }
         })
         .collect()
+}
+
+fn format_ranked_quota_windows(q5h: Option<f64>, q7d: Option<f64>) -> Option<String> {
+    match (q5h, q7d) {
+        (Some(h), Some(d)) => Some(format!("5h {h:.0}% 7d {d:.0}%")),
+        (Some(h), None) => Some(format!("5h {h:.0}%")),
+        (None, Some(d)) => Some(format!("7d {d:.0}%")),
+        (None, None) => None,
+    }
 }
 
 pub(crate) const fn const_str_eq(a: &str, b: &str) -> bool {
@@ -1279,14 +1381,27 @@ where
                         row.status
                     )
                     .replace(" ;", ";"),
-                    Some(row) => format!(
-                        "ranked `{picked}` ({}, {}, score {:.2}) ahead of `{first}` ({}, score {:.2})",
-                        format_candidate_tier_badge(winner.tier, winner.priority),
-                        winner.quota_bucket,
-                        winner.score,
-                        format_candidate_tier_badge(row.tier, row.priority),
-                        row.score,
-                    ),
+                    Some(row) => {
+                        let mut winner_parts = vec![
+                            format_candidate_tier_badge(winner.tier, winner.priority),
+                            winner.quota_bucket.clone(),
+                        ];
+                        if let Some(acct) = winner.best_account.as_deref() {
+                            winner_parts.push(acct.to_string());
+                        }
+                        if let Some(windows) =
+                            format_ranked_quota_windows(winner.best_q5h, winner.best_q7d)
+                        {
+                            winner_parts.push(windows);
+                        }
+                        winner_parts.push(format!("score {:.2}", winner.score));
+                        format!(
+                            "ranked `{picked}` ({}) ahead of `{first}` ({}, score {:.2})",
+                            winner_parts.join(", "),
+                            format_candidate_tier_badge(row.tier, row.priority),
+                            row.score,
+                        )
+                    }
                     None => format!("candidate `{first}` rerouted to `{picked}`"),
                 })
             } else {
@@ -2671,8 +2786,8 @@ mod tests {
             "coder".into(),
             vec![
                 "agy/gemini-4-hydrogen-xhigh".into(), // #1 in pool, only reserve p200
-                "agy/sonnet-high".into(),             // #2 in pool, primary p100 score 0.76
-                "codex/gpt-6.2-sol-high".into(),      // #3 in pool, primary p100 score 0.95
+                "agy/sonnet-high".into(), // #2 in pool, primary p100 score 0.19 (76% * 0.25)
+                "codex/gpt-6.2-sol-high".into(), // #3 in pool, primary p100 score 0.95
             ],
         );
         let cands = role_candidates_for("coder", &settings).unwrap();
@@ -2691,7 +2806,7 @@ mod tests {
         assert_eq!(ranked[1].tier, CandidateTier::Primary);
         assert_eq!(ranked[1].priority, Some(100));
         assert_eq!(ranked[1].quota_bucket, "agy/claude/gpt");
-        assert!((ranked[1].score - 0.76).abs() < 1e-6, "{:?}", ranked[1]);
+        assert!((ranked[1].score - 0.19).abs() < 1e-6, "{:?}", ranked[1]);
         assert!(!ranked[1].selected);
 
         assert_eq!(ranked[2].candidate, "agy/gemini-4-hydrogen-xhigh");
@@ -2857,25 +2972,54 @@ mod tests {
             vec![
                 "claude/sonnet-high".into(),          // exhausted -> Unavailable
                 "agy/gemini-4-hydrogen-xhigh".into(), // 5% -> Low
-                "agy/sonnet-high".into(),             // 50% -> Primary (score 0.50, pool_idx 2)
-                "codex/gpt-6.2-sol-high".into(),      // 50% -> Primary (score 0.50, pool_idx 3)
+                "agy/sonnet-high".into(), // 50% * 0.25 -> Primary (score 0.125, pool_idx 2)
+                "codex/gpt-6.2-sol-high".into(), // 50% * 1.0 -> Primary (score 0.50, pool_idx 3)
             ],
         );
         let cands = role_candidates_for("coder", &settings).unwrap();
         let ranked = rank_role_candidates(&cands, |b, m, a| {
             candidate_eval_in_store_at(Some(&store), &settings, b, m, a, now, |_| true)
         });
-        // Equal primary score (0.50 vs 0.50) breaks tie deterministically by pool order (idx 2 before idx 3).
-        assert_eq!(ranked[0].candidate, "agy/sonnet-high");
+        // Full-capacity codex (0.50) outranks agy/claude/gpt (0.125) at the same 50%.
+        assert_eq!(ranked[0].candidate, "codex/gpt-6.2-sol-high");
         assert_eq!(ranked[0].tier, CandidateTier::Primary);
-        assert_eq!(ranked[1].candidate, "codex/gpt-6.2-sol-high");
+        assert!((ranked[0].score - 0.50).abs() < 1e-6, "{:?}", ranked[0]);
+        assert_eq!(ranked[1].candidate, "agy/sonnet-high");
         assert_eq!(ranked[1].tier, CandidateTier::Primary);
+        assert!((ranked[1].score - 0.125).abs() < 1e-6, "{:?}", ranked[1]);
         // Low quota drops behind healthy Primary.
         assert_eq!(ranked[2].candidate, "agy/gemini-4-hydrogen-xhigh");
         assert_eq!(ranked[2].tier, CandidateTier::Low);
         // Exhausted drops behind Low.
         assert_eq!(ranked[3].candidate, "claude/sonnet-high");
         assert_eq!(ranked[3].tier, CandidateTier::Unavailable);
+
+        // Equal-capacity healthy candidates (both 50% * 1.0 = 0.50) break ties by pool order.
+        let tie_store = AccountStore::open(dir.path().join("tie_accounts"));
+        for (name, fam) in [
+            ("claude-tie", AccountBackend::Claude),
+            ("codex-tie", AccountBackend::Chatgpt),
+        ] {
+            tie_store.add(name, fam, BTreeSet::new()).unwrap();
+            tie_store.set_enabled(name, true).unwrap();
+            tie_store.set_priority(name, 100).unwrap();
+            seed_quota(&tie_store, name, now, vec![qb("5h", 50.0)]);
+        }
+        let mut tie_settings = HarnessSettings::default();
+        tie_settings.role_candidates.insert(
+            "coder".into(),
+            vec!["claude/sonnet-high".into(), "codex/gpt-6.2-sol-high".into()],
+        );
+        let tie_cands = role_candidates_for("coder", &tie_settings).unwrap();
+        let tie_ranked = rank_role_candidates(&tie_cands, |b, m, a| {
+            candidate_eval_in_store_at(Some(&tie_store), &tie_settings, b, m, a, now, |_| true)
+        });
+        assert_eq!(tie_ranked[0].candidate, "claude/sonnet-high");
+        assert_eq!(tie_ranked[0].tier, CandidateTier::Primary);
+        assert!((tie_ranked[0].score - 0.50).abs() < 1e-6);
+        assert_eq!(tie_ranked[1].candidate, "codex/gpt-6.2-sol-high");
+        assert_eq!(tie_ranked[1].tier, CandidateTier::Primary);
+        assert!((tie_ranked[1].score - 0.50).abs() < 1e-6);
 
         // Report displays dynamic rank, tier, bucket, and computed score.
         let loaded = crate::settings::LoadedRoleCandidates {
@@ -2888,10 +3032,248 @@ mod tests {
         });
         assert!(report.contains("#1 "), "{report}");
         assert!(report.contains("primary p100"), "{report}");
+        assert!(report.contains("chatgpt"), "{report}");
         assert!(report.contains("agy/claude/gpt"), "{report}");
         assert!(report.contains("score 0.50"), "{report}");
         assert!(report.contains("low p100"), "{report}");
         assert!(report.contains("<- selected"), "{report}");
+    }
+
+    #[test]
+    fn capacity_factor_ranks_full_and_sixty_pct_big_group_ahead_of_full_agy_claude_gpt() {
+        use crate::accounts::{AccountBackend, AccountStore, QuotaBucket, seed_quota};
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(dir.path().join("accounts"));
+        for (name, fam) in [
+            ("agy-full", AccountBackend::Agy),
+            ("codex-full", AccountBackend::Chatgpt),
+        ] {
+            store.add(name, fam, BTreeSet::new()).unwrap();
+            store.set_enabled(name, true).unwrap();
+            store.set_priority(name, 100).unwrap();
+        }
+        let now = 1_800_000_000u64;
+        let qb = |label: &str, pct: f64| QuotaBucket {
+            label: label.into(),
+            remaining_pct: Some(pct),
+            resets_at: None,
+            detail: None,
+            disabled: false,
+        };
+        seed_quota(
+            &store,
+            "agy-full",
+            now,
+            vec![qb("Gemini 5h", 100.0), qb("Claude/GPT 5h", 100.0)],
+        );
+        seed_quota(&store, "codex-full", now, vec![qb("5h", 100.0)]);
+
+        let mut settings = HarnessSettings::default();
+        settings.role_candidates.insert(
+            "coder".into(),
+            vec![
+                "agy/sonnet-high".into(),
+                "agy/gemini-4-hydrogen-xhigh".into(),
+                "codex/gpt-6.2-sol-high".into(),
+            ],
+        );
+        let cands = role_candidates_for("coder", &settings).unwrap();
+        let ranked = rank_role_candidates(&cands, |b, m, a| {
+            candidate_eval_in_store_at(Some(&store), &settings, b, m, a, now, |_| true)
+        });
+        assert_eq!(ranked[0].candidate, "agy/gemini-4-hydrogen-xhigh");
+        assert!((ranked[0].score - 1.0).abs() < 1e-6, "{:?}", ranked[0]);
+        assert_eq!(ranked[1].candidate, "codex/gpt-6.2-sol-high");
+        assert!((ranked[1].score - 1.0).abs() < 1e-6, "{:?}", ranked[1]);
+        assert_eq!(ranked[2].candidate, "agy/sonnet-high");
+        assert!((ranked[2].score - 0.25).abs() < 1e-6, "{:?}", ranked[2]);
+
+        seed_quota(
+            &store,
+            "agy-full",
+            now,
+            vec![qb("Gemini 5h", 60.0), qb("Claude/GPT 5h", 100.0)],
+        );
+        let ranked_sixty = rank_role_candidates(&cands, |b, m, a| {
+            candidate_eval_in_store_at(Some(&store), &settings, b, m, a, now, |_| true)
+        });
+        assert_eq!(ranked_sixty[0].candidate, "codex/gpt-6.2-sol-high");
+        assert!((ranked_sixty[0].score - 1.0).abs() < 1e-6);
+        assert_eq!(ranked_sixty[1].candidate, "agy/gemini-4-hydrogen-xhigh");
+        assert!((ranked_sixty[1].score - 0.60).abs() < 1e-6);
+        assert_eq!(ranked_sixty[2].candidate, "agy/sonnet-high");
+        assert!((ranked_sixty[2].score - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zero_pct_group_is_never_picked_when_healthy_candidate_exists_and_agy_windows_are_separate() {
+        use crate::accounts::{AccountBackend, AccountStore, QuotaBucket, seed_quota};
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(dir.path().join("accounts"));
+        for (name, fam) in [
+            ("acct-a", AccountBackend::Agy),
+            ("codex-b", AccountBackend::Chatgpt),
+        ] {
+            store.add(name, fam, BTreeSet::new()).unwrap();
+            store.set_enabled(name, true).unwrap();
+            store.set_priority(name, 100).unwrap();
+        }
+        let now = 1_800_000_000u64;
+        let qb = |label: &str, pct: f64| QuotaBucket {
+            label: label.into(),
+            remaining_pct: Some(pct),
+            resets_at: None,
+            detail: None,
+            disabled: false,
+        };
+        seed_quota(
+            &store,
+            "acct-a",
+            now,
+            vec![
+                qb("Claude/GPT 5h", 0.0),
+                qb("Gemini 5h", 80.0),
+                qb("Gemini 7d", 75.0),
+            ],
+        );
+        seed_quota(&store, "codex-b", now, vec![qb("5h", 50.0)]);
+
+        let mut settings = HarnessSettings::default();
+        settings.role_candidates.insert(
+            "coder".into(),
+            vec![
+                "agy/sonnet-high".into(),
+                "agy/gemini-4-hydrogen-xhigh".into(),
+            ],
+        );
+        let cands = role_candidates_for("coder", &settings).unwrap();
+        let ranked = rank_role_candidates(&cands, |b, m, a| {
+            candidate_eval_in_store_at(Some(&store), &settings, b, m, a, now, |_| true)
+        });
+        assert_eq!(ranked[0].candidate, "agy/gemini-4-hydrogen-xhigh");
+        assert_eq!(ranked[0].tier, CandidateTier::Primary);
+        assert!((ranked[0].score - 0.75).abs() < 1e-6, "{:?}", ranked[0]);
+        assert_eq!(ranked[0].best_account.as_deref(), Some("acct-a"));
+        assert_eq!(ranked[0].best_q5h, Some(80.0));
+        assert_eq!(ranked[0].best_q7d, Some(75.0));
+        assert!(ranked[0].selected);
+
+        assert_eq!(ranked[1].candidate, "agy/sonnet-high");
+        assert_eq!(ranked[1].tier, CandidateTier::Unavailable);
+        assert_eq!(ranked[1].score, 0.0);
+
+        // Verify the `[role] ranked ...` note surfaces group, picked account, and 5h/7d windows.
+        let mut note_settings = HarnessSettings::default();
+        note_settings.role_candidates.insert(
+            "coder".into(),
+            vec![
+                "codex/gpt-6.2-sol-high".into(),
+                "agy/gemini-4-hydrogen-xhigh".into(),
+            ],
+        );
+        let sel = resolve_role_with_eval(
+            Some("coder"),
+            None,
+            None,
+            None,
+            false,
+            &note_settings,
+            |b, m, a| {
+                candidate_eval_in_store_at(Some(&store), &note_settings, b, m, a, now, |_| true)
+            },
+        )
+        .unwrap();
+        assert_eq!(sel.backend.as_deref(), Some("agy"));
+        assert_eq!(sel.model.as_deref(), Some("gemini-4-hydrogen"));
+        let note = sel.note.as_deref().unwrap();
+        assert!(
+            note.contains("agy/gemini")
+                && note.contains("acct-a")
+                && note.contains("5h 80% 7d 75%")
+                && note.contains("score 0.75"),
+            "{note}"
+        );
+
+        // Reversed: Gemini exhausted, Claude/GPT at 100% -> sonnet-high is selected at score 0.25.
+        seed_quota(
+            &store,
+            "acct-a",
+            now,
+            vec![qb("Gemini 5h", 0.0), qb("Claude/GPT 5h", 100.0)],
+        );
+        let reversed = rank_role_candidates(&cands, |b, m, a| {
+            candidate_eval_in_store_at(Some(&store), &settings, b, m, a, now, |_| true)
+        });
+        assert_eq!(reversed[0].candidate, "agy/sonnet-high");
+        assert_eq!(reversed[0].tier, CandidateTier::Primary);
+        assert!((reversed[0].score - 0.25).abs() < 1e-6, "{:?}", reversed[0]);
+        assert_eq!(reversed[0].best_account.as_deref(), Some("acct-a"));
+        assert_eq!(reversed[0].best_q5h, Some(100.0));
+        assert_eq!(reversed[0].best_q7d, None);
+        assert_eq!(reversed[1].candidate, "agy/gemini-4-hydrogen-xhigh");
+        assert_eq!(reversed[1].tier, CandidateTier::Unavailable);
+        assert_eq!(reversed[1].score, 0.0);
+    }
+
+    #[test]
+    fn excluding_exhausted_account_selects_different_healthy_account() {
+        use crate::accounts::{AccountBackend, AccountStore, QuotaBucket, seed_quota};
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(dir.path().join("accounts"));
+        for name in ["acct-a", "acct-b"] {
+            store
+                .add(name, AccountBackend::Agy, BTreeSet::new())
+                .unwrap();
+            store.set_enabled(name, true).unwrap();
+            store.set_priority(name, 100).unwrap();
+        }
+        let now = 1_800_000_000u64;
+        let qb = |label: &str, pct: f64| QuotaBucket {
+            label: label.into(),
+            remaining_pct: Some(pct),
+            resets_at: None,
+            detail: None,
+            disabled: false,
+        };
+        seed_quota(&store, "acct-a", now, vec![qb("Gemini 5h", 100.0)]);
+        seed_quota(&store, "acct-b", now, vec![qb("Gemini 5h", 80.0)]);
+
+        let settings = HarnessSettings::default();
+        let unexcluded = candidate_eval_in_store_excluding_at(
+            Some(&store),
+            &settings,
+            "agy",
+            Some("gemini-4-hydrogen"),
+            None,
+            &[],
+            now,
+            |_| true,
+        );
+        assert_eq!(unexcluded.tier, CandidateTier::Primary);
+        assert_eq!(unexcluded.best_account.as_deref(), Some("acct-a"));
+        assert_eq!(unexcluded.best_q5h, Some(100.0));
+
+        let excluded = vec!["acct-a".to_string()];
+        let eval = candidate_eval_in_store_excluding_at(
+            Some(&store),
+            &settings,
+            "agy",
+            Some("gemini-4-hydrogen"),
+            None,
+            &excluded,
+            now,
+            |_| true,
+        );
+        assert_eq!(eval.tier, CandidateTier::Primary);
+        assert_eq!(eval.best_account.as_deref(), Some("acct-b"));
+        assert_eq!(eval.best_q5h, Some(80.0));
+        assert!((eval.score - 0.80).abs() < 1e-6, "{eval:?}");
     }
 
     #[test]

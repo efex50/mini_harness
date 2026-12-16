@@ -15,7 +15,7 @@ use super::usage::{
     windows_at,
 };
 use super::weight::{
-    CacheRobinSettings, account_weight, build_pool_view, is_reserve, weighted_cap,
+    CacheRobinSettings, account_weight_with_capacity, build_pool_view, is_reserve, weighted_cap,
     weighted_rendezvous_score,
 };
 use super::{Account, AccountBackend, AccountStore, AffinityEntry, STATE_FILE, State, now_secs};
@@ -75,6 +75,23 @@ tokio::task_local! {
     static CURRENT_PARENT_ACCOUNT: Option<String>;
     /// Parent-account routing policy for the active launch (`Auto` when unset).
     static CURRENT_PARENT_ACCOUNT_POLICY: ParentAccountPolicy;
+    /// Account names excluded during an active quota-failover retry (`with_excluded_accounts`).
+    static CURRENT_EXCLUDE_ACCOUNTS: Vec<String>;
+}
+
+/// Runs `fut` with `exclude` accounts skipped by [`super::plan_account_launch`] / [`super::plan_account_launch_with_store`].
+pub async fn with_excluded_accounts<F: std::future::Future>(
+    exclude: Vec<String>,
+    fut: F,
+) -> F::Output {
+    CURRENT_EXCLUDE_ACCOUNTS.scope(exclude, fut).await
+}
+
+/// Excluded accounts from the active task scope (empty when unset).
+pub fn current_excluded_accounts() -> Vec<String> {
+    CURRENT_EXCLUDE_ACCOUNTS
+        .try_with(Clone::clone)
+        .unwrap_or_default()
 }
 
 /// Runs `fut` with `account` visible as the parent account for [`AccountStrategy::CacheRobin`].
@@ -1162,6 +1179,7 @@ fn select_cache_robin(
 
     let gc_changed = gc_affinity(&mut fresh.affinity, store, &live, now, tuning.ttl_secs);
     if tuning.weighted {
+        let capacity = super::quota_capacity_factor(family, model_hint);
         return select_weighted(
             store,
             &candidates,
@@ -1169,6 +1187,7 @@ fn select_cache_robin(
             &key,
             now,
             tuning,
+            capacity,
             quota_scores,
             quota_windows,
             gc_changed,
@@ -1344,6 +1363,7 @@ fn select_weighted(
     key: &str,
     now: u64,
     tuning: CacheRobinTuning,
+    capacity: f64,
     quota_scores: &BTreeMap<String, f64>,
     quota_windows: &BTreeMap<String, QuotaWindows>,
     gc_changed: bool,
@@ -1353,7 +1373,13 @@ fn select_weighted(
     let weights: BTreeMap<String, f64> = candidates
         .iter()
         .map(|a| {
-            let breakdown = account_weight(a.priority, quota_windows.get(&a.name), now, &tuning);
+            let breakdown = account_weight_with_capacity(
+                a.priority,
+                quota_windows.get(&a.name),
+                now,
+                &tuning,
+                capacity,
+            );
             (a.name.clone(), breakdown.weight)
         })
         .collect();

@@ -4841,3 +4841,383 @@ fn agy_dual_quota_groups_isolated_in_exhausted_cooldown_and_labels() {
     assert!(cg_cd > gem_cd);
     assert_eq!(none_cd, gem_cd.min(cg_cd));
 }
+
+// ---- Bug 009 tests ----
+
+#[test]
+fn bug009_capacity_factor_ordering_between_small_and_big_groups() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "agy-1", Agy);
+    enabled(&store, "claude-1", Claude);
+    enabled(&store, "chatgpt-1", Chatgpt);
+
+    seed_quota(
+        &store,
+        "agy-1",
+        NOW,
+        vec![
+            qb("Gemini 5h", Some(100.0)),
+            qb("Gemini 7d", Some(100.0)),
+            qb("Claude/GPT 5h", Some(100.0)),
+            qb("Claude/GPT 7d", Some(100.0)),
+        ],
+    );
+    seed_quota(&store, "claude-1", NOW, claude_buckets(100.0, 100.0));
+    seed_quota(&store, "chatgpt-1", NOW, claude_buckets(100.0, 100.0));
+
+    let tuning = CacheRobinTuning::default();
+    let agy_sonnet =
+        evaluate_account_candidate_in_store(Some(&store), Agy, Some("sonnet"), None, NOW, &tuning);
+    let agy_gemini = evaluate_account_candidate_in_store(
+        Some(&store),
+        Agy,
+        Some("gemini-4-hydrogen"),
+        None,
+        NOW,
+        &tuning,
+    );
+    let claude = evaluate_account_candidate_in_store(
+        Some(&store),
+        Claude,
+        Some("sonnet"),
+        None,
+        NOW,
+        &tuning,
+    );
+    let chatgpt = evaluate_account_candidate_in_store(
+        Some(&store),
+        Chatgpt,
+        Some("gpt-6.2-sol"),
+        None,
+        NOW,
+        &tuning,
+    );
+
+    assert_close(agy_sonnet.score, 0.25);
+    assert_close(agy_gemini.score, 1.0);
+    assert_close(claude.score, 1.0);
+    assert_close(chatgpt.score, 1.0);
+    assert!(agy_sonnet.score < agy_gemini.score);
+    assert!(agy_sonnet.score < claude.score);
+    assert!(agy_sonnet.score < chatgpt.score);
+
+    seed_quota(
+        &store,
+        "agy-1",
+        NOW,
+        vec![
+            qb("Gemini 5h", Some(60.0)),
+            qb("Gemini 7d", Some(100.0)),
+            qb("Claude/GPT 5h", Some(100.0)),
+            qb("Claude/GPT 7d", Some(100.0)),
+        ],
+    );
+
+    let agy_gemini = evaluate_account_candidate_in_store(
+        Some(&store),
+        Agy,
+        Some("gemini-4-hydrogen"),
+        None,
+        NOW,
+        &tuning,
+    );
+    let agy_sonnet =
+        evaluate_account_candidate_in_store(Some(&store), Agy, Some("sonnet"), None, NOW, &tuning);
+
+    assert_close(agy_gemini.score, 0.60);
+    assert_close(agy_sonnet.score, 0.25);
+    assert!(agy_gemini.score > agy_sonnet.score);
+    assert_eq!(agy_gemini.best_account.as_deref(), Some("agy-1"));
+    assert_eq!(agy_gemini.best_q5h, Some(60.0));
+    assert_eq!(agy_gemini.best_q7d, Some(100.0));
+    assert_eq!(agy_sonnet.best_account.as_deref(), Some("agy-1"));
+    assert_eq!(agy_sonnet.best_q5h, Some(100.0));
+    assert_eq!(agy_sonnet.best_q7d, Some(100.0));
+}
+
+#[test]
+fn bug009_zero_pct_account_never_picked_while_healthy_exists_and_agy_groups_isolated() {
+    let (_dir, store) = temp_store();
+    enabled(&store, "exhausted-agy", Agy);
+    enabled(&store, "healthy-agy", Agy);
+
+    seed_quota(
+        &store,
+        "exhausted-agy",
+        NOW,
+        vec![
+            QuotaBucket {
+                label: "Claude/GPT 5h".to_string(),
+                remaining_pct: Some(0.0),
+                resets_at: Some("Resets in 3h27m".to_string()),
+                disabled: false,
+                detail: None,
+            },
+            qb("Gemini 5h", Some(85.0)),
+            qb("Gemini 7d", Some(75.0)),
+        ],
+    );
+    seed_quota(
+        &store,
+        "healthy-agy",
+        NOW,
+        vec![
+            qb("Claude/GPT 5h", Some(97.0)),
+            qb("Claude/GPT 7d", Some(90.0)),
+            qb("Gemini 5h", Some(0.0)),
+        ],
+    );
+
+    let tuning = CacheRobinTuning::default();
+    let check_now = NOW + QUOTA_MAX_AGE_SECS + 60;
+
+    let exhausted_sonnet = exhausted_accounts(&store, check_now, Some("sonnet"));
+    assert!(exhausted_sonnet.contains("exhausted-agy"));
+    assert!(!exhausted_sonnet.contains("healthy-agy"));
+
+    let sonnet_eval = evaluate_account_candidate_in_store(
+        Some(&store),
+        Agy,
+        Some("sonnet"),
+        None,
+        check_now,
+        &tuning,
+    );
+    assert_eq!(sonnet_eval.best_account.as_deref(), Some("healthy-agy"));
+
+    let sonnet_hint = AffinityHint {
+        cwd: None,
+        model: Some("sonnet".to_string()),
+        parent_account: None,
+    };
+    let sonnet_pick = select_at(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&sonnet_hint),
+        check_now,
+        tuning,
+    )
+    .expect("select sonnet")
+    .account
+    .expect("sonnet account")
+    .name;
+    assert_eq!(sonnet_pick, "healthy-agy");
+
+    let gemini_eval = evaluate_account_candidate_in_store(
+        Some(&store),
+        Agy,
+        Some("gemini-4-hydrogen"),
+        None,
+        NOW,
+        &tuning,
+    );
+    assert_eq!(gemini_eval.best_account.as_deref(), Some("exhausted-agy"));
+    assert_eq!(gemini_eval.best_q5h, Some(85.0));
+    assert_eq!(gemini_eval.best_q7d, Some(75.0));
+
+    let gemini_hint = AffinityHint {
+        cwd: None,
+        model: Some("gemini-4-hydrogen".to_string()),
+        parent_account: None,
+    };
+    let gemini_pick = select_at(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&gemini_hint),
+        NOW,
+        tuning,
+    )
+    .expect("select gemini")
+    .account
+    .expect("gemini account")
+    .name;
+    assert_eq!(gemini_pick, "exhausted-agy");
+}
+
+#[tokio::test]
+async fn bug009_session_exhausted_group_and_failover_switch_account() {
+    use super::router::with_excluded_accounts;
+    use super::usage::mark_session_quota_group_exhausted;
+
+    let (dir, store) = temp_store();
+    enabled(&store, "acct-a", Agy);
+    enabled(&store, "acct-b", Agy);
+    let both_90 = vec![
+        qb("Gemini 5h", Some(90.0)),
+        qb("Gemini 7d", Some(90.0)),
+        qb("Claude/GPT 5h", Some(90.0)),
+        qb("Claude/GPT 7d", Some(90.0)),
+    ];
+    seed_quota(&store, "acct-a", NOW, both_90.clone());
+    seed_quota(&store, "acct-b", NOW, both_90);
+
+    mark_session_quota_group_exhausted(&store, "acct-a", Agy, Some("sonnet"), Some(NOW + 1800));
+
+    let exhausted_sonnet = exhausted_accounts(&store, NOW, Some("sonnet"));
+    assert!(exhausted_sonnet.contains("acct-a"));
+    assert!(!exhausted_sonnet.contains("acct-b"));
+    assert!(!exhausted_accounts(&store, NOW, Some("gemini-4-hydrogen")).contains("acct-a"));
+
+    let tuning = CacheRobinTuning::default();
+    let sonnet_eval =
+        evaluate_account_candidate_in_store(Some(&store), Agy, Some("sonnet"), None, NOW, &tuning);
+    assert_eq!(sonnet_eval.best_account.as_deref(), Some("acct-b"));
+
+    let sonnet_hint = AffinityHint {
+        cwd: None,
+        model: Some("sonnet".to_string()),
+        parent_account: None,
+    };
+    let sonnet_pick = select_at(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        CacheRobin,
+        &[],
+        Some(&sonnet_hint),
+        NOW,
+        tuning,
+    )
+    .expect("select sonnet")
+    .account
+    .expect("sonnet account")
+    .name;
+    assert_eq!(sonnet_pick, "acct-b");
+
+    let gemini_hint = AffinityHint {
+        cwd: None,
+        model: Some("gemini-4-hydrogen".to_string()),
+        parent_account: None,
+    };
+    let excluded = vec!["acct-a".to_string()];
+    let gemini_pick = select_at(
+        &store,
+        BackendPreset::Agy,
+        None,
+        None,
+        CacheRobin,
+        &excluded,
+        Some(&gemini_hint),
+        NOW,
+        tuning,
+    )
+    .expect("select gemini excluding acct-a")
+    .account
+    .expect("gemini account")
+    .name;
+    assert_eq!(gemini_pick, "acct-b");
+
+    // Verify `with_excluded_accounts` is honored by `plan_account_launch_with_store`
+    // using Claude (no `bwrap` required in dotfiles mode).
+    enabled(&store, "claude-a", Claude);
+    enabled(&store, "claude-b", Claude);
+    let now = now_secs();
+    seed_quota(&store, "claude-a", now, claude_buckets(90.0, 90.0));
+    seed_quota(&store, "claude-b", now, claude_buckets(90.0, 90.0));
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).expect("mkdir");
+
+    let first_plan = plan_account_launch_with_store(
+        &store,
+        CacheRobin,
+        BackendPreset::Claude,
+        Some("sonnet"),
+        None,
+        None,
+        Some(&proj),
+        None,
+        "claude".to_string(),
+        vec!["acp".to_string()],
+    )
+    .await
+    .expect("initial claude plan");
+    let first_acct = first_plan.account.clone().expect("initial claude account");
+    assert!(
+        first_acct == "claude-a" || first_acct == "claude-b",
+        "{first_acct}"
+    );
+    drop(first_plan);
+
+    let failover_plan = with_excluded_accounts(
+        vec![first_acct.clone()],
+        plan_account_launch_with_store(
+            &store,
+            CacheRobin,
+            BackendPreset::Claude,
+            Some("sonnet"),
+            None,
+            None,
+            Some(&proj),
+            None,
+            "claude".to_string(),
+            vec!["acp".to_string()],
+        ),
+    )
+    .await
+    .expect("failover claude plan");
+    let failover_acct = failover_plan
+        .account
+        .clone()
+        .expect("failover claude account");
+    assert!(
+        failover_acct == "claude-a" || failover_acct == "claude-b",
+        "{failover_acct}"
+    );
+    assert_ne!(failover_acct, first_acct);
+}
+
+#[test]
+fn session_exhausted_entries_expire_and_default_to_ttl() {
+    use super::usage::{
+        SESSION_EXHAUSTED_DEFAULT_TTL_SECS, mark_session_quota_group_exhausted,
+        parse_reset_time_now,
+    };
+
+    let (_dir, store) = temp_store();
+    enabled(&store, "past-acct", Agy);
+    enabled(&store, "boundary-acct", Agy);
+    enabled(&store, "future-acct", Agy);
+    enabled(&store, "ttl-acct", Agy);
+
+    // Past and boundary expiries are ignored (and lazily removed).
+    mark_session_quota_group_exhausted(&store, "past-acct", Agy, Some("sonnet"), Some(NOW - 1));
+    mark_session_quota_group_exhausted(&store, "boundary-acct", Agy, Some("sonnet"), Some(NOW));
+    // Future expiry is treated as exhausted for its quota group until reset.
+    mark_session_quota_group_exhausted(&store, "future-acct", Agy, Some("sonnet"), Some(NOW + 600));
+
+    let at_now = exhausted_accounts(&store, NOW, Some("sonnet"));
+    assert!(!at_now.contains("past-acct"));
+    assert!(!at_now.contains("boundary-acct"));
+    assert!(at_now.contains("future-acct"));
+    assert!(!exhausted_accounts(&store, NOW, Some("gemini-4-hydrogen")).contains("future-acct"));
+
+    // Once past expiry, `future-acct` is no longer exhausted and is lazily evicted.
+    assert!(!exhausted_accounts(&store, NOW + 600, Some("sonnet")).contains("future-acct"));
+    assert!(!exhausted_accounts(&store, NOW, Some("sonnet")).contains("future-acct"));
+
+    // Passing `None` falls back to `SESSION_EXHAUSTED_DEFAULT_TTL_SECS` from now.
+    let before = now_secs();
+    mark_session_quota_group_exhausted(&store, "ttl-acct", Agy, Some("sonnet"), None);
+    let after = now_secs();
+    let active_ttl = before + SESSION_EXHAUSTED_DEFAULT_TTL_SECS - 1;
+    let expired_ttl = after + SESSION_EXHAUSTED_DEFAULT_TTL_SECS;
+    assert!(exhausted_accounts(&store, active_ttl, Some("sonnet")).contains("ttl-acct"));
+    assert!(!exhausted_accounts(&store, expired_ttl, Some("sonnet")).contains("ttl-acct"));
+
+    // `parse_reset_time_now` extracts relative reset durations from provider warnings.
+    let parse_before = now_secs();
+    let parsed = parse_reset_time_now("Resets in 2h.").expect("relative reset time");
+    let parse_after = now_secs();
+    assert!(parsed >= parse_before + 2 * 3600);
+    assert!(parsed <= parse_after + 2 * 3600);
+    assert_eq!(parse_reset_time_now("Quota reached."), None);
+}

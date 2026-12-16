@@ -6,8 +6,9 @@ use clap::ValueEnum;
 use tokio::sync::mpsc;
 
 use harness_agent::accounts::{
-    AccountBackend, AccountStore, AffinityHint, InBandQuotaError, is_quota_error, select_with_hint,
-    validate_name,
+    AccountBackend, AccountStore, AffinityHint, InBandQuotaError, is_quota_error,
+    mark_session_quota_group_exhausted, parse_reset_time_now, select_with_hint, validate_name,
+    with_excluded_accounts,
 };
 use harness_agent::tools::roles::{SubagentRole, split_role_spec};
 
@@ -1051,7 +1052,12 @@ pub async fn run_oneshot_with_quota_failover(
 
     loop {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut session = match switcher.connect_initial_with_events(guard, cfg, tx).await {
+        let mut session = match with_excluded_accounts(
+            seen_accounts.clone(),
+            switcher.connect_initial_with_events(guard, cfg, tx),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(connect_err) => {
                 if attempt > 0
@@ -1100,11 +1106,23 @@ pub async fn run_oneshot_with_quota_failover(
         let warning = in_band.warning.clone();
 
         if !is_remote {
-            if failed_account.is_none() {
+            let Some(ref acct) = failed_account else {
                 return Err(err);
+            };
+            let store = AccountStore::open_for_runtime().ok();
+            if let (Some(store), Some(family)) =
+                (store.as_ref(), AccountBackend::from_preset(cfg.backend))
+            {
+                mark_session_quota_group_exhausted(
+                    store,
+                    acct,
+                    family,
+                    cfg.model.as_deref(),
+                    parse_reset_time_now(&warning),
+                );
             }
-            let has_other = AccountStore::open_for_runtime().ok().is_some_and(|store| {
-                local_has_eligible_account_outside(&store, cfg, &seen_accounts)
+            let has_other = store.as_ref().is_some_and(|store| {
+                local_has_eligible_account_outside(store, cfg, &seen_accounts)
             });
             if !has_other {
                 return Err(err);

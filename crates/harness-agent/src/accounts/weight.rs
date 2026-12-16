@@ -10,13 +10,15 @@
 //! weight = priority_factor * quota_factor * urgency_boost
 //!
 //! priority_factor = 100 / max(priority, 1)
-//! quota_factor    = max(min(known(q5h, q7d)) / 100, QUOTA_FACTOR_FLOOR)   (unknown => 1.0)
+//! quota_factor    = max((min(known(q5h, q7d)) / 100) * capacity_factor, QUOTA_FACTOR_FLOOR)
+//!                   (unknown => max(capacity_factor, QUOTA_FACTOR_FLOOR))
 //! urgency_boost   = 1 + alpha * clamp(ratio - 1, 0, 2)
 //!   hours         = (reset_7d_at - now) / 3600
 //!   required_burn = q7d / max(hours, 1.0)                  (percent of quota per hour)
 //!   ratio         = required_burn / reference_burn         (reference = 100% / reference hours)
 //! ```
 //!
+//! `capacity_factor` comes from the S11 family registry (`QuotaGroupSpec` / `AccountFamilySpec`).
 //! The urgency boost uses the *excess* over an even weekly pace: an account that is on or behind
 //! pace is neutral (`1.0`), so remaining capacity is not counted twice (`quota_factor` already
 //! rewards it). The maximum boost is `1 + 2 * alpha`.
@@ -90,21 +92,31 @@ pub fn priority_factor(priority: i32) -> f64 {
     100.0 / f64::from(priority.max(1))
 }
 
+/// Remaining-quota factor scaled by a family/group `capacity` factor:
+/// `max((min(known(q5h, q7d)) / 100) * capacity, QUOTA_FACTOR_FLOOR)`.
+/// Unknown quota (or no windows) uses `max(capacity, QUOTA_FACTOR_FLOOR)`.
+pub fn quota_factor_with_capacity(windows: Option<&QuotaWindows>, capacity: f64) -> f64 {
+    let cap = if capacity.is_finite() && capacity > 0.0 {
+        capacity
+    } else {
+        1.0
+    };
+    let frac = match windows {
+        Some(w) => [w.q5h, w.q7d]
+            .into_iter()
+            .flatten()
+            .filter(|v| v.is_finite())
+            .reduce(f64::min)
+            .map_or(1.0, |min| min / 100.0),
+        None => 1.0,
+    };
+    (frac * cap).max(QUOTA_FACTOR_FLOOR)
+}
+
 /// Remaining-quota factor: the smaller known window / 100, at least [`QUOTA_FACTOR_FLOOR`].
 /// Unknown quota (or no windows) is neutral `1.0`.
 pub fn quota_factor(windows: Option<&QuotaWindows>) -> f64 {
-    let Some(windows) = windows else {
-        return 1.0;
-    };
-    let known = [windows.q5h, windows.q7d]
-        .into_iter()
-        .flatten()
-        .filter(|v| v.is_finite())
-        .reduce(f64::min);
-    match known {
-        Some(min) => (min / 100.0).max(QUOTA_FACTOR_FLOOR),
-        None => 1.0,
-    }
+    quota_factor_with_capacity(windows, 1.0)
 }
 
 /// Boost for accounts whose 7d quota must burn faster than an even pace to be used before its
@@ -151,19 +163,20 @@ impl WeightBreakdown {
     };
 }
 
-/// Routing weight of one account; always finite and `> 0`. All factors are `1.0` when
-/// `tuning.weighted` is off.
-pub fn account_weight(
+/// Routing weight of one account scaled by a family/group `capacity` factor; always finite and
+/// `> 0`. All factors are `1.0` when `tuning.weighted` is off.
+pub fn account_weight_with_capacity(
     priority: i32,
     windows: Option<&QuotaWindows>,
     now: u64,
     tuning: &CacheRobinTuning,
+    capacity: f64,
 ) -> WeightBreakdown {
     if !tuning.weighted {
         return WeightBreakdown::NEUTRAL;
     }
     let priority_factor = priority_factor(priority);
-    let quota_factor = quota_factor(windows);
+    let quota_factor = quota_factor_with_capacity(windows, capacity);
     let urgency_boost = urgency_boost(windows, now, tuning);
     let product = priority_factor * quota_factor * urgency_boost;
     let weight = if product.is_finite() && product > 0.0 {
@@ -177,6 +190,17 @@ pub fn account_weight(
         urgency_boost,
         weight,
     }
+}
+
+/// Routing weight of one account; always finite and `> 0`. All factors are `1.0` when
+/// `tuning.weighted` is off.
+pub fn account_weight(
+    priority: i32,
+    windows: Option<&QuotaWindows>,
+    now: u64,
+    tuning: &CacheRobinTuning,
+) -> WeightBreakdown {
+    account_weight_with_capacity(priority, windows, now, tuning, 1.0)
 }
 
 /// Reserve accounts only take new bindings when no healthy non-reserve account exists.
@@ -328,6 +352,7 @@ pub fn explain_cache_robin(
     )
     .unwrap_or_default();
     let view = build_pool_view(&candidates, &quota_scores, &tuning);
+    let capacity = super::quota_capacity_factor(family, model_hint);
 
     let mut rows: Vec<AccountWeightRow> = family_accounts
         .iter()
@@ -339,7 +364,13 @@ pub fn explain_cache_robin(
             let in_pool = eligible && is_in(&view.active_pool);
             let reserve = is_reserve(account.priority, &tuning);
             let account_windows = windows.get(name);
-            let breakdown = account_weight(account.priority, account_windows, now, &tuning);
+            let breakdown = account_weight_with_capacity(
+                account.priority,
+                account_windows,
+                now,
+                &tuning,
+                capacity,
+            );
             let hours_to_7d_reset = account_windows
                 .and_then(|w| w.reset_7d_at)
                 .filter(|&reset| reset > now)
@@ -551,6 +582,12 @@ pub struct CandidateQuotaEval {
     pub quota_bucket: String,
     /// Best backing account name in the winning tier, if any.
     pub best_account: Option<String>,
+    /// Cached 5h remaining quota percentage of `best_account` for `quota_bucket`, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_q5h: Option<f64>,
+    /// Cached 7d remaining quota percentage of `best_account` for `quota_bucket`, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_q7d: Option<f64>,
     /// Optional human-readable status detail (e.g. cooldown/exhaustion reason).
     pub reason: Option<String>,
 }
@@ -566,18 +603,42 @@ pub fn quota_bucket_label(family: AccountBackend, model_hint: Option<&str>) -> S
 
 /// Evaluates a candidate's dynamic ranking tier and `cache_robin` quota score against `store`.
 ///
-/// Pure calculation over the registry, `state.json`, and cached `quota.json` (no network or mutation):
-/// - Healthy non-reserve accounts form `CandidateTier::Primary`, ordered strictly by lowest numeric
-///   `priority`, then highest `account_weight(...).weight` within that priority tier.
-/// - Healthy reserve accounts (`priority >= reserve_priority`) form `CandidateTier::Reserve`.
-/// - Usable accounts below `low_quota_pct` form `CandidateTier::Low`.
-/// - Exhausted / cooling / disabled buckets form `CandidateTier::Unavailable`.
-/// - Families with zero registered accounts (when unpinned) return `CandidateTier::Default` (score `1.0`).
+/// Delegates to [`evaluate_account_candidate_in_store_excluding`] with an empty exclusion list.
 pub fn evaluate_account_candidate_in_store(
     store: Option<&AccountStore>,
     family: AccountBackend,
     model_hint: Option<&str>,
     pinned_account: Option<&str>,
+    now: u64,
+    tuning: &CacheRobinTuning,
+) -> CandidateQuotaEval {
+    evaluate_account_candidate_in_store_excluding(
+        store,
+        family,
+        model_hint,
+        pinned_account,
+        &[],
+        now,
+        tuning,
+    )
+}
+
+/// Evaluates a candidate's dynamic ranking tier and `cache_robin` quota score against `store`,
+/// skipping any account listed in `exclude_accounts`.
+///
+/// Pure calculation over the registry, `state.json`, and cached `quota.json` (no network or mutation):
+/// - Healthy non-reserve accounts form `CandidateTier::Primary`, ordered strictly by lowest numeric
+///   `priority`, then highest `account_weight_with_capacity(...).weight` within that priority tier.
+/// - Healthy reserve accounts (`priority >= reserve_priority`) form `CandidateTier::Reserve`.
+/// - Usable accounts below `low_quota_pct` form `CandidateTier::Low`.
+/// - Exhausted / cooling / disabled buckets form `CandidateTier::Unavailable`.
+/// - Families with zero registered accounts (when unpinned) return `CandidateTier::Default` (score `1.0`).
+pub fn evaluate_account_candidate_in_store_excluding(
+    store: Option<&AccountStore>,
+    family: AccountBackend,
+    model_hint: Option<&str>,
+    pinned_account: Option<&str>,
+    exclude_accounts: &[String],
     now: u64,
     tuning: &CacheRobinTuning,
 ) -> CandidateQuotaEval {
@@ -599,6 +660,8 @@ pub fn evaluate_account_candidate_in_store(
             score: 1.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: None,
         };
     };
@@ -609,6 +672,8 @@ pub fn evaluate_account_candidate_in_store(
             score: 1.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: None,
         };
     };
@@ -619,6 +684,8 @@ pub fn evaluate_account_candidate_in_store(
             score: 1.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: None,
         };
     };
@@ -639,6 +706,8 @@ pub fn evaluate_account_candidate_in_store(
                 score: 0.0,
                 quota_bucket,
                 best_account: None,
+                best_q5h: None,
+                best_q7d: None,
                 reason: Some(format!("{label}: disabled")),
             },
             None => CandidateQuotaEval {
@@ -647,6 +716,8 @@ pub fn evaluate_account_candidate_in_store(
                 score: 1.0,
                 quota_bucket,
                 best_account: None,
+                best_q5h: None,
+                best_q7d: None,
                 reason: None,
             },
         };
@@ -655,11 +726,12 @@ pub fn evaluate_account_candidate_in_store(
     let exhausted = exhausted_accounts(store, now, model_hint);
     let quota_scores = fresh_quota_scores_for_model(store, now, model_hint);
     let windows = cached_quota_windows_for_model(store, now, model_hint);
+    let capacity = super::quota_capacity_factor(family, model_hint);
 
     let active_not_cooling: Vec<&Account> = family_accounts
         .iter()
         .copied()
-        .filter(|a| is_account_usable_for_model(a, &state, now, &[], model_hint))
+        .filter(|a| is_account_usable_for_model(a, &state, now, exclude_accounts, model_hint))
         .collect();
     let usable: Vec<&Account> = active_not_cooling
         .iter()
@@ -668,6 +740,9 @@ pub fn evaluate_account_candidate_in_store(
         .collect();
 
     if usable.is_empty() {
+        let excluded_any = family_accounts
+            .iter()
+            .any(|a| a.enabled && exclude_accounts.contains(&a.name));
         let reason = if !active_not_cooling.is_empty() {
             format!("{label}: quota exhausted{model_suffix}")
         } else if let Some(reset) = family_accounts
@@ -678,6 +753,8 @@ pub fn evaluate_account_candidate_in_store(
         {
             let reset_in_secs = reset.saturating_sub(now);
             format!("{label}: cooling down{model_suffix} (reset in {reset_in_secs}s)")
+        } else if excluded_any {
+            format!("{label}: quota exhausted{model_suffix}")
         } else {
             format!("{label}: disabled")
         };
@@ -687,6 +764,8 @@ pub fn evaluate_account_candidate_in_store(
             score: 0.0,
             quota_bucket,
             best_account: None,
+            best_q5h: None,
+            best_q7d: None,
             reason: Some(reason),
         };
     }
@@ -703,7 +782,14 @@ pub fn evaluate_account_candidate_in_store(
             .copied()
             .filter(|a| a.priority == best_priority)
         {
-            let w = account_weight(acct.priority, windows.get(&acct.name), now, tuning).weight;
+            let w = account_weight_with_capacity(
+                acct.priority,
+                windows.get(&acct.name),
+                now,
+                tuning,
+                capacity,
+            )
+            .weight;
             match best {
                 None => best = Some((w, acct.name.as_str())),
                 Some((bw, bn)) => {
@@ -727,12 +813,17 @@ pub fn evaluate_account_candidate_in_store(
         .collect();
     if !healthy_nonreserve.is_empty() {
         let (priority, score, best_account) = pick_best_in_group(&healthy_nonreserve);
+        let best_windows = windows.get(&best_account);
+        let best_q5h = best_windows.and_then(|w| w.q5h);
+        let best_q7d = best_windows.and_then(|w| w.q7d);
         return CandidateQuotaEval {
             tier: CandidateTier::Primary,
             priority: Some(priority),
             score,
             quota_bucket,
             best_account: Some(best_account),
+            best_q5h,
+            best_q7d,
             reason: None,
         };
     }
@@ -747,23 +838,33 @@ pub fn evaluate_account_candidate_in_store(
         .collect();
     if !healthy_reserve.is_empty() {
         let (priority, score, best_account) = pick_best_in_group(&healthy_reserve);
+        let best_windows = windows.get(&best_account);
+        let best_q5h = best_windows.and_then(|w| w.q5h);
+        let best_q7d = best_windows.and_then(|w| w.q7d);
         return CandidateQuotaEval {
             tier: CandidateTier::Reserve,
             priority: Some(priority),
             score,
             quota_bucket,
             best_account: Some(best_account),
+            best_q5h,
+            best_q7d,
             reason: None,
         };
     }
 
     let (priority, score, best_account) = pick_best_in_group(&usable);
+    let best_windows = windows.get(&best_account);
+    let best_q5h = best_windows.and_then(|w| w.q5h);
+    let best_q7d = best_windows.and_then(|w| w.q7d);
     CandidateQuotaEval {
         tier: CandidateTier::Low,
         priority: Some(priority),
         score,
         quota_bucket,
         best_account: Some(best_account),
+        best_q5h,
+        best_q7d,
         reason: Some(format!("{label}: low quota{model_suffix}")),
     }
 }
@@ -805,6 +906,41 @@ mod weight_math_tests {
             reset_7d_at: None,
         };
         assert_eq!(quota_factor(Some(&empty)), QUOTA_FACTOR_FLOOR);
+    }
+
+    #[test]
+    fn capacity_factor_scales_quota_factor_and_preserves_floor() {
+        let full = QuotaWindows {
+            q5h: Some(100.0),
+            q7d: Some(100.0),
+            reset_7d_at: None,
+        };
+        let sixty = QuotaWindows {
+            q5h: Some(60.0),
+            q7d: Some(100.0),
+            reset_7d_at: None,
+        };
+        let empty = QuotaWindows {
+            q5h: Some(0.0),
+            q7d: Some(100.0),
+            reset_7d_at: None,
+        };
+        assert_eq!(quota_factor_with_capacity(Some(&full), 0.25), 0.25);
+        assert_eq!(quota_factor_with_capacity(Some(&full), 1.0), 1.0);
+        assert!(
+            quota_factor_with_capacity(Some(&full), 0.25)
+                < quota_factor_with_capacity(Some(&full), 1.0)
+        );
+        assert_eq!(quota_factor_with_capacity(Some(&sixty), 1.0), 0.60);
+        assert!(
+            quota_factor_with_capacity(Some(&sixty), 1.0)
+                > quota_factor_with_capacity(Some(&full), 0.25)
+        );
+        assert_eq!(
+            quota_factor_with_capacity(Some(&empty), 0.25),
+            QUOTA_FACTOR_FLOOR
+        );
+        assert_eq!(quota_factor_with_capacity(None, 0.25), 0.25);
     }
 
     #[test]

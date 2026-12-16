@@ -27,6 +27,7 @@ const SPEC: AccountFamilySpec = AccountFamilySpec {
     quota_max_age: Duration::from_secs(120),
     quota_groups: &[],
     in_band_quota_warnings: false,
+    capacity_factor: 1.0,
 };
 
 pub(in crate::accounts) struct ClaudeFamily;

@@ -208,13 +208,14 @@ pub async fn plan_account_launch_with_store(
         model: model.map(str::to_string),
         parent_account: parent_account.map(str::to_string),
     };
+    let exclude = super::current_excluded_accounts();
     let selection = select_with_hint(
         store,
         backend,
         pinned,
         resume_session,
         strategy,
-        &[],
+        &exclude,
         Some(&hint),
     )?;
     let account = selection.account.as_ref().map(|a| a.name.clone());

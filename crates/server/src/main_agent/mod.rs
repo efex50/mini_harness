@@ -2820,6 +2820,8 @@ mod tests {
                             score: 0.50,
                             quota_bucket: "agy/gemini".into(),
                             best_account: Some("efe-gemini".into()),
+                            best_q5h: None,
+                            best_q7d: None,
                             reason: None,
                         }
                     } else {
@@ -2829,6 +2831,8 @@ mod tests {
                             score: 0.85,
                             quota_bucket: "claude".into(),
                             best_account: Some("claude-primary".into()),
+                            best_q5h: None,
+                            best_q7d: None,
                             reason: None,
                         }
                     }

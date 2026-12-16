@@ -18,11 +18,17 @@ const QUOTA_GROUPS: &[QuotaGroupSpec] = &[
         id: "gemini",
         display_title: "agy / gemini",
         sample_model: "gemini-4-hydrogen",
+        capacity_factor: 1.0,
     },
     QuotaGroupSpec {
         id: "claude/gpt",
         display_title: "agy / claude/gpt",
         sample_model: "sonnet",
+        // AGY's third-party Claude/GPT 5h window has a small absolute capacity
+        // compared to Gemini / native Claude / ChatGPT; 0.25 ranks a full
+        // `agy/claude/gpt` bucket below big groups with >25% remaining while
+        // keeping it usable as overflow.
+        capacity_factor: 0.25,
     },
 ];
 
@@ -45,6 +51,7 @@ const SPEC: AccountFamilySpec = AccountFamilySpec {
     quota_max_age: Duration::from_secs(300),
     quota_groups: QUOTA_GROUPS,
     in_band_quota_warnings: true,
+    capacity_factor: 1.0,
 };
 
 pub(in crate::accounts) struct AgyFamily;

@@ -1987,10 +1987,20 @@ impl AcpSession {
             && let Some(warning) = accounts::in_band_quota_warning_text(&assistant_text)
         {
             if !is_remote
-                && let (Some(name), Ok(store)) = (account.as_deref(), AccountStore::open_default())
+                && let (Some(name), Ok(store)) =
+                    (account.as_deref(), AccountStore::open_for_runtime())
             {
                 let active_model = self.models.read().await.current_model.clone();
                 accounts::note_failure_for_model(&store, name, active_model.as_deref(), warning);
+                if let Some(family) = accounts::AccountBackend::from_preset(self.backend) {
+                    accounts::mark_session_quota_group_exhausted(
+                        &store,
+                        name,
+                        family,
+                        active_model.as_deref(),
+                        accounts::parse_reset_time_now(warning),
+                    );
+                }
             }
             let status_msg = match (is_remote, account.as_deref()) {
                 (true, Some(name)) => {

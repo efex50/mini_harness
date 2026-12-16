@@ -198,12 +198,22 @@ pub fn in_band_quota_warning_text(answer: &str) -> Option<&str> {
 /// Remaining-quota percentage below which an account counts as exhausted.
 pub(super) const EXHAUSTED_PCT: f64 = 1.0;
 
+/// Parses a bucket's `resets_at` string as either an ISO-8601 timestamp or a relative duration
+/// anchored at `fetched_at`.
+fn bucket_reset_ts(resets_at: Option<&str>, fetched_at: u64) -> Option<u64> {
+    let raw = resets_at?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    iso_at(raw.as_bytes()).or_else(|| parse_reset_time(raw, fetched_at))
+}
+
 /// True when any relevant bucket in `buckets` is currently exhausted at `now`.
 ///
-/// A bucket with an explicit parseable `resets_at` timestamp stays exhausted until `reset_ts`
-/// even if the snapshot itself is older than [`QUOTA_MAX_AGE_SECS`], and stops counting as
-/// exhausted once `now >= reset_ts`. Without a parseable `resets_at`, the bucket only counts
-/// while the snapshot is within [`QUOTA_MAX_AGE_SECS`].
+/// A bucket with a parseable `resets_at` timestamp (ISO-8601 or relative to `fetched_at`) stays
+/// exhausted until `reset_ts` even if the snapshot itself is older than [`QUOTA_MAX_AGE_SECS`],
+/// and stops counting as exhausted once `now >= reset_ts`. Without a parseable `resets_at`, the
+/// bucket only counts while the snapshot is within [`QUOTA_MAX_AGE_SECS`].
 fn bucket_group_exhausted_at(
     buckets: &[QuotaBucket],
     model_hint: Option<&str>,
@@ -220,15 +230,67 @@ fn bucket_group_exhausted_at(
             if val >= EXHAUSTED_PCT {
                 return false;
             }
-            match b
-                .resets_at
-                .as_deref()
-                .and_then(|s| iso_at(s.trim().as_bytes()))
-            {
+            match bucket_reset_ts(b.resets_at.as_deref(), fetched_at) {
                 Some(reset_ts) => reset_ts > now,
                 None => snapshot_fresh,
             }
         })
+}
+
+/// Fallback TTL (seconds) for an in-memory session quota-group exhaustion mark when no provider
+/// reset timestamp is known.
+pub const SESSION_EXHAUSTED_DEFAULT_TTL_SECS: u64 = 30 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionExhaustedKey {
+    store_root: PathBuf,
+    account: String,
+    family: AccountBackend,
+    quota_group: Option<&'static str>,
+}
+
+fn session_exhausted() -> &'static Mutex<HashMap<SessionExhaustedKey, u64>> {
+    static MAP: OnceLock<Mutex<HashMap<SessionExhaustedKey, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Parses an optional reset timestamp from a provider quota message relative to the current wall
+/// clock, capped at [`MAX_COOLDOWN_SECS`].
+pub fn parse_reset_time_now(detail: &str) -> Option<u64> {
+    let now = now_secs();
+    parse_reset_time(detail, now).map(|ts| ts.min(now.saturating_add(MAX_COOLDOWN_SECS)))
+}
+
+/// Marks the quota group for `(account, family, model_hint)` exhausted in memory (scoped to
+/// `store.root()`) until `expires_at` (unix seconds), or for
+/// [`SESSION_EXHAUSTED_DEFAULT_TTL_SECS`] from now when `expires_at` is `None`.
+pub fn mark_session_quota_group_exhausted(
+    store: &AccountStore,
+    account: &str,
+    family: AccountBackend,
+    model_hint: Option<&str>,
+    expires_at: Option<u64>,
+) {
+    let name = account.trim();
+    if name.is_empty() {
+        return;
+    }
+    let until = match expires_at {
+        Some(ts) => ts,
+        None => now_secs().saturating_add(SESSION_EXHAUSTED_DEFAULT_TTL_SECS),
+    };
+    let quota_group = super::family_for(family).quota_group_for_model(model_hint);
+    let key = SessionExhaustedKey {
+        store_root: store.root().to_path_buf(),
+        account: name.to_string(),
+        family,
+        quota_group,
+    };
+    let mut entries = lock_or_recover(session_exhausted(), "session-exhausted");
+    entries
+        .entry(key)
+        .and_modify(|cur| *cur = (*cur).max(until))
+        .or_insert(until);
 }
 
 /// Accounts whose cached quota snapshot says they are currently out of quota.
@@ -241,7 +303,7 @@ pub(super) fn exhausted_accounts(
     now: u64,
     model_hint: Option<&str>,
 ) -> BTreeSet<String> {
-    load_quota_snapshots(store)
+    let mut out: BTreeSet<String> = load_quota_snapshots(store)
         .into_iter()
         .filter_map(|(name, snap)| {
             let is_exhausted = match model_hint {
@@ -262,7 +324,25 @@ pub(super) fn exhausted_accounts(
             };
             is_exhausted.then_some(name)
         })
-        .collect()
+        .collect();
+    let root = store.root();
+    let mut entries = lock_or_recover(session_exhausted(), "session-exhausted");
+    entries.retain(|entry, expires_at| entry.store_root != root || *expires_at > now);
+    for entry in entries.keys() {
+        if entry.store_root != root {
+            continue;
+        }
+        let matches = match model_hint {
+            Some(m) => {
+                super::family_for(entry.family).quota_group_for_model(Some(m)) == entry.quota_group
+            }
+            None => true,
+        };
+        if matches {
+            out.insert(entry.account.clone());
+        }
+    }
+    out
 }
 
 /// Absolute unix time at which a rate-limited account may be used again, when the message says.

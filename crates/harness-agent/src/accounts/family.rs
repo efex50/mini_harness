@@ -74,15 +74,18 @@ pub enum LoginMode {
 }
 
 /// Declarative metadata for one independent per-model-group quota bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuotaGroupSpec {
     pub id: &'static str,
     pub display_title: &'static str,
     pub sample_model: &'static str,
+    /// Relative capacity multiplier vs a standard full-sized quota group (`1.0`).
+    /// Small absolute-capacity buckets (e.g. `agy/claude/gpt`) declare a value `< 1.0`.
+    pub capacity_factor: f64,
 }
 
 /// Pure static descriptor for one account family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AccountFamilySpec {
     pub id: &'static str,
     pub cli_program: &'static str,
@@ -99,6 +102,8 @@ pub struct AccountFamilySpec {
     pub quota_groups: &'static [QuotaGroupSpec],
     /// Whether successful ACP turns may carry `⚠` in-band quota warnings.
     pub in_band_quota_warnings: bool,
+    /// Relative capacity multiplier for single-bucket families (or fallback when no group matches).
+    pub capacity_factor: f64,
 }
 
 /// Result of fetching live quota buckets for an account.
@@ -199,6 +204,18 @@ pub fn all_named_env_remove() -> &'static [&'static str] {
             keys
         })
         .as_slice()
+}
+
+/// Relative capacity multiplier for `(family, model_hint)` from the S11 family registry.
+pub fn quota_capacity_factor(family: AccountBackend, model_hint: Option<&str>) -> f64 {
+    let fam = family_for(family);
+    let spec = fam.spec();
+    if let Some(group_id) = fam.quota_group_for_model(model_hint)
+        && let Some(group) = spec.quota_groups.iter().find(|g| g.id == group_id)
+    {
+        return group.capacity_factor;
+    }
+    spec.capacity_factor
 }
 
 impl AccountBackend {
@@ -349,5 +366,47 @@ mod tests {
             "all_named_env_remove contains duplicates"
         );
         assert_eq!(union, super::super::isolation::NAMED_ENV_REMOVE);
+    }
+
+    #[test]
+    fn family_specs_declare_positive_finite_capacity_factors() {
+        for family in all_families() {
+            let spec = family.spec();
+            assert!(
+                spec.capacity_factor.is_finite() && spec.capacity_factor > 0.0,
+                "{}: capacity_factor must be finite and > 0.0, got {}",
+                spec.id,
+                spec.capacity_factor
+            );
+            for group in spec.quota_groups {
+                assert!(
+                    group.capacity_factor.is_finite() && group.capacity_factor > 0.0,
+                    "{}/{}: capacity_factor must be finite and > 0.0, got {}",
+                    spec.id,
+                    group.id,
+                    group.capacity_factor
+                );
+            }
+        }
+        assert!(
+            quota_capacity_factor(AccountBackend::Agy, Some("sonnet"))
+                < quota_capacity_factor(AccountBackend::Agy, Some("gemini-4-hydrogen"))
+        );
+        assert_eq!(
+            quota_capacity_factor(AccountBackend::Agy, Some("gemini-4-hydrogen")),
+            1.0
+        );
+        assert_eq!(
+            quota_capacity_factor(AccountBackend::Claude, Some("sonnet")),
+            1.0
+        );
+        assert_eq!(
+            quota_capacity_factor(AccountBackend::Chatgpt, Some("gpt-6.2-sol")),
+            1.0
+        );
+        assert_eq!(
+            quota_capacity_factor(AccountBackend::Agy, Some("sonnet")),
+            0.25
+        );
     }
 }
