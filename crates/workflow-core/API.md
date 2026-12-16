@@ -1,4 +1,4 @@
-<!-- synced_at: 62a333d -->
+<!-- synced_at: e13b42b -->
 # workflow-core — API
 
 Public contract, verified from `crates/workflow-core/src`. Everything is re-exported at the crate
