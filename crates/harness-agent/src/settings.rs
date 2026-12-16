@@ -1,10 +1,13 @@
-use crate::backends::codex::{CODEX_DEFAULT_EFFORT, CODEX_DEFAULT_MODEL};
+use crate::backends::preferences::{advisor_default, role_default};
+use crate::backends::selection::{cap_id, cap_ids, settings_role_id};
+use crate::backends::{account_family, find_backend, primary_backends};
 use crate::config::{BackendPreset, parse_backend_name};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
@@ -256,7 +259,7 @@ pub fn parse_target_spec(
     if backend == BackendPreset::Custom {
         anyhow::bail!("name the custom backend: `custom:<name>/<model>`");
     }
-    if account.is_some() && crate::accounts::AccountBackend::from_preset(backend).is_none() {
+    if account.is_some() && account_family(backend).is_none() {
         anyhow::bail!("accounts are not supported for backend `{backend}`: `{spec}`");
     }
     Ok(TargetSpec {
@@ -284,23 +287,22 @@ pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "advisor", "r
 pub const CONFIGURABLE_ROLE_CANDIDATES: &[&str] =
     &["main", "coder", "designer", "fast", "advisor", "research"];
 /// Backends that role tables are keyed by.
-pub const ROLE_BACKENDS: &[&str] = &["agy", "claude", "opencode", "codex"];
+pub static ROLE_BACKENDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    primary_backends()
+        .into_iter()
+        .map(|provider| provider.id())
+        .collect()
+});
 pub const DEFAULT_SUBAGENT_SESSION_TTL_SECS: u64 = 300;
 pub const DEFAULT_SUBAGENT_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const DEFAULT_SUBAGENT_MAX_POOL_SIZE: usize = 8;
 pub const DEFAULT_SUBAGENT_MAX_SESSIONS_SERVED: u32 = 32;
 /// Backends that can be given a per-process session cap.
-pub const SESSION_CAP_BACKENDS: &[&str] = &["claude", "opencode", "agy", "custom", "codex"];
+pub static SESSION_CAP_BACKENDS: LazyLock<Vec<&'static str>> = LazyLock::new(cap_ids);
 
 /// Normalizes backend aliases to the keys of `subagent_session_caps`.
 pub fn session_cap_backend(backend: &str) -> &'static str {
-    match backend.trim().to_ascii_lowercase().as_str() {
-        "claude" | "claude-acp" | "claude-adapter" | "claude-agent-acp" => "claude",
-        "opencode" => "opencode",
-        "codex" | "codex-acp" => "codex",
-        "agy" | "gemini" | "gemini-acp" => "agy",
-        _ => "custom",
-    }
+    cap_id(backend)
 }
 /// Default char budget of the replay context used when resuming a session without
 /// native `session/load` (D2).
@@ -312,56 +314,22 @@ pub const DEFAULT_REPLAY_SUBAGENT_CHARS: usize = 12_000;
 pub const REPLAY_CHARS_PER_TOKEN: usize = 4;
 
 pub fn advisor_defaults(backend: BackendPreset) -> (Option<String>, Option<String>) {
-    match backend {
-        BackendPreset::Claude | BackendPreset::ClaudeAdapter => (Some("opus".into()), None),
-        BackendPreset::Agy | BackendPreset::Gemini => (Some("gemini-4-neon".into()), None),
-        BackendPreset::Codex => (
-            Some(CODEX_DEFAULT_MODEL.into()),
-            Some(CODEX_DEFAULT_EFFORT.into()),
-        ),
-        BackendPreset::OpenCode | BackendPreset::Custom => (None, None),
-    }
+    let (model, reasoning) = advisor_default(backend);
+    (model.map(str::to_owned), reasoning.map(str::to_owned))
 }
 
 /// Built-in role defaults for the primary backends.
 pub fn default_role_model(role: &str, backend: &str) -> Option<RoleModel> {
-    let (model, reasoning) = match (role, backend) {
-        ("main", "agy") => ("gemini-4-neon", "high"),
-        ("main", "claude") => ("sonnet", "high"),
-        ("main", "codex") => (CODEX_DEFAULT_MODEL, CODEX_DEFAULT_EFFORT),
-        ("main", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "high"),
-        ("fast", "codex") => ("gpt-6-luna", "medium"),
-        // Sol for bulk coding; Astra stays the designer/advisor model.
-        ("coder", "codex") => ("gpt-6.2-sol", "high"),
-        ("designer", "codex") => (CODEX_DEFAULT_MODEL, "high"),
-        ("research", "codex") => (CODEX_DEFAULT_MODEL, "medium"),
-        ("coder", "agy") => ("gemini-4-hydrogen", "xhigh"),
-        ("coder", "claude") => ("sonnet", "high"),
-        ("coder", "opencode") => ("opencode/big-pickle", "high"),
-        ("designer", "agy") => ("gemini-4-neon", "high"),
-        ("designer", "claude") => ("opus", "high"),
-        ("designer", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "high"),
-        ("advisor", "agy") => ("gemini-4-neon", "high"),
-        ("advisor", "claude") => ("opus", "high"),
-        ("advisor", "codex") => (CODEX_DEFAULT_MODEL, "high"),
-        ("advisor", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "high"),
-        ("fast", "agy") => ("gemini-4-hydrogen", "low"),
-        ("fast", "claude") => ("haiku", "medium"),
-        ("fast", "opencode") => ("opencode/deepseek-v4.1-flash-free", "medium"),
-        // Vision capable: research reads browser screenshots.
-        ("research", "agy") => ("gemini-4-hydrogen", "medium"),
-        ("research", "claude") => ("sonnet", "medium"),
-        ("research", "opencode") => ("opencode/nemotron-3.5-super-vl-free", "medium"),
-        _ => return None,
-    };
+    let provider = find_backend(backend).filter(|provider| provider.id() == backend)?;
+    let (model, reasoning) = role_default(role, provider.preset())?;
     Some(RoleModel {
-        model: model.to_string(),
-        reasoning: Some(reasoning.to_string()),
+        model: model.to_owned(),
+        reasoning: Some(reasoning.to_owned()),
     })
 }
 
 impl HarnessSettings {
-    /// Resolves `role` on `backend` (`agy`|`claude`|`opencode`|`codex`): settings override, then built-in default.
+    /// Resolves a role model from settings, falling back to the built-in primary backend default.
     pub fn role_model(&self, role: &str, backend: &str) -> Option<RoleModel> {
         self.subagent_roles
             .get(role)
@@ -402,10 +370,12 @@ impl HarnessSettings {
         self.subagent_session_caps
             .get(key)
             .copied()
-            .unwrap_or(match key {
-                "claude" | "opencode" | "agy" => 5,
-                _ => 1,
-            })
+            .unwrap_or_else(
+                || match find_backend(key).map(|provider| provider.preset()) {
+                    Some(preset) if preset != BackendPreset::Codex => 5,
+                    _ => 1,
+                },
+            )
             .max(1)
     }
 
@@ -478,7 +448,7 @@ pub fn format_roles_setting_with_loaded(
         if let Some(cands) = loaded.for_role(role) {
             lines.push(format!("{role} candidates = [{}]", cands.join(", ")));
         }
-        for backend in ROLE_BACKENDS {
+        for backend in ROLE_BACKENDS.iter() {
             let Some(rm) = settings.role_model(role, backend) else {
                 continue;
             };
@@ -512,14 +482,27 @@ fn parse_toggle(raw: &str) -> Result<bool> {
 /// `/role <role> list`, `/role <role> add <backend[/model[-level]]> [--at N]`,
 /// `/role <role> remove <N|entry>`, `/role <role> move <N> <M>`, `/role <role> clear`.
 pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: /role <main|coder|designer|fast|advisor|research> <agy|claude|opencode|codex> <model|default> [reasoning] | <list|add <entry> [--at N]|remove <N|entry>|move <N> <M>|clear>";
+    let usage = || {
+        format!(
+            concat!(
+                "Usage: /role <{}> <{}> <model|default> [reasoning] | ",
+                "<list|add <entry> [--at N]|remove <N|entry>|move <N> <M>|clear>"
+            ),
+            CONFIGURABLE_ROLE_CANDIDATES.join("|"),
+            ROLE_BACKENDS.join("|")
+        )
+    };
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.len() < 2 {
-        anyhow::bail!(USAGE);
+        anyhow::bail!("{}", usage());
     }
     let role = parts[0].to_ascii_lowercase();
     if !is_configurable_role_candidate(&role) {
-        anyhow::bail!("unknown or non-configurable role `{}`. {USAGE}", parts[0]);
+        anyhow::bail!(
+            "unknown or non-configurable role `{}`. {}",
+            parts[0],
+            usage()
+        );
     }
     match parts[1].to_ascii_lowercase().as_str() {
         "list" => {
@@ -624,17 +607,16 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
         _ => {}
     }
     if parts.len() < 3 || parts.len() > 4 {
-        anyhow::bail!(USAGE);
+        anyhow::bail!("{}", usage());
     }
-    let backend = match parts[1].to_ascii_lowercase().as_str() {
-        "agy" | "gemini" | "gemini-acp" => "agy",
-        "claude" | "claude-adapter" | "claude-agent-acp" => "claude",
-        "opencode" | "opencode-acp" => "opencode",
-        "codex" | "codex-acp" => "codex",
-        other => {
-            anyhow::bail!("unknown backend `{other}` (expected agy|claude|opencode|codex). {USAGE}")
-        }
-    };
+    let backend = settings_role_id(parts[1]).with_context(|| {
+        format!(
+            "unknown backend `{}` (expected {}). {}",
+            parts[1].to_ascii_lowercase(),
+            ROLE_BACKENDS.join("|"),
+            usage()
+        )
+    })?;
     let model = parts[2];
     if matches!(
         model.to_ascii_lowercase().as_str(),
@@ -674,10 +656,20 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
 /// Applies `/settings subagent <key> <value>`; keys: default-backend, session-ttl,
 /// stagger, root-cwd, max-timeout.
 pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Result<String> {
-    const USAGE: &str = "Usage: subagent <default-backend agy|claude|opencode|codex|auto|default | session-ttl <secs> | idle-ttl <secs> | max-pool <n> | max-sessions <n> | cap-claude|cap-opencode|cap-agy|cap-custom|cap-codex <n> | primer on|off | stagger on|off | root-cwd on|off | max-timeout <ms>>";
+    let usage = || {
+        format!(
+            concat!(
+                "Usage: subagent <default-backend {}|auto|default | session-ttl <secs> | ",
+                "idle-ttl <secs> | max-pool <n> | max-sessions <n> | cap-{} <n> | ",
+                "primer on|off | stagger on|off | root-cwd on|off | max-timeout <ms>>"
+            ),
+            ROLE_BACKENDS.join("|"),
+            SESSION_CAP_BACKENDS.join("|cap-")
+        )
+    };
     let mut it = args.split_whitespace();
     let (Some(key), Some(val)) = (it.next(), it.next()) else {
-        anyhow::bail!(USAGE);
+        anyhow::bail!("{}", usage());
     };
     let is_default = matches!(
         val.to_ascii_lowercase().as_str(),
@@ -690,18 +682,14 @@ pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Res
             } else if val.eq_ignore_ascii_case("auto") {
                 settings.subagent_default_backend = Some("auto".to_string());
             } else {
-                let b = match val.to_ascii_lowercase().as_str() {
-                    "agy" | "gemini" | "gemini-acp" => "agy",
-                    "claude" | "claude-adapter" | "claude-agent-acp" => "claude",
-                    "opencode" | "opencode-acp" => "opencode",
-                    "codex" | "codex-acp" => "codex",
-                    other => {
-                        anyhow::bail!(
-                            "unknown backend `{other}` (expected agy|claude|opencode|codex|auto)"
-                        )
-                    }
-                };
-                settings.subagent_default_backend = Some(b.to_string());
+                let backend = settings_role_id(val).with_context(|| {
+                    format!(
+                        "unknown backend `{}` (expected {}|auto)",
+                        val.to_ascii_lowercase(),
+                        ROLE_BACKENDS.join("|")
+                    )
+                })?;
+                settings.subagent_default_backend = Some(backend.to_owned());
             }
         }
         "session-ttl" => {
@@ -772,7 +760,7 @@ pub fn apply_subagent_setting(settings: &mut HarnessSettings, args: &str) -> Res
                 Some(val.parse().context("max-timeout expects milliseconds")?)
             };
         }
-        _ => anyhow::bail!(USAGE),
+        _ => anyhow::bail!("{}", usage()),
     }
     Ok(format!("subagent {key} = {val}"))
 }
@@ -1068,11 +1056,16 @@ pub fn format_compact_model_setting(settings: &HarnessSettings) -> String {
 
 /// Formats the configured advisor model/backend/reasoning for display.
 pub fn format_advisor_model_setting(settings: &HarnessSettings) -> String {
+    let models = [BackendPreset::Claude, BackendPreset::Agy]
+        .into_iter()
+        .filter_map(|preset| advisor_default(preset).0)
+        .collect::<Vec<_>>()
+        .join(" / ");
     format_model_setting(
         settings.advisor_backend.as_deref(),
         settings.advisor_model.as_deref(),
         settings.advisor_reasoning.as_deref(),
-        "<backend default> (opus / gemini-4-neon)",
+        &format!("<backend default> ({models})"),
     )
 }
 
@@ -1697,6 +1690,55 @@ mod tests {
         assert!(apply_subagent_setting(&mut s, "default-backend nope").is_err());
         apply_subagent_setting(&mut s, "stagger default").unwrap();
         assert!(s.stagger_enabled());
+    }
+
+    #[test]
+    fn backend_settings_keep_legacy_grammar_and_order() {
+        let mut settings = HarnessSettings::default();
+        for (backend, model) in [
+            ("agy", "gemini-4-neon"),
+            ("claude", "sonnet"),
+            ("opencode", "opencode/nemotron-3.5-super-vl-free"),
+            ("codex", "gpt-6.3-astra"),
+        ] {
+            assert_eq!(default_role_model("main", backend).unwrap().model, model);
+        }
+        for backend in [
+            "AGY",
+            " agy ",
+            "gemini",
+            "claude-adapter",
+            "codex-acp",
+            "custom",
+        ] {
+            assert!(default_role_model("main", backend).is_none(), "{backend:?}");
+        }
+        for (backend, cap) in [
+            ("agy", 5),
+            ("claude", 5),
+            ("opencode", 5),
+            ("codex", 1),
+            ("custom", 1),
+            (" CLAUDE-ACP ", 5),
+            ("opencode-acp", 1),
+        ] {
+            assert_eq!(settings.session_cap(backend), cap, "{backend:?}");
+        }
+        apply_subagent_setting(&mut settings, "cap-claude 2").unwrap();
+        assert_eq!(settings.session_cap("claude-agent-acp"), 2);
+
+        let err = apply_subagent_setting(&mut settings, "cap-codex-acp 2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cap-claude|cap-opencode|cap-agy|cap-custom|cap-codex <n>"));
+        let err = apply_subagent_setting(&mut settings, "default-backend CLAUDE-ACP")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "unknown backend `claude-acp` (expected agy|claude|opencode|codex|auto)"
+        );
+        assert!(apply_role_command(&mut settings, "coder claude-acp opus").is_err());
     }
 
     #[test]

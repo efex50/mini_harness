@@ -3,6 +3,15 @@ use anyhow::Context;
 use crate::backends::{BackendProvider, CatalogModel};
 use crate::config::{BackendPreset, split_command_line};
 
+macro_rules! agy_id {
+    () => {
+        "agy"
+    };
+}
+
+pub const AGY_ID: &str = agy_id!();
+pub const AGY_CLI_EXAMPLES: &str = concat!("`", agy_id!(), " -p`");
+
 pub const GEMINI_XHIGH_REASONING_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
 pub const GEMINI_STANDARD_REASONING_LEVELS: &[&str] = &["low", "medium", "high"];
 
@@ -71,7 +80,7 @@ impl BackendProvider for AgyBackend {
     }
 
     fn id(&self) -> &'static str {
-        "agy"
+        AGY_ID
     }
 
     fn display_name(&self) -> &'static str {
@@ -79,7 +88,7 @@ impl BackendProvider for AgyBackend {
     }
 
     fn aliases(&self) -> &'static [&'static str] {
-        &["agy", "antigravity"]
+        &[AGY_ID, "antigravity"]
     }
 
     fn default_models(&self) -> &'static [CatalogModel] {

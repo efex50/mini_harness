@@ -10,15 +10,16 @@ use anyhow::{anyhow, bail};
 use serde::Serialize;
 
 use crate::accounts::{
-    AccountBackend, AccountStore, CacheRobinTuning, CandidateQuotaEval, CandidateTier,
-    FamilyHealth, account_health_for_model, agy_quota_group_for_model,
-    evaluate_account_candidate_in_store, family_health, family_health_for_model,
-    quota_bucket_label, validate_name,
+    AccountStore, CacheRobinTuning, CandidateQuotaEval, CandidateTier, FamilyHealth,
+    account_health_for_model, agy_quota_group_for_model, evaluate_account_candidate_in_store,
+    family_health, family_health_for_model, quota_bucket_label, validate_name,
 };
+use crate::backends::selection::EXTERNAL_CLI_EXAMPLES;
+use crate::backends::{account_family, all_backends, auto_backends, preset_id, role_id};
 use crate::config::{BackendPreset, parse_backend_name, resolve_backend_command};
 use crate::settings::{
     CONFIGURABLE_ROLE_CANDIDATES, HarnessSettings, LoadedRoleCandidates, MAIN_ROLE, ROLE_BACKENDS,
-    SUBAGENT_ROLES, load_effective_role_candidates,
+    SUBAGENT_ROLES, default_role_model, load_effective_role_candidates,
 };
 use crate::tools::browser::BROWSER_TOOL;
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
@@ -29,16 +30,28 @@ pub const ROLE_ADVISOR: &str = "advisor";
 pub const ROLE_RESEARCH: &str = "research";
 
 /// Reasoning level tokens recognized at the end of a `<backend>/<model>-<level>` candidate spec.
-pub const KNOWN_REASONING_LEVELS: &[&str] = &[
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent",
-];
+pub static KNOWN_REASONING_LEVELS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut providers = all_backends();
+    // OpenCode supplies the base effort order, including minimal before low.
+    providers.sort_by_key(|provider| provider.preset() != BackendPreset::OpenCode);
+    let mut levels = Vec::new();
+    for provider in providers {
+        let model_levels = provider
+            .default_models()
+            .iter()
+            .flat_map(|model| model.reasoning_levels);
+        for &level in provider
+            .default_reasoning_levels()
+            .iter()
+            .chain(model_levels)
+        {
+            if level != "default" && !levels.contains(&level) {
+                levels.push(level);
+            }
+        }
+    }
+    levels
+});
 
 /// One parsed entry from `settings.role_candidates` (`<backend>[@<account>]/<model>[-<level>]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,12 +109,12 @@ pub fn parse_role_candidate(raw: &str) -> anyhow::Result<RoleCandidate> {
         None => (lhs, None),
     };
     let backend = if backend_raw.eq_ignore_ascii_case("chatgpt") {
-        "codex"
+        preset_id(BackendPreset::Codex)
     } else {
         primary_backend_id(backend_raw)?
     };
-    if account.is_some() && backend == "opencode" {
-        bail!("role candidate `{trimmed}`: backend `opencode` does not support account pinning");
+    if account.is_some() && backend == preset_id(BackendPreset::OpenCode) {
+        bail!("role candidate `{trimmed}`: backend `{backend}` does not support account pinning");
     }
     let (model, reasoning) = match rhs.rsplit_once('-') {
         Some((prefix, suffix))
@@ -206,15 +219,19 @@ fn is_role_name(s: &str) -> bool {
 }
 
 fn primary_backend_id(raw: &str) -> anyhow::Result<&'static str> {
-    match parse_backend_name(raw)? {
-        BackendPreset::Agy | BackendPreset::Gemini => Ok("agy"),
-        BackendPreset::Claude | BackendPreset::ClaudeAdapter => Ok("claude"),
-        BackendPreset::OpenCode => Ok("opencode"),
-        BackendPreset::Codex => Ok("codex"),
-        BackendPreset::Custom => bail!(
-            "role-based subagents need backend 'agy', 'claude', 'opencode' or 'codex' (use role=custom with cmd for custom commands)"
-        ),
-    }
+    role_backend_id(parse_backend_name(raw)?)
+}
+
+pub(super) fn role_backend_id(preset: BackendPreset) -> anyhow::Result<&'static str> {
+    role_id(preset).ok_or_else(|| {
+        let (last, leading) = ROLE_BACKENDS
+            .split_last()
+            .expect("role catalog has primary backends");
+        anyhow!(
+            "role-based subagents need backend '{}' or '{last}' (use role=custom with cmd for custom commands)",
+            leading.join("', '")
+        )
+    })
 }
 
 /// True when the primary backend's launch command is available on this machine.
@@ -233,13 +250,7 @@ pub fn local_backend_health(id: &str) -> BackendHealth {
     if !backend_command_installed(id) {
         return BackendHealth::Missing;
     }
-    if id == "opencode" {
-        return BackendHealth::Ready;
-    }
-    let Some(family) = parse_backend_name(id)
-        .ok()
-        .and_then(AccountBackend::from_preset)
-    else {
+    let Some(family) = parse_backend_name(id).ok().and_then(account_family) else {
         return BackendHealth::Ready;
     };
     let Ok(store) = AccountStore::open_default() else {
@@ -268,17 +279,14 @@ pub fn candidate_health_in_store(
     if !backend_command_installed(backend) {
         return BackendHealth::Missing;
     }
-    if backend == "opencode" {
+    if backend == preset_id(BackendPreset::OpenCode) {
         return if account.is_some() {
             BackendHealth::Degraded("opencode: account pinning is not supported".to_string())
         } else {
             BackendHealth::Ready
         };
     }
-    let Some(family) = parse_backend_name(backend)
-        .ok()
-        .and_then(AccountBackend::from_preset)
-    else {
+    let Some(family) = parse_backend_name(backend).ok().and_then(account_family) else {
         return BackendHealth::Ready;
     };
     let Some(store) = store else {
@@ -321,13 +329,7 @@ pub fn local_candidate_health(
 
 /// Canonical quota bucket label for a role candidate `(backend, model)`.
 pub fn candidate_quota_bucket(backend: &str, model: Option<&str>) -> String {
-    if backend == "opencode" {
-        return "opencode".to_string();
-    }
-    match parse_backend_name(backend)
-        .ok()
-        .and_then(AccountBackend::from_preset)
-    {
+    match parse_backend_name(backend).ok().and_then(account_family) {
         Some(family) => quota_bucket_label(family, model),
         None => backend.to_string(),
     }
@@ -354,7 +356,7 @@ pub fn candidate_eval_in_store_at(
             reason: Some(format!("{backend}: not installed")),
         };
     }
-    if backend == "opencode" {
+    if backend == preset_id(BackendPreset::OpenCode) {
         return if account.is_some() {
             CandidateQuotaEval {
                 tier: CandidateTier::Unavailable,
@@ -375,10 +377,7 @@ pub fn candidate_eval_in_store_at(
             }
         };
     }
-    let Some(family) = parse_backend_name(backend)
-        .ok()
-        .and_then(AccountBackend::from_preset)
-    else {
+    let Some(family) = parse_backend_name(backend).ok().and_then(account_family) else {
         return CandidateQuotaEval {
             tier: CandidateTier::Default,
             priority: None,
@@ -672,7 +671,9 @@ const RESEARCH_SCOPE_REQUEST_TOOL: &str = required_extra_tool(SCOPE_REQUEST_TOOL
 
 /// Policy restricting spontaneous external CLI agent invocations via bash `-p`.
 pub const EXTERNAL_CLI_AGENT_POLICY: &str = const_concat!(
-    "Do NOT run external agent CLIs via shell/bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own; ONLY invoke an external CLI agent via shell `-p` if explicitly requested by the user/prompt (e.g. \"şu ajanı şu komutla dene\"). Use the `",
+    "Do NOT run external agent CLIs via shell/bash `-p` (e.g. ",
+    EXTERNAL_CLI_EXAMPLES,
+    ", `mini_harness -p`) on your own; ONLY invoke an external CLI agent via shell `-p` if explicitly requested by the user/prompt (e.g. \"şu ajanı şu komutla dene\"). Use the `",
     SUBAGENT_TOOL,
     "` tool for delegation instead."
 );
@@ -771,14 +772,17 @@ pub fn role_candidate_backends(
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
     {
-        return Ok(match role_name {
-            "fast" => vec!["agy", "claude", "opencode", "codex"],
-            _ => vec!["claude", "agy", "opencode", "codex"],
-        });
+        if role_name == "fast" {
+            return Ok(ROLE_BACKENDS.to_vec());
+        }
+        return Ok(auto_backends()
+            .into_iter()
+            .map(|provider| provider.id())
+            .collect());
     }
     let primary = match settings.subagent_default_backend.as_deref() {
         Some(b) if !b.trim().is_empty() => primary_backend_id(b)?,
-        _ => "agy",
+        _ => preset_id(BackendPreset::Agy),
     };
     Ok(std::iter::once(primary)
         .chain(ROLE_BACKENDS.iter().copied().filter(|b| *b != primary))
@@ -812,7 +816,7 @@ pub fn role_candidates_for_with_source(
         let Some(rm) = settings.role_model(role_name, backend) else {
             continue;
         };
-        let agy_dual_bucket = backend == "agy"
+        let agy_dual_bucket = backend == preset_id(BackendPreset::Agy)
             && matches!(
                 role_name,
                 MAIN_ROLE | "coder" | "designer" | ROLE_ADVISOR | ROLE_RESEARCH
@@ -824,23 +828,20 @@ pub fn role_candidates_for_with_source(
             model: rm.model,
             reasoning: rm.reasoning,
         });
-        if agy_dual_bucket {
-            let counterpart = match (role_name, primary_group == Some("gemini")) {
-                ("coder", true) => ("sonnet", "high"),
-                ("coder", false) => ("gemini-4-hydrogen", "xhigh"),
-                (MAIN_ROLE, true) => ("sonnet", "high"),
-                (MAIN_ROLE, false) => ("gemini-4-neon", "high"),
-                ("designer" | ROLE_ADVISOR, true) => ("opus", "high"),
-                ("designer" | ROLE_ADVISOR, false) => ("gemini-4-neon", "high"),
-                (ROLE_RESEARCH, true) => ("sonnet", "medium"),
-                (ROLE_RESEARCH, false) => ("gemini-4-hydrogen", "medium"),
-                _ => continue,
-            };
+        let Some(group) = primary_group else {
+            continue;
+        };
+        let counterpart_preset = if group == "gemini" {
+            BackendPreset::Claude
+        } else {
+            BackendPreset::Agy
+        };
+        if let Some(counterpart) = default_role_model(role_name, preset_id(counterpart_preset)) {
             out.push(RoleCandidate {
-                backend: "agy",
+                backend,
                 account: None,
-                model: counterpart.0.to_string(),
-                reasoning: Some(counterpart.1.to_string()),
+                model: counterpart.model,
+                reasoning: counterpart.reasoning,
             });
         }
     }
@@ -1866,10 +1867,24 @@ mod tests {
         };
         let all_ready = |_: &str| BackendHealth::Ready;
 
-        for role in ["fast", "coder", "designer", "research"] {
-            let order = role_candidate_backends(role, &settings).unwrap();
-            assert_eq!(order.last(), Some(&"codex"));
+        assert_eq!(
+            role_candidate_backends("fast", &settings).unwrap(),
+            ["agy", "claude", "opencode", "codex"]
+        );
+        for role in [MAIN_ROLE, "coder", "designer", ROLE_ADVISOR, ROLE_RESEARCH] {
+            assert_eq!(
+                role_candidate_backends(role, &settings).unwrap(),
+                ["claude", "agy", "opencode", "codex"]
+            );
         }
+        let pinned = HarnessSettings {
+            subagent_default_backend: Some("claude-agent-acp".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            role_candidate_backends("fast", &pinned).unwrap(),
+            ["claude", "agy", "opencode", "codex"]
+        );
 
         // fast -> agy, claude, opencode, codex
         let fast =
@@ -1999,6 +2014,58 @@ mod tests {
             SubagentRole::Research
         );
         assert!(SubagentRole::parse("wizard").is_err());
+    }
+
+    #[test]
+    fn role_backend_aliases_and_eligibility_match_legacy_grammar() {
+        for (alias, expected) in [
+            (" ANTIGRAVITY ", "agy"),
+            ("Gemini-ACP", "agy"),
+            ("claude-acp", "claude"),
+            ("claude-agent-acp", "claude"),
+            ("opencode-acp", "opencode"),
+            ("codex-acp", "codex"),
+        ] {
+            assert_eq!(primary_backend_id(alias).unwrap(), expected);
+        }
+        assert!(primary_backend_id("chatgpt").is_err());
+        assert_eq!(
+            primary_backend_id("custom").unwrap_err().to_string(),
+            concat!(
+                "role-based subagents need backend 'agy', 'claude', 'opencode' or 'codex' ",
+                "(use role=custom with cmd for custom commands)"
+            )
+        );
+        assert_eq!(
+            parse_role_candidate("opencode-acp@efe/opencode/big-pickle")
+                .unwrap_err()
+                .to_string(),
+            "role candidate `opencode-acp@efe/opencode/big-pickle`: backend `opencode` does not support account pinning"
+        );
+    }
+
+    #[test]
+    fn candidate_reasoning_levels_match_legacy_grammar() {
+        let expected = [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ];
+        assert_eq!(KNOWN_REASONING_LEVELS.as_slice(), &expected);
+        for level in expected {
+            let raw = format!("codex/gpt-6.2-sol-{}", level.to_ascii_uppercase());
+            let candidate = parse_role_candidate(&raw).unwrap();
+            assert_eq!(candidate.model, "gpt-6.2-sol");
+            assert_eq!(candidate.reasoning.as_deref(), Some(level));
+        }
+        let candidate = parse_role_candidate("codex/gpt-6.2-sol-default").unwrap();
+        assert_eq!(candidate.model, "gpt-6.2-sol-default");
+        assert_eq!(candidate.reasoning, None);
     }
 
     #[test]
@@ -2391,6 +2458,45 @@ mod tests {
     }
 
     #[test]
+    fn agy_bucket_counterparts_keep_builtin_models_and_reasoning() {
+        let loaded = LoadedRoleCandidates::default();
+        for (role, gemini, claude) in [
+            (MAIN_ROLE, ("gemini-4-neon", "high"), ("sonnet", "high")),
+            ("coder", ("gemini-4-hydrogen", "xhigh"), ("sonnet", "high")),
+            ("designer", ("gemini-4-neon", "high"), ("opus", "high")),
+            (ROLE_ADVISOR, ("gemini-4-neon", "high"), ("opus", "high")),
+            (
+                ROLE_RESEARCH,
+                ("gemini-4-hydrogen", "medium"),
+                ("sonnet", "medium"),
+            ),
+        ] {
+            let mut settings = HarnessSettings {
+                subagent_default_backend: Some("agy".into()),
+                ..Default::default()
+            };
+            for (primary, (model, reasoning)) in [("gemini-4-neon", claude), ("sonnet", gemini)] {
+                settings
+                    .subagent_roles
+                    .entry(role.into())
+                    .or_default()
+                    .insert(
+                        "agy".into(),
+                        crate::settings::RoleModel {
+                            model: primary.into(),
+                            reasoning: None,
+                        },
+                    );
+                let candidates = role_candidates_for_with_source(role, &settings, &loaded).unwrap();
+                assert_eq!(candidates[0].model, primary);
+                assert_eq!(candidates[1].backend, "agy");
+                assert_eq!(candidates[1].model, model);
+                assert_eq!(candidates[1].reasoning.as_deref(), Some(reasoning));
+            }
+        }
+    }
+
+    #[test]
     fn advisor_role_defaults_directive_and_quota_failover() {
         assert_eq!(
             SubagentRole::parse("advisor").unwrap(),
@@ -2477,8 +2583,19 @@ mod tests {
             adv.contains(EXTERNAL_CLI_AGENT_POLICY),
             "advisor directive missing shared CLI -p policy: {adv}"
         );
-        assert!(adv.contains("`codex exec`"), "{adv}");
-        assert!(adv.contains("`mini_harness -p`"), "{adv}");
+        assert_eq!(
+            backtick_spans(EXTERNAL_CLI_AGENT_POLICY),
+            [
+                "-p",
+                "agy -p",
+                "claude -p",
+                "codex -p",
+                "codex exec",
+                "mini_harness -p",
+                "-p",
+                "subagent"
+            ]
+        );
         for text in [mgr, adv, EXTERNAL_CLI_AGENT_POLICY] {
             assert!(!text.contains('{') && !text.contains('}'), "{text}");
         }

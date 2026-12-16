@@ -5,6 +5,10 @@
 //! matching live model for `(role, backend)`.
 
 use crate::acp::types::ModelInfo;
+use crate::backends::find_backend;
+use crate::backends::preferences::fallback_fragments;
+use crate::backends::selection::cap_id;
+use crate::config::BackendPreset;
 
 /// Pure selector choosing `(model_id, reasoning)` for a role from the live ACP catalog.
 ///
@@ -35,25 +39,9 @@ pub fn select_role_model_from_catalog(
         }
     }
 
-    let role_key = role.trim().to_ascii_lowercase();
-    let backend_key = crate::settings::session_cap_backend(backend);
-    let fragments: &[(&str, Option<&str>)] = match (role_key.as_str(), backend_key) {
-        ("fast", "agy") => &[("flash", None), ("hydrogen", Some("low"))],
-        ("fast", "claude") => &[("haiku", None), ("sonnet", Some("low"))],
-        ("coder", "agy") => &[("hydrogen", None), ("sonnet", None), ("pro", None)],
-        ("coder", "claude") => &[("sonnet", None), ("opus", None)],
-        ("designer" | "advisor", "agy") => &[("neon", None), ("pro", None), ("hydrogen", None)],
-        ("designer" | "advisor", "claude") => &[("opus", None), ("sonnet", None)],
-        ("research", "agy") => &[("hydrogen", None), ("neon", None)],
-        ("research", "claude") => &[("sonnet", None), ("opus", None)],
-        ("fast", "codex") => &[("luna", None)],
-        ("coder", "codex") => &[("sol", None), ("astra", None)],
-        ("designer" | "advisor" | "research", "codex") => &[("astra", None)],
-        (_, "opencode") => &[("free", None)],
-        _ => &[],
-    };
-
-    for &(fragment, override_reasoning) in fragments {
+    let preset =
+        find_backend(cap_id(backend)).map_or(BackendPreset::Custom, |provider| provider.preset());
+    for &(fragment, override_reasoning) in fallback_fragments(role, preset) {
         if let Some(m) = available.iter().find(|m| {
             m.id.to_ascii_lowercase().contains(fragment)
                 || m.name.to_ascii_lowercase().contains(fragment)
@@ -217,6 +205,26 @@ mod tests {
                 available: &opencode_catalog,
                 current: None,
                 expected: Some(("opencode/nemotron-free", Some("high"))),
+            },
+            Case {
+                name: "adapter alias uses the cap vocabulary for live fallback",
+                role: " FAST ",
+                backend: " GEMINI-ACP ",
+                preferred: "missing-fast-model",
+                reasoning: Some("medium"),
+                available: &agy_no_flash,
+                current: None,
+                expected: Some(("gemini-4-hydrogen", Some("low"))),
+            },
+            Case {
+                name: "opencode-acp has no cap alias and falls back to current",
+                role: "coder",
+                backend: "opencode-acp",
+                preferred: "missing-model",
+                reasoning: Some("high"),
+                available: &opencode_catalog,
+                current: Some("opencode/paid-xl"),
+                expected: Some(("opencode/paid-xl", Some("high"))),
             },
             Case {
                 name: "current default fallback when no fragment matches",

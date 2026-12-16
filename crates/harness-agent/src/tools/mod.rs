@@ -291,6 +291,57 @@ mod tests {
     }
 
     #[test]
+    fn subagent_backend_description_matches_catalog() {
+        use crate::backends::{all_backends, preset_id, primary_backends, role_id};
+        use crate::config::BackendPreset;
+
+        let schema = schemas::subagent_schema();
+        let backend = schema["inputSchema"]["properties"]["backend"]["description"]
+            .as_str()
+            .unwrap();
+        let sections: Vec<_> = backend.split(". ").collect();
+        let default = preset_id(BackendPreset::Agy);
+        let primary: Vec<_> = primary_backends()
+            .into_iter()
+            .map(|provider| {
+                let id = provider.id();
+                let suffix = if id == default { " (default)" } else { "" };
+                format!("'{id}'{suffix}")
+            })
+            .collect();
+        let providers = all_backends();
+        let aliases: Vec<_> = providers
+            .iter()
+            .flat_map(|provider| {
+                let id = provider.id();
+                provider
+                    .aliases()
+                    .iter()
+                    .filter(move |&&alias| alias != id)
+                    .map(move |alias| format!("'{alias}' -> '{id}'"))
+            })
+            .collect();
+        let role_mappings: Vec<_> = providers
+            .iter()
+            .filter_map(|provider| {
+                let id = provider.id();
+                let role_backend = role_id(provider.preset())?;
+                (role_backend != id).then(|| format!("'{id}' -> '{role_backend}'"))
+            })
+            .collect();
+        let custom = preset_id(BackendPreset::Custom);
+        assert_eq!(
+            sections,
+            [
+                format!("Primary ACP backends: {}", primary.join(", ")),
+                format!("Preset aliases: {}", aliases.join(", ")),
+                format!("Role backend normalization: {}", role_mappings.join(", ")),
+                format!("Use '{custom}' with cmd."),
+            ]
+        );
+    }
+
+    #[test]
     fn tool_schemas_cover_all_tools() {
         let schemas = tool_schemas();
         let names: Vec<&str> = schemas
@@ -338,14 +389,29 @@ mod tests {
             sub_props["account_policy"]["enum"],
             serde_json::json!(["auto", "parent", "spread"])
         );
-        let backend_desc = sub_props["backend"]["description"].as_str().unwrap();
-        assert!(backend_desc.contains("'agy' (default)"));
-        assert!(backend_desc.contains("'claude'"));
-        assert!(backend_desc.contains("'codex'"));
-        assert!(backend_desc.contains("'gemini-acp'"));
-        assert!(backend_desc.contains("'claude-agent-acp'"));
-        let model_desc = sub_props["model"]["description"].as_str().unwrap();
-        assert!(model_desc.contains("unknown model"));
+        for (field, expected) in [
+            (
+                "model",
+                "Optional model identifier for the subagent session. Use dry_run=true to inspect available models. Passing an explicit model avoids the backend default. Unknown model values fail with an error.",
+            ),
+            (
+                "reasoning",
+                "Optional reasoning or thinking effort supported by the selected backend and model.",
+            ),
+            (
+                "advisor_backend",
+                "Optional ACP backend override for the subagent's advisor.",
+            ),
+            (
+                "advisor_model",
+                "Optional model identifier for the advisor on its selected backend.",
+            ),
+        ] {
+            assert_eq!(
+                sub_props[field]["description"], expected,
+                "description for {field}"
+            );
+        }
         let resume_desc = sub_props["resume_session"]["description"].as_str().unwrap();
         assert!(resume_desc.contains("unknown resume_session"));
         assert!(sub_props.contains_key("worker"));

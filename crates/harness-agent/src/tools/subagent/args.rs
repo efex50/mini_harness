@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{all_backends, preset_id, primary_backends, role_id};
 use crate::tools::SubagentAction;
 
 pub const DEPTH_ENV: &str = "MINI_HARNESS_SUBAGENT_DEPTH";
@@ -62,9 +63,7 @@ pub struct RemoteSubagentTarget {
 #[schemars(deny_unknown_fields)]
 pub struct SubagentArgs {
     pub action: Option<String>,
-    #[schemars(
-        description = "ACP backend preset: primary backends 'agy' (default), 'claude', 'opencode' and 'codex' (alias 'codex-acp'), with aliases 'gemini'/'gemini-acp' (-> 'agy') and 'claude-adapter'/'claude-agent-acp' (-> 'claude'), or 'custom' (with cmd)."
-    )]
+    #[schemars(transform = describe_backend)]
     pub backend: Option<String>,
     /// Subagent role: `coder`, `designer`, `fast`, `advisor`, `research`, `custom` (also
     /// `role/backend`, e.g. `coder/claude`). Absent means `custom` (free backend/model/reasoning).
@@ -79,12 +78,12 @@ pub struct SubagentArgs {
     )]
     pub prompt: String,
     #[schemars(
-        description = "Optional model identifier to select on the subagent session (use dry_run=true to inspect available models). Passing an explicit model is recommended (e.g. 'haiku' or 'sonnet' on 'claude', 'gemini-4-hydrogen' on 'agy') to avoid running on a backend's default model; unknown model values fail with an error."
+        description = "Optional model identifier for the subagent session. Use dry_run=true to inspect available models. Passing an explicit model avoids the backend default. Unknown model values fail with an error."
     )]
     pub model: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional reasoning / thinking effort level (e.g. 'low', 'medium', 'high', 'xhigh', 'max', 'default')."
+        description = "Optional reasoning or thinking effort supported by the selected backend and model."
     )]
     pub reasoning: Option<String>,
     #[schemars(description = "Working directory relative to the workspace root (default '.').")]
@@ -137,14 +136,10 @@ pub struct SubagentArgs {
     )]
     pub advisor: Option<bool>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional backend override for the subagent's advisor (e.g. 'claude', 'agy')."
-    )]
+    #[schemars(description = "Optional ACP backend override for the subagent's advisor.")]
     pub advisor_backend: Option<String>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional model override for the subagent's advisor (e.g. 'opus', 'gemini-4-neon')."
-    )]
+    #[schemars(description = "Optional model identifier for the advisor on its selected backend.")]
     pub advisor_model: Option<String>,
     /// Optional role (`advisor`/`coder`/`designer`/`fast`) used to pick the advisor's backend/model.
     #[serde(default)]
@@ -183,6 +178,44 @@ pub struct SubagentArgs {
         description = "Parent-account routing policy when `account` is not set: 'auto' (default: inherit parent account while both 5h and 7d remaining quota >= 25%, else spread across eligible accounts), 'parent' (stick to parent account while healthy), or 'spread' (ignore parent account and use other accounts' quota via cache_robin)."
     )]
     pub account_policy: Option<String>,
+}
+
+fn describe_backend(schema: &mut schemars::Schema) {
+    let primary = primary_backends()
+        .into_iter()
+        .map(|provider| match provider.preset() {
+            BackendPreset::Agy => format!("'{}' (default)", provider.id()),
+            _ => format!("'{}'", provider.id()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut aliases = Vec::new();
+    let mut role_mappings = Vec::new();
+    for provider in all_backends() {
+        let id = provider.id();
+        aliases.extend(
+            provider
+                .aliases()
+                .iter()
+                .copied()
+                .filter(|alias| *alias != id)
+                .map(|alias| format!("'{alias}' -> '{id}'")),
+        );
+        if let Some(primary) = role_id(provider.preset())
+            && primary != id
+        {
+            role_mappings.push(format!("'{id}' -> '{primary}'"));
+        }
+    }
+    let custom = preset_id(BackendPreset::Custom);
+    schema.insert(
+        "description".into(),
+        format!(
+            "Primary ACP backends: {primary}. Preset aliases: {}. Role backend normalization: {}. Use '{custom}' with cmd.",
+            aliases.join(", "),
+            role_mappings.join(", ")
+        ).into(),
+    );
 }
 
 // The MCP contract exposes the caller-facing grant fields, while ScopeGrantSpec

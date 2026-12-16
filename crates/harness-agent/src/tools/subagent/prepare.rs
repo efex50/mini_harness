@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::account_family;
 use harness_core::net_policy::NetPolicy;
 
 pub(super) struct PreparedRun {
@@ -473,13 +474,13 @@ pub(super) fn validate_subagent_pinned_account(
     }
     if is_remote_acp {
         if let Some(b) = remote_backend_override
-            && crate::accounts::AccountBackend::from_preset(b).is_none()
+            && account_family(b).is_none()
         {
             bail!("account `{pin}` is not available for backend {b}");
         }
         return Ok(());
     }
-    if crate::accounts::AccountBackend::from_preset(local_backend).is_none() {
+    if account_family(local_backend).is_none() {
         bail!("account `{pin}` is not available for backend {local_backend}");
     }
     let store = crate::accounts::AccountStore::open_for_runtime().map_err(|_| {
@@ -565,10 +566,10 @@ fn plan_remote_run(args: &SubagentArgs) -> anyhow::Result<RemotePlan> {
         .as_deref()
         .map(parse_backend_name)
         .transpose()?;
-    if role_name != roles::ROLE_CUSTOM && backend_override == Some(BackendPreset::Custom) {
-        bail!(
-            "role-based subagents need backend 'agy', 'claude', 'opencode' or 'codex' (use role=custom with cmd for custom commands)"
-        );
+    if role_name != roles::ROLE_CUSTOM
+        && let Some(preset) = backend_override
+    {
+        roles::role_backend_id(preset)?;
     }
     if backend_override == Some(BackendPreset::Custom) {
         bail!("custom backend requires a non-empty custom command");
@@ -735,6 +736,24 @@ mod remote_tests {
             .unwrap();
             assert!(err.to_string().contains("not available"), "{err}");
         }
+    }
+
+    #[test]
+    fn remote_role_keeps_adapter_presets_and_shared_eligibility() {
+        let mut args = SubagentArgs {
+            role: Some("coder/gemini-acp".into()),
+            ..Default::default()
+        };
+        let plan = plan_remote_run(&args).unwrap();
+        assert_eq!(plan.backend_override, Some(BackendPreset::Gemini));
+        assert_eq!(plan.selection.backend.as_deref(), Some("gemini"));
+
+        args.role = Some("coder/custom".into());
+        let remote_error = plan_remote_run(&args).err().unwrap().to_string();
+        let role_error = roles::role_backend_id(BackendPreset::Custom)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(remote_error, role_error);
     }
 
     #[test]

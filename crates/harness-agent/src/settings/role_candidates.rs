@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use super::{
     CONFIGURABLE_ROLE_CANDIDATES, HarnessSettings, MAIN_ROLE, TEMP_FILE_COUNTER, default_role_model,
 };
+use crate::backends::role_id;
 use crate::config::BackendPreset;
 
 /// Returns `true` when `role` is a configurable key in `role_candidates.json`
@@ -31,13 +32,7 @@ pub fn is_configurable_role_candidate(role: &str) -> bool {
 /// Returns the default `role_candidates.json` entry (`<backend>/<model>[-<level>]`) for the
 /// Main Agent given a configured [`BackendPreset`], or `None` for [`BackendPreset::Custom`].
 pub fn default_main_candidate_for_backend(backend: BackendPreset) -> Option<String> {
-    let backend_id = match backend {
-        BackendPreset::Agy | BackendPreset::Gemini => "agy",
-        BackendPreset::Claude | BackendPreset::ClaudeAdapter => "claude",
-        BackendPreset::Codex => "codex",
-        BackendPreset::OpenCode => "opencode",
-        BackendPreset::Custom => return None,
-    };
+    let backend_id = role_id(backend)?;
     let rm = default_role_model(MAIN_ROLE, backend_id)?;
     Some(match rm.reasoning {
         Some(level) => format!("{backend_id}/{}-{level}", rm.model),
@@ -51,12 +46,8 @@ pub fn default_main_candidates_for_backend(
     backend: BackendPreset,
     settings: &HarnessSettings,
 ) -> Vec<String> {
-    let backend_id = match backend {
-        BackendPreset::Agy | BackendPreset::Gemini => "agy",
-        BackendPreset::Claude | BackendPreset::ClaudeAdapter => "claude",
-        BackendPreset::Codex => "codex",
-        BackendPreset::OpenCode => "opencode",
-        BackendPreset::Custom => return Vec::new(),
+    let Some(backend_id) = role_id(backend) else {
+        return Vec::new();
     };
     let mut effective = settings.clone();
     effective.subagent_default_backend = Some(backend_id.to_string());
@@ -819,6 +810,39 @@ mod tests {
         apply_role_candidates_file_command(&rc_path, &settings, "coder clear").unwrap();
         let map = load_role_candidates_file_map(&rc_path).unwrap();
         assert!(!map.contains_key("coder"));
+    }
+
+    #[test]
+    fn main_candidate_defaults_use_primary_backend_ids() {
+        let settings = HarnessSettings::default();
+        for (adapter, primary, expected) in [
+            (
+                BackendPreset::Gemini,
+                BackendPreset::Agy,
+                "agy/gemini-4-neon-high",
+            ),
+            (
+                BackendPreset::ClaudeAdapter,
+                BackendPreset::Claude,
+                "claude/sonnet-high",
+            ),
+        ] {
+            assert_eq!(
+                default_main_candidate_for_backend(adapter).as_deref(),
+                Some(expected)
+            );
+            let pool = default_main_candidates_for_backend(adapter, &settings);
+            assert_eq!(pool.first().map(String::as_str), Some(expected));
+            assert_eq!(
+                pool,
+                default_main_candidates_for_backend(primary, &settings)
+            );
+        }
+        assert_eq!(
+            default_main_candidate_for_backend(BackendPreset::Custom),
+            None
+        );
+        assert!(default_main_candidates_for_backend(BackendPreset::Custom, &settings).is_empty());
     }
 
     #[test]

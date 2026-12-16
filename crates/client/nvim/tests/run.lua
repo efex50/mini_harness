@@ -2984,10 +2984,6 @@ do
     eq(rows[1], { type = 'section', title = 'View' })
     eq(rows[2].key, 'show_thoughts')
     eq(rows[2].value, false)
-    ok(settings_model.find(nil, 'skills_repo'), 'fallback schema is missing')
-    local reasoning = settings_model.find(nil, 'default_reasoning').field
-    eq(settings_model.cycle_enum(reasoning, 'high', 1), 'xhigh')
-    ok(not settings_model.is_loaded(nil))
     local enum = settings_model.find(mock_view(), 'account_strategy').field
     eq(settings_model.cycle_enum(enum, 'failover', 1), 'round_robin')
     eq(settings_model.cycle_enum(enum, 'failover', -1), 'round_robin')
@@ -2996,6 +2992,38 @@ do
     eq({ settings_model.validate_int(int, ' 600 ') }, { true, 600 })
     for _, bad in ipairs({ 'x', '', '1.5', '-300', '601', '86700' }) do
       eq(settings_model.validate_int(int, bad), false, 'accepted ' .. bad)
+    end
+  end)
+
+  test('settings_model: fallback offers only auto for backend and reasoning', function()
+    ok(settings_model.find(nil, 'skills_repo'), 'fallback schema is missing')
+    ok(not settings_model.is_loaded(nil))
+    for _, key in ipairs({ 'default_backend', 'default_reasoning' }) do
+      local row = settings_model.find(nil, key)
+      eq(row.field.kind.options, { 'auto' })
+      eq(row.value, 'auto')
+      eq(settings_model.cycle_enum(row.field, row.value, 1), 'auto')
+    end
+  end)
+
+  test('settings_model: backend and reasoning choices come from the bridge', function()
+    local view = { rev = 'r1', values = {}, schema = {} }
+    for key, option in pairs({ default_backend = 'new-provider', default_reasoning = 'new-level' }) do
+      view.schema[#view.schema + 1] = {
+        key = key,
+        section = 'Model',
+        kind = { kind = 'enum', options = { 'auto', option } },
+        default = 'auto',
+      }
+      view.values[key] = option
+    end
+    ok(settings_model.is_loaded(view))
+    for _, spec in ipairs(view.schema) do
+      local row = settings_model.find(view, spec.key)
+      eq(row.field.kind.options, spec.kind.options)
+      eq(row.value, view.values[spec.key])
+      eq(settings_model.cycle_enum(row.field, 'auto', 1), row.value)
+      eq(settings_model.cycle_enum(row.field, row.value, 1), 'auto')
     end
   end)
 

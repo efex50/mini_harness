@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use harness_agent::backends::selection::settings_ids;
 use harness_agent::settings::{
     HarnessSettings, apply_compact_setting, apply_subagent_setting, load_settings, save_settings,
 };
@@ -441,9 +442,6 @@ async fn main(
     }
 }
 
-/// Allowed `subagent_default_backend` values (`default` clears the stored override).
-const SUBAGENT_BACKENDS: [&str; 6] = ["auto", "claude", "agy", "opencode", "codex", "default"];
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModeBody {
@@ -519,7 +517,7 @@ fn config_view(hub: &MainAgentHub, settings: &HarnessSettings) -> Value {
 
 /// Applies a `PATCH /api/main/config` body to `settings` through the shared settings parsers.
 /// `compact_stale_ttl_secs`: `null`/`"default"` clears, `0` disables, a positive integer sets.
-/// `subagent_default_backend`: one of [`SUBAGENT_BACKENDS`] (`default` clears).
+/// `subagent_default_backend`: one of [`settings_ids`] or `default` to clear the override.
 fn apply_config_patch(settings: &mut HarnessSettings, body: &Value) -> Result<(), String> {
     let Some(map) = body.as_object() else {
         return Err("body must be a JSON object".to_string());
@@ -565,10 +563,12 @@ fn apply_config_patch(settings: &mut HarnessSettings, body: &Value) -> Result<()
             Value::String(s) => s.trim().to_ascii_lowercase(),
             _ => return Err("subagent_default_backend must be a string".to_string()),
         };
-        if !SUBAGENT_BACKENDS.contains(&backend.as_str()) {
+        let mut allowed_backends = settings_ids();
+        allowed_backends.push("default");
+        if !allowed_backends.contains(&backend.as_str()) {
             return Err(format!(
                 "subagent_default_backend must be one of {}",
-                SUBAGENT_BACKENDS.join(" | ")
+                allowed_backends.join(" | ")
             ));
         }
         apply_subagent_setting(settings, &format!("default-backend {backend}"))

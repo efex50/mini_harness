@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{find_backend, preset_id, role_id};
 
 /// `GET /api/workers`, limited to the caller's group scope.
 pub(super) fn visible_workers(
@@ -112,12 +113,26 @@ pub(super) fn backend_matches_status(
     if b.id().eq_ignore_ascii_case(status_backend) {
         return true;
     }
-    let status_preset = crate::backends::find_backend(status_backend).map(|p| p.preset());
-    matches!(
-        (b.preset(), status_preset),
-        (BackendPreset::Agy, Some(BackendPreset::Gemini))
-            | (BackendPreset::Claude, Some(BackendPreset::ClaudeAdapter))
-    )
+    find_backend(status_backend).is_some_and(|status| {
+        role_id(status.preset()).is_some_and(|id| id != status.id() && id == preset_id(b.preset()))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn active_backend_matches_primary_ids_and_adapter_aliases() {
+    let agy = find_backend("agy").unwrap();
+    assert!(backend_matches_status(agy, "AGY"));
+    assert!(backend_matches_status(agy, " Gemini-ACP "));
+    assert!(!backend_matches_status(agy, "antigravity"));
+    assert!(!backend_matches_status(agy, " agy "));
+
+    let claude = find_backend("claude").unwrap();
+    assert!(backend_matches_status(claude, "claude-agent-acp"));
+    assert!(!backend_matches_status(claude, "claude-acp"));
+
+    let codex = find_backend("codex").unwrap();
+    assert!(!backend_matches_status(codex, "codex-acp"));
 }
 
 pub(super) fn build_agent_config_payload(status: &AdminAgentStatus) -> Value {

@@ -5,39 +5,17 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum BackendPreset {
-    Agy,
-    Gemini,
-    Claude,
-    ClaudeAdapter,
-    OpenCode,
-    #[value(name = "codex", alias = "codex-acp")]
-    Codex,
-    Custom,
-}
+pub use crate::backends::catalog::BackendPreset;
 
 impl fmt::Display for BackendPreset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Agy => "agy",
-            Self::Gemini => "gemini",
-            Self::Claude => "claude",
-            Self::ClaudeAdapter => "claude-adapter",
-            Self::OpenCode => "opencode",
-            Self::Codex => "codex",
-            Self::Custom => "custom",
-        };
-        f.write_str(s)
+        f.write_str(crate::backends::preset_id(*self))
     }
 }
 
 pub fn parse_backend_name(s: &str) -> anyhow::Result<BackendPreset> {
     let trimmed = s.trim();
-    if trimmed.eq_ignore_ascii_case("custom") {
+    if trimmed.eq_ignore_ascii_case(crate::backends::preset_id(BackendPreset::Custom)) {
         return Ok(BackendPreset::Custom);
     }
     if let Some(provider) = crate::backends::find_backend(trimmed) {
@@ -45,7 +23,8 @@ pub fn parse_backend_name(s: &str) -> anyhow::Result<BackendPreset> {
     }
     let other = trimmed.to_ascii_lowercase();
     bail!(
-        "unknown backend `{other}` (expected one of: agy, gemini, claude, claude-adapter, opencode, codex, custom)"
+        "unknown backend `{other}` (expected one of: {})",
+        crate::backends::cli_ids().join(", ")
     )
 }
 
@@ -282,54 +261,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_formats() {
-        assert_eq!(BackendPreset::Agy.to_string(), "agy");
-        assert_eq!(BackendPreset::Gemini.to_string(), "gemini");
-        assert_eq!(BackendPreset::Claude.to_string(), "claude");
-        assert_eq!(BackendPreset::ClaudeAdapter.to_string(), "claude-adapter");
-        assert_eq!(BackendPreset::OpenCode.to_string(), "opencode");
-        assert_eq!(BackendPreset::Custom.to_string(), "custom");
-
+    fn permission_mode_display_formats() {
         assert_eq!(PermissionMode::AutoRead.to_string(), "auto-read");
         assert_eq!(PermissionMode::Plan.to_string(), "plan");
         assert_eq!(PermissionMode::Ask.to_string(), "ask");
         assert_eq!(PermissionMode::AutoAll.to_string(), "auto-all");
-    }
-
-    #[test]
-    fn parses_backend_names() {
-        assert_eq!(parse_backend_name("agy").unwrap(), BackendPreset::Agy);
-        assert_eq!(parse_backend_name("AGY").unwrap(), BackendPreset::Agy);
-        assert_eq!(parse_backend_name("gemini").unwrap(), BackendPreset::Gemini);
-        assert_eq!(
-            parse_backend_name("gemini-acp").unwrap(),
-            BackendPreset::Gemini
-        );
-        assert_eq!(parse_backend_name("claude").unwrap(), BackendPreset::Claude);
-        assert_eq!(
-            parse_backend_name("Claude-ACP").unwrap(),
-            BackendPreset::Claude
-        );
-        assert_eq!(
-            parse_backend_name("claude-adapter").unwrap(),
-            BackendPreset::ClaudeAdapter
-        );
-        assert_eq!(parse_backend_name("custom").unwrap(), BackendPreset::Custom);
-        assert_eq!(
-            parse_backend_name("opencode").unwrap(),
-            BackendPreset::OpenCode
-        );
-        assert_eq!(
-            parse_backend_name("OpenCode-ACP").unwrap(),
-            BackendPreset::OpenCode
-        );
-        assert!(parse_backend_name("unknown").is_err());
-        assert!(
-            parse_backend_name("unknown")
-                .unwrap_err()
-                .to_string()
-                .contains("opencode")
-        );
     }
 
     #[test]

@@ -2454,6 +2454,142 @@ async fn settings_view_is_allowlisted_and_redacted() {
 }
 
 #[tokio::test]
+async fn settings_schema_matches_backend_catalog_without_commands_or_secrets() {
+    fn enum_options<'a>(schema: &'a [Value], key: &str) -> Vec<&'a str> {
+        let entry = schema
+            .iter()
+            .find(|f| f["key"] == key)
+            .unwrap_or_else(|| panic!("missing schema key `{key}`"));
+        assert_eq!(entry["kind"]["kind"], "enum", "{key}: {entry}");
+        let Some(opts) = entry["kind"]["options"].as_array() else {
+            panic!("expected enum options array for `{key}`: {entry}");
+        };
+        let mut out = Vec::with_capacity(opts.len());
+        for v in opts {
+            out.push(v.as_str().expect("string option"));
+        }
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Ui::new(BridgeConfig {
+        settings_path: Some(dir.path().join("settings.json")),
+        ..BridgeConfig::default()
+    });
+    ui.init_native().await;
+
+    let res = ui.request("settings/get", json!({})).await;
+    let Some(schema) = res["result"]["schema"].as_array() else {
+        panic!("expected settings/get schema array: {res}");
+    };
+
+    let backend_ids = crate::backends::selection::settings_ids();
+    assert_eq!(backend_ids, ["auto", "claude", "agy", "opencode", "codex"]);
+    assert_eq!(enum_options(schema, "default_backend"), backend_ids);
+
+    let reasoning_levels = crate::backends::selection::settings_levels();
+    assert_eq!(
+        reasoning_levels,
+        ["auto", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(enum_options(schema, "default_reasoning"), reasoning_levels);
+
+    let schema_text = serde_json::to_string(schema)
+        .expect("serialize schema")
+        .to_ascii_lowercase();
+    for forbidden in [
+        "cmd",
+        "command",
+        "args",
+        "env",
+        "custom_backends",
+        "resolve_command",
+        "token",
+        "secret",
+        "credential",
+        "accesstoken",
+        "api_key",
+        "apikey",
+        "password",
+        "oauth",
+        "auth",
+        "trusted_skill_dirs",
+        "accounts",
+    ] {
+        assert!(
+            !schema_text.contains(forbidden),
+            "unexpected `{forbidden}` in schema: {schema_text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_picker_headers_and_default_models_match_backend_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Ui::new(BridgeConfig {
+        settings_path: Some(dir.path().join("settings.json")),
+        ..BridgeConfig::default()
+    });
+    ui.init_native().await;
+
+    let submit = ui
+        .request("repl/submit", json!({"tab": DEFAULT_TAB, "text": "/model"}))
+        .await;
+    assert_eq!(submit["result"]["accepted"], true);
+
+    let intent = ui.next("ui/intent", DEFAULT_TAB).await;
+    assert_eq!(intent["intent"], "open_picker");
+    assert_eq!(intent["command"], "model");
+
+    let items = intent["items"].as_array().expect("picker items array");
+    let providers = crate::backends::primary_backends();
+    let expected_backends: Vec<&str> = providers.iter().map(|p| p.id()).collect();
+    assert_eq!(expected_backends, ["agy", "claude", "opencode", "codex"]);
+
+    let headers: Vec<&str> = items
+        .iter()
+        .filter(|i| i["header"] == true)
+        .map(|i| i["backend"].as_str().expect("header backend"))
+        .collect();
+    assert_eq!(headers, expected_backends);
+
+    let mut pos = 0;
+    for provider in providers {
+        let header = items.get(pos).expect("missing backend header");
+        assert_eq!(header["header"], true, "expected header at {pos}: {header}");
+        assert_eq!(header["backend"], provider.id());
+        assert_eq!(header["label"], provider.display_name());
+        pos += 1;
+
+        // Deliberate picker extra: OpenCode always offers DeepSeek Flash.
+        if provider.id() == "opencode"
+            && !provider
+                .default_models()
+                .iter()
+                .any(|m| m.id == "deepseek/deepseek-flash")
+        {
+            let item = items.get(pos).expect("missing deepseek-flash item");
+            assert_eq!(item["id"], "deepseek/deepseek-flash");
+            assert_eq!(item["backend"], "opencode");
+            pos += 1;
+        }
+
+        for model in provider.default_models() {
+            let item = items.get(pos).expect("missing model item");
+            assert_ne!(item["header"], true, "expected model at {pos}: {item}");
+            assert_eq!(item["backend"], provider.id());
+            assert_eq!(item["id"], model.id);
+            assert_eq!(item["value"], model.id);
+            assert_eq!(item["label"], model.id);
+            assert_eq!(item["description"], model.description);
+            assert_eq!(item["reasoning_levels"], json!(model.reasoning_levels));
+            pos += 1;
+        }
+    }
+    assert_eq!(pos, items.len(), "unexpected trailing picker items");
+}
+
+#[tokio::test]
 async fn settings_update_validates_and_preserves_unknown_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");

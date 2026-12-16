@@ -96,6 +96,12 @@ impl AccountBackend {
             Self::Agy => std::time::Duration::from_secs(300),
         }
     }
+
+    /// Whether adding an account of this family requires local interactive device login
+    /// (and therefore cannot be completed remotely, e.g. via Telegram).
+    pub fn requires_local_device_login(self) -> bool {
+        matches!(self, Self::Chatgpt)
+    }
 }
 
 /// One registered account.

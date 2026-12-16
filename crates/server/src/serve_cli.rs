@@ -17,6 +17,7 @@ use harness_core::proxy_proto::{CidrAllowlist, ProxyProtocolConfig};
 use crate::admin::ShellRecording;
 use crate::admin::agent::AdminAgentConfig;
 use crate::admin::{AdminServerConfig, run_admin_server};
+use crate::backends::cli_ids;
 use crate::config::{BackendPreset, parse_backend_name};
 use crate::fleet::audit::default_audit_path_for;
 use crate::fleet::proto::{FleetServerConfig, random_hex_secure};
@@ -43,6 +44,12 @@ use crate::tls::{TlsClientOptions, TlsServerOptions, generate_self_signed_cert};
 
 const DEFAULT_SERVER_PORT: u16 = 7878;
 const DEFAULT_ADMIN_PORT: u16 = 7879;
+
+fn backend_help() -> &'static str {
+    static HELP: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("ACP backend ({})", cli_ids().join(", ")));
+    HELP.as_str()
+}
 
 #[derive(Debug, Subcommand)]
 pub enum ServeCommand {
@@ -82,8 +89,7 @@ pub struct ServeArgs {
     #[arg(long, short = 'l')]
     pub listen: Option<String>,
 
-    /// ACP backend (agy, gemini, claude, claude-adapter, opencode, custom)
-    #[arg(long, value_parser = parse_backend_name)]
+    #[arg(long, value_parser = parse_backend_name, help = backend_help())]
     pub backend: Option<BackendPreset>,
 
     #[arg(long)]
@@ -1020,6 +1026,25 @@ mod tests {
         Cli::try_parse_from(std::iter::once("x").chain(args.iter().copied()))
             .unwrap()
             .serve
+    }
+
+    #[test]
+    fn standalone_serve_backend_help_and_aliases() {
+        let help = Cli::try_parse_from(["server", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains(&format!("ACP backend ({})", cli_ids().join(", "))));
+        for (id, preset) in [
+            ("opencode", BackendPreset::OpenCode),
+            (" OpenCode-ACP ", BackendPreset::OpenCode),
+            ("claude-acp", BackendPreset::Claude),
+            ("codex-acp", BackendPreset::Codex),
+        ] {
+            assert_eq!(parse(&["--backend", id]).backend, Some(preset));
+        }
+        assert!(Cli::try_parse_from(["server", "--backend", "open-code"]).is_err());
     }
 
     fn init(dir: &Path, profile: SecurityProfile, tls: bool) -> InitArgs {

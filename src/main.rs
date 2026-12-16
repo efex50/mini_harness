@@ -28,12 +28,12 @@ use harness_core::net_policy::{NetPolicy, PodmanPolicy};
 use mini_harness::acp::AcpSession;
 #[cfg(feature = "client")]
 use mini_harness::acp::callbacks::{HarnessEvent, PermissionDecision};
-#[cfg(any(feature = "client", feature = "server"))]
-use mini_harness::config::BackendPreset;
+#[cfg(feature = "client")]
+use mini_harness::backends::{cli_ids, codex::CODEX_ID, preset_id, provider_for};
 #[cfg(any(feature = "client", feature = "worker"))]
 use mini_harness::config::PermissionMode;
 #[cfg(feature = "client")]
-use mini_harness::config::{HarnessConfig, parse_backend_name};
+use mini_harness::config::{BackendPreset, HarnessConfig, parse_backend_name};
 #[cfg(feature = "client")]
 use mini_harness::fleet::ctl::{
     EXIT_CTL_ERR, OutputFormat, parse_duration_arg, parse_octal_mode, run_fleet_cancel,
@@ -78,49 +78,29 @@ use mini_harness::tools::{WorkspaceGuard, parse_harness_tool_spec};
 #[cfg(feature = "worker")]
 use mini_harness::worker_cli::{WorkerArgs, WorkerSubcommand};
 
-#[cfg(any(feature = "client", feature = "server"))]
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliBackend {
-    Agy,
-    Gemini,
-    Claude,
-    #[value(name = "claude-adapter")]
-    ClaudeAdapter,
-    #[value(name = "opencode")]
-    OpenCode,
-    #[value(name = "codex", alias = "codex-acp")]
-    Codex,
-    Custom,
-}
+#[cfg(feature = "client")]
+fn cli_backend_parser() -> impl clap::builder::TypedValueParser<Value = BackendPreset> {
+    use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 
-#[cfg(any(feature = "client", feature = "server"))]
-impl From<CliBackend> for BackendPreset {
-    fn from(value: CliBackend) -> Self {
-        match value {
-            CliBackend::Agy => BackendPreset::Agy,
-            CliBackend::Gemini => BackendPreset::Gemini,
-            CliBackend::Claude => BackendPreset::Claude,
-            CliBackend::ClaudeAdapter => BackendPreset::ClaudeAdapter,
-            CliBackend::OpenCode => BackendPreset::OpenCode,
-            CliBackend::Codex => BackendPreset::Codex,
-            CliBackend::Custom => BackendPreset::Custom,
+    let codex_aliases = provider_for(BackendPreset::Codex)
+        .expect("Codex provider")
+        .aliases();
+    PossibleValuesParser::new(cli_ids().into_iter().map(|id| {
+        let value = PossibleValue::new(id);
+        if id == CODEX_ID {
+            value.aliases(codex_aliases.iter().copied().filter(|&alias| alias != id))
+        } else {
+            value
         }
-    }
+    }))
+    .try_map(|id| parse_backend_name(&id))
 }
 
 #[cfg(feature = "client")]
-impl CliBackend {
-    fn label(self) -> &'static str {
-        match self {
-            CliBackend::Agy => "agy",
-            CliBackend::Gemini => "gemini",
-            CliBackend::Claude => "claude",
-            CliBackend::ClaudeAdapter => "claude-adapter",
-            CliBackend::OpenCode => "opencode",
-            CliBackend::Codex => "codex",
-            CliBackend::Custom => "custom",
-        }
-    }
+fn advise_backend_help() -> &'static str {
+    static HELP: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("Backend preset ({})", cli_ids().join(", ")));
+    HELP.as_str()
 }
 
 #[cfg(any(feature = "client", feature = "worker"))]
@@ -253,8 +233,8 @@ struct Cli {
 
     /// Backend preset (defaults to agy, or resolved from --role when --role is given)
     #[cfg(feature = "client")]
-    #[arg(long, value_enum)]
-    backend: Option<CliBackend>,
+    #[arg(long, value_parser = cli_backend_parser())]
+    backend: Option<BackendPreset>,
 
     /// Pinned account name (select-only)
     #[cfg(feature = "client")]
@@ -421,8 +401,8 @@ enum Commands {
         #[command(flatten)]
         tls: TlsClientArgs,
 
-        #[arg(long, value_enum)]
-        backend: Option<CliBackend>,
+        #[arg(long, value_parser = cli_backend_parser())]
+        backend: Option<BackendPreset>,
 
         /// Role preset (`fast`, `coder`, `designer`, `research`, `middle-manager`, or `role/backend`) resolved by the server
         #[arg(long, value_name = "ROLE", value_parser = parse_remote_role_arg)]
@@ -741,8 +721,7 @@ struct AdviseArgs {
     #[arg(long, value_name = "ROLE", value_parser = SubagentRole::parse)]
     role: Option<SubagentRole>,
 
-    /// Backend preset (agy, gemini, claude, claude-adapter, opencode, codex, custom)
-    #[arg(short = 'b', long, value_parser = parse_backend_name)]
+    #[arg(short = 'b', long, value_parser = parse_backend_name, help = advise_backend_help())]
     backend: Option<BackendPreset>,
 
     /// Model name or <backend>/<model> (e.g. claude/opus, agy/claude-opus-5-5)
@@ -1115,13 +1094,13 @@ async fn real_main() -> anyhow::Result<()> {
             let remote_tls = tls.into_options();
             let guard = WorkspaceGuard::new(cwd, allow_outside_workspace)?;
             let resume_session = resolve_resume_arg(resume, continue_last, guard.root())?;
-            let preset_opt: Option<BackendPreset> = backend.map(Into::into);
             let backend_label = backend
-                .map(|b| b.label().to_string())
+                .map(preset_id)
+                .map(str::to_owned)
                 .or_else(|| role.as_ref().map(|r| format!("role:{r}")))
                 .unwrap_or_else(|| "remote-default".to_string());
             let (remote_role, remote_backend_override) =
-                resolve_remote_role_and_backend(role, preset_opt)?;
+                resolve_remote_role_and_backend(role, backend)?;
             let use_repl = should_use_repl(repl);
             let interactive = prompt.is_none()
                 && (use_repl || (io::stdout().is_terminal() && io::stdin().is_terminal()));
@@ -2599,7 +2578,7 @@ struct ResolvedCliTarget {
 #[cfg(feature = "client")]
 fn resolve_root_target_with<F>(
     role: Option<SubagentRole>,
-    backend: Option<CliBackend>,
+    backend: Option<BackendPreset>,
     cmd: Option<&str>,
     model: Option<&str>,
     reasoning: Option<&str>,
@@ -2624,7 +2603,7 @@ where
 #[cfg(feature = "client")]
 fn resolve_root_target_with_eval<F>(
     role: Option<SubagentRole>,
-    backend: Option<CliBackend>,
+    backend: Option<BackendPreset>,
     cmd: Option<&str>,
     model: Option<&str>,
     reasoning: Option<&str>,
@@ -2650,7 +2629,7 @@ where
 #[allow(dead_code)]
 fn resolve_root_target_with_candidates<F>(
     role: Option<SubagentRole>,
-    backend: Option<CliBackend>,
+    backend: Option<BackendPreset>,
     cmd: Option<&str>,
     model: Option<&str>,
     reasoning: Option<&str>,
@@ -2676,7 +2655,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn resolve_root_target_inner<F>(
     role: Option<SubagentRole>,
-    backend: Option<CliBackend>,
+    backend: Option<BackendPreset>,
     cmd: Option<&str>,
     model: Option<&str>,
     reasoning: Option<&str>,
@@ -2703,7 +2682,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn resolve_root_target_inner_eval<F>(
     role: Option<SubagentRole>,
-    backend: Option<CliBackend>,
+    backend: Option<BackendPreset>,
     cmd: Option<&str>,
     model: Option<&str>,
     reasoning: Option<&str>,
@@ -2715,12 +2694,12 @@ where
     F: Fn(&str, Option<&str>, Option<&str>) -> mini_harness::accounts::CandidateQuotaEval,
 {
     let Some(role) = role else {
-        let chosen = backend.unwrap_or(CliBackend::Agy);
+        let chosen = backend.unwrap_or(BackendPreset::Agy);
         // A command override must still apply the Codex session mode.
         let (effective_backend, backend_label) = match (chosen, cmd) {
-            (CliBackend::Codex, _) => (BackendPreset::Codex, chosen.label().to_string()),
+            (BackendPreset::Codex, _) => (chosen, preset_id(chosen).to_string()),
             (_, Some(command)) => (BackendPreset::Custom, format!("custom:{command}")),
-            (_, None) => (chosen.into(), chosen.label().to_string()),
+            (_, None) => (chosen, preset_id(chosen).to_string()),
         };
         return Ok(ResolvedCliTarget {
             backend: effective_backend,
@@ -2741,7 +2720,7 @@ where
     let selection = if use_default_candidates {
         roles::resolve_role_with_loaded_eval(
             Some(role.as_str()),
-            backend.map(CliBackend::label),
+            backend.map(preset_id),
             model,
             reasoning,
             cmd.is_some(),
@@ -2752,7 +2731,7 @@ where
     } else {
         roles::resolve_role_with_loaded(
             Some(role.as_str()),
-            backend.map(CliBackend::label),
+            backend.map(preset_id),
             model,
             reasoning,
             cmd.is_some(),
@@ -3778,7 +3757,7 @@ mod tests {
         assert_eq!(role.as_deref(), Some("coder/claude"));
         assert_eq!(account.as_deref(), Some("acc_1"));
         let (remote_role, backend_override) =
-            resolve_remote_role_and_backend(role, backend.map(Into::into)).unwrap();
+            resolve_remote_role_and_backend(role, backend).unwrap();
         assert_eq!(remote_role.as_deref(), Some("coder"));
         assert_eq!(backend_override, Some(BackendPreset::Claude));
 
@@ -3803,7 +3782,7 @@ mod tests {
         let Some(Commands::Connect { role, backend, .. }) = conflict.command else {
             panic!("expected Connect subcommand");
         };
-        assert!(resolve_remote_role_and_backend(role, backend.map(Into::into)).is_err());
+        assert!(resolve_remote_role_and_backend(role, backend).is_err());
 
         for bad in [
             vec!["mini_harness", "connect", "efeserver", "--role", "wizard"],
@@ -3906,7 +3885,7 @@ mod tests {
         // Explicit --backend overrides auto-picked backend.
         let explicit_backend = resolve_root_target_with(
             Some(SubagentRole::Fast),
-            Some(CliBackend::Claude),
+            Some(BackendPreset::Claude),
             None,
             None,
             None,
@@ -3941,6 +3920,54 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("rerouted to `agy`")
+        );
+    }
+
+    #[test]
+    fn root_backend_cli_preserves_values_and_aliases() {
+        let help = Cli::try_parse_from(["mini_harness", "--help"])
+            .unwrap_err()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains(&format!("[possible values: {}]", cli_ids().join(", "))));
+        for id in cli_ids().into_iter().chain(["codex-acp"]) {
+            let cli = Cli::try_parse_from(["mini_harness", "--backend", id]).unwrap();
+            let preset = Some(parse_backend_name(id).unwrap());
+            assert_eq!(cli.backend, preset);
+
+            let cli =
+                Cli::try_parse_from(["mini_harness", "connect", "host", "--backend", id]).unwrap();
+            let Some(Commands::Connect { backend, .. }) = cli.command else {
+                panic!("expected Connect subcommand");
+            };
+            assert_eq!(backend, preset);
+        }
+        for id in [
+            "open-code",
+            "opencode-acp",
+            "claude-acp",
+            "CODEX",
+            " codex ",
+        ] {
+            let err = Cli::try_parse_from(["mini_harness", "--backend", id]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{id}");
+        }
+    }
+
+    #[test]
+    fn advise_backend_cli_keeps_provider_aliases() {
+        for id in ["opencode", "opencode-acp"] {
+            let cli =
+                Cli::try_parse_from(["mini_harness", "advise", "--backend", id, "Review"]).unwrap();
+            let Some(Commands::Advise(args)) = cli.command else {
+                panic!("expected Advise subcommand");
+            };
+            assert_eq!(args.backend, Some(BackendPreset::OpenCode));
+        }
+        assert!(Cli::try_parse_from(["mini_harness", "advise", "--backend", "open-code"]).is_err());
+        assert_eq!(
+            BackendPreset::from_str("open-code", false).unwrap(),
+            BackendPreset::OpenCode
         );
     }
 
@@ -4133,11 +4160,36 @@ mod tests {
 mod serve_skills_tests {
     use super::*;
     use clap::CommandFactory;
+    use mini_harness::backends::cli_ids;
+    use mini_harness::config::BackendPreset;
     use skills_cli::SkillsCommand;
 
     #[test]
     fn clap_command_tree_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn embedded_serve_backend_cli_keeps_provider_aliases() {
+        for (id, preset) in [
+            ("opencode", BackendPreset::OpenCode),
+            ("opencode-acp", BackendPreset::OpenCode),
+            ("claude-acp", BackendPreset::Claude),
+            ("codex", BackendPreset::Codex),
+            ("codex-acp", BackendPreset::Codex),
+        ] {
+            let cli = Cli::try_parse_from(["mini_harness", "serve", "--backend", id]).unwrap();
+            let Some(Commands::Serve(ServeCli::Server(args))) = cli.command else {
+                panic!("expected Serve subcommand");
+            };
+            assert_eq!(args.backend, Some(preset));
+        }
+        assert!(Cli::try_parse_from(["mini_harness", "serve", "--backend", "open-code"]).is_err());
+        let help = Cli::try_parse_from(["mini_harness", "serve", "--help"])
+            .unwrap_err()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains(&format!("ACP backend ({})", cli_ids().join(", "))));
     }
 
     #[test]

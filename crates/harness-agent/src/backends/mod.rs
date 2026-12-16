@@ -1,12 +1,20 @@
+pub(crate) mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
 pub mod opencode;
+pub mod preferences;
+pub mod selection;
 
 use std::collections::HashSet;
 
 use crate::acp::types::ModelInfo;
 use crate::config::BackendPreset;
+
+pub use catalog::{
+    account_family, all_backends, auto_backends, cli_ids, find_backend, picker_backends, preset_id,
+    primary_backends, provider_for, role_id,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogModel {
@@ -53,51 +61,6 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     {
         true
     }
-}
-
-pub fn all_backends() -> Vec<&'static dyn BackendProvider> {
-    vec![
-        &gemini::AGY_BACKEND,
-        &gemini::GEMINI_BACKEND,
-        &claude::CLAUDE_BACKEND,
-        &claude::CLAUDE_ADAPTER_BACKEND,
-        &opencode::OPENCODE_BACKEND,
-        &codex::CODEX_BACKEND,
-    ]
-}
-
-pub fn picker_backends() -> Vec<&'static dyn BackendProvider> {
-    vec![
-        &gemini::AGY_BACKEND,
-        &claude::CLAUDE_BACKEND,
-        &codex::CODEX_BACKEND,
-    ]
-}
-
-pub fn provider_for(preset: BackendPreset) -> Option<&'static dyn BackendProvider> {
-    match preset {
-        BackendPreset::Agy => Some(&gemini::AGY_BACKEND),
-        BackendPreset::Gemini => Some(&gemini::GEMINI_BACKEND),
-        BackendPreset::Claude => Some(&claude::CLAUDE_BACKEND),
-        BackendPreset::ClaudeAdapter => Some(&claude::CLAUDE_ADAPTER_BACKEND),
-        BackendPreset::OpenCode => Some(&opencode::OPENCODE_BACKEND),
-        BackendPreset::Codex => Some(&codex::CODEX_BACKEND),
-        BackendPreset::Custom => None,
-    }
-}
-
-pub fn find_backend(name: &str) -> Option<&'static dyn BackendProvider> {
-    let needle = name.trim();
-    if needle.is_empty() {
-        return None;
-    }
-    all_backends().into_iter().find(|provider| {
-        provider.id().eq_ignore_ascii_case(needle)
-            || provider
-                .aliases()
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(needle))
-    })
 }
 
 pub fn catalog_models_for(preset: BackendPreset) -> Vec<ModelInfo> {
@@ -156,85 +119,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_lookup_and_picker_backends() {
-        assert_eq!(all_backends().len(), 6);
+    fn catalog_defaults_match_each_provider_in_order() {
+        for provider in all_backends() {
+            let preset = provider.preset();
+            let models = catalog_models_for(preset);
+            let actual: Vec<_> = models
+                .iter()
+                .map(|model| {
+                    (
+                        model.id.as_str(),
+                        model.name.as_str(),
+                        model.description.as_deref(),
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = provider
+                .default_models()
+                .iter()
+                .map(|model| (model.id, model.name, Some(model.description)))
+                .collect();
+            assert_eq!(actual, expected, "{preset}");
 
-        let picker_ids: Vec<&str> = picker_backends().iter().map(|b| b.id()).collect();
-        assert_eq!(picker_ids, vec!["agy", "claude", "codex"]);
-
-        assert_eq!(find_backend("agy").unwrap().preset(), BackendPreset::Agy);
-        assert_eq!(
-            find_backend("ANTIGRAVITY").unwrap().preset(),
-            BackendPreset::Agy
-        );
-        assert_eq!(
-            find_backend("gemini-acp").unwrap().preset(),
-            BackendPreset::Gemini
-        );
-        assert_eq!(
-            find_backend("Claude-ACP").unwrap().preset(),
-            BackendPreset::Claude
-        );
-        assert_eq!(
-            find_backend("claude-agent-acp").unwrap().preset(),
-            BackendPreset::ClaudeAdapter
-        );
-        assert_eq!(
-            find_backend("opencode").unwrap().preset(),
-            BackendPreset::OpenCode
-        );
-        assert_eq!(
-            find_backend("OpenCode-ACP").unwrap().preset(),
-            BackendPreset::OpenCode
-        );
-        assert_eq!(find_backend("opencode").unwrap().id(), "opencode");
-        assert!(find_backend("custom").is_none());
-        assert!(find_backend("unknown").is_none());
-
-        assert!(provider_for(BackendPreset::Custom).is_none());
-        assert_eq!(provider_for(BackendPreset::Gemini).unwrap().id(), "gemini");
-        assert_eq!(
-            provider_for(BackendPreset::OpenCode).unwrap().id(),
-            "opencode"
-        );
-    }
-
-    #[test]
-    fn catalog_models_include_expected_entries() {
-        let agy_ids: Vec<String> = catalog_models_for(BackendPreset::Agy)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert!(agy_ids.contains(&"gemini-4-neon".to_string()));
-        assert!(agy_ids.contains(&"gemini-4-hydrogen".to_string()));
-
-        let gemini_ids: Vec<String> = catalog_models_for(BackendPreset::Gemini)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(agy_ids, gemini_ids);
-
-        let claude_ids: Vec<String> = catalog_models_for(BackendPreset::Claude)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert!(claude_ids.contains(&"opus".to_string()));
-        assert!(claude_ids.contains(&"sonnet".to_string()));
-
-        let adapter_ids: Vec<String> = catalog_models_for(BackendPreset::ClaudeAdapter)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert_eq!(claude_ids, adapter_ids);
-
-        let opencode_ids: Vec<String> = catalog_models_for(BackendPreset::OpenCode)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert!(opencode_ids.contains(&"opencode/big-pickle".to_string()));
-        assert!(opencode_ids.iter().all(|id| id.starts_with("opencode/")));
+            let levels = default_reasoning_levels_for(preset);
+            let actual: Vec<_> = levels
+                .iter()
+                .map(|level| {
+                    (
+                        level.id.as_str(),
+                        level.name.as_str(),
+                        level.description.as_deref(),
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = provider
+                .default_reasoning_levels()
+                .iter()
+                .map(|&level| (level, level, None))
+                .collect();
+            assert_eq!(actual, expected, "{preset}");
+        }
 
         assert!(catalog_models_for(BackendPreset::Custom).is_empty());
+        assert!(default_reasoning_levels_for(BackendPreset::Custom).is_empty());
     }
 
     #[test]

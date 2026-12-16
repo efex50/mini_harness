@@ -1226,3 +1226,432 @@ fn validation_rejects_collisions_and_invalid_descriptors() {
         ));
     }
 }
+
+fn extract_single_quoted_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some((_, after_open)) = rest.split_once('\'') {
+        let Some((token, after_close)) = after_open.split_once('\'') else {
+            break;
+        };
+        out.push(token.to_string());
+        rest = after_close;
+    }
+    out
+}
+
+fn extract_backticked_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some((_, after_open)) = rest.split_once('`') {
+        let Some((token, after_close)) = after_open.split_once('`') else {
+            break;
+        };
+        out.push(token.to_string());
+        rest = after_close;
+    }
+    out
+}
+
+fn json_string_array(val: &Value) -> Vec<String> {
+    val.as_array()
+        .expect("JSON array")
+        .iter()
+        .map(|v| v.as_str().expect("string item").to_string())
+        .collect()
+}
+
+fn assert_same_action_set(actual: &[String], expected: &[&str], context: &str) {
+    let mut actual_sorted: Vec<&str> = actual.iter().map(String::as_str).collect();
+    actual_sorted.sort_unstable();
+    let mut expected_sorted: Vec<&str> = expected.to_vec();
+    expected_sorted.sort_unstable();
+    assert_eq!(actual_sorted, expected_sorted, "{context}");
+}
+
+#[test]
+fn schema_action_enums_and_descriptions_match_registries() {
+    use crate::admin::tools::{
+        ADMIN_CONNECTIONS_ACTIONS, ADMIN_CONNECTIONS_DISCONNECT_ACTION, ADMIN_TOKENS_ACTIONS,
+        ADMIN_TOKENS_MUTATION_ACTIONS, FLEET_ACTIONS, TELEGRAM_ACTION_LIST, TELEGRAM_ACTION_STATUS,
+        TELEGRAM_ACTIONS, is_telegram_read_action, main_telegram_tool_schema, telegram_tool_schema,
+    };
+    use crate::bugs::{BugKind, BugStatus, Severity};
+    use crate::knowledge::bootstrap::{CRATE_DOC_NAMES, MODULE_DOC_NAMES, ROOT_DOC_NAME};
+    use crate::knowledge::{LinkKind, LinkRelation, MAX_LINKS_PER_PAGE, PageKind};
+    use crate::main_agent::schedule::{MAX_DELAY_SECS, MIN_DELAY_SECS, MIN_INTERVAL_SECS};
+    use crate::main_agent::store::{MEMORY_ENTRY_MAX_BYTES, MEMORY_TOTAL_MAX_BYTES};
+    use crate::main_agent::tools::{
+        BUG_REPORT_ACTIONS, DIAGNOSTICS_ACTIONS, HANDOFF_ACTIONS, KNOWLEDGE_ACTIONS,
+        MAIN_ADMIN_TOKENS_ACTIONS, MAIN_MEMORY_ACTIONS, PROJECT_ACTIONS, PROVISION_ACTIONS,
+        SCHEDULE_ACTIONS, UPDATE_REQUEST_ACTIONS,
+    };
+    use crate::provision::Profile;
+    use workflow_core::{DesignLoop, Direct, Workflow, WorkflowRegistry};
+
+    let main_map = schema_map(main_tool_schemas());
+    let admin_map = schema_map(admin_mcp_schemas(false, AdminMcpOptions::default(), true));
+    let tg_admin_map = schema_map(profile_schemas(
+        ServerSurface::TelegramAdmin,
+        SurfaceOffers::telegram_admin(true),
+    ));
+
+    // admin_tokens (Admin vs Main)
+    let admin_tokens = &admin_map["admin_tokens"];
+    assert_eq!(
+        json_string_array(&admin_tokens["inputSchema"]["properties"]["action"]["enum"]),
+        ADMIN_TOKENS_ACTIONS
+    );
+    assert_eq!(
+        extract_single_quoted_tokens(
+            admin_tokens["inputSchema"]["properties"]["action"]["description"]
+                .as_str()
+                .unwrap()
+        ),
+        ADMIN_TOKENS_ACTIONS
+    );
+    let (_, req_for) = admin_tokens["inputSchema"]["properties"]["id"]["description"]
+        .as_str()
+        .unwrap()
+        .split_once("required for ")
+        .unwrap();
+    assert_eq!(
+        extract_single_quoted_tokens(req_for),
+        ADMIN_TOKENS_MUTATION_ACTIONS
+    );
+    assert_eq!(
+        json_string_array(&main_map["admin_tokens"]["inputSchema"]["properties"]["action"]["enum"]),
+        MAIN_ADMIN_TOKENS_ACTIONS
+    );
+    for &act in MAIN_ADMIN_TOKENS_ACTIONS {
+        assert!(
+            is_admin_tool_read_only("admin_tokens", &json!({ "action": act })),
+            "Main admin_tokens `{act}` must be read-only"
+        );
+    }
+
+    // admin_connections
+    let admin_conns = &admin_map["admin_connections"];
+    assert_eq!(
+        json_string_array(&admin_conns["inputSchema"]["properties"]["action"]["enum"]),
+        ADMIN_CONNECTIONS_ACTIONS
+    );
+    assert_eq!(
+        extract_single_quoted_tokens(
+            admin_conns["inputSchema"]["properties"]["action"]["description"]
+                .as_str()
+                .unwrap()
+        ),
+        ADMIN_CONNECTIONS_ACTIONS
+    );
+    assert_eq!(
+        extract_single_quoted_tokens(
+            admin_conns["inputSchema"]["properties"]["conn_id"]["description"]
+                .as_str()
+                .unwrap()
+        ),
+        vec![ADMIN_CONNECTIONS_DISCONNECT_ACTION]
+    );
+
+    // fleet (tool examples from remote_workspace_tools() + FLEET_ACTIONS)
+    for (label, schema) in [("admin", &admin_map["fleet"]), ("main", &main_map["fleet"])] {
+        assert_eq!(
+            json_string_array(&schema["inputSchema"]["properties"]["action"]["enum"]),
+            FLEET_ACTIONS,
+            "{label} fleet action enum"
+        );
+        assert_eq!(
+            extract_single_quoted_tokens(
+                schema["inputSchema"]["properties"]["action"]["description"]
+                    .as_str()
+                    .unwrap()
+            ),
+            FLEET_ACTIONS,
+            "{label} fleet action description"
+        );
+        let tool_desc = schema["inputSchema"]["properties"]["tool_name"]["description"]
+            .as_str()
+            .unwrap();
+        let (_, after_prefix) = tool_desc.split_once("Harness tool name (").unwrap();
+        let (examples, _) = after_prefix.split_once(", etc.)").unwrap();
+        let rendered_tools = extract_single_quoted_tokens(examples);
+        let expected_tools: Vec<String> = remote_workspace_tools()
+            .map(|spec| spec.meta.name.to_string())
+            .collect();
+        assert_eq!(
+            rendered_tools, expected_tools,
+            "{label} fleet tool_name examples"
+        );
+    }
+
+    // telegram (profile-accurate approval text, list alias, action enum parity)
+    assert_eq!(admin_map["telegram"], telegram_tool_schema());
+    assert_eq!(tg_admin_map["telegram"], telegram_tool_schema());
+    assert_eq!(main_map["telegram"], main_telegram_tool_schema());
+
+    for (surface, schema) in [
+        (ServerSurface::AdminMcp, &admin_map["telegram"]),
+        (ServerSurface::TelegramAdmin, &tg_admin_map["telegram"]),
+        (ServerSurface::Main, &main_map["telegram"]),
+    ] {
+        let action_enum = json_string_array(&schema["inputSchema"]["properties"]["action"]["enum"]);
+        assert_eq!(action_enum, TELEGRAM_ACTIONS, "{surface:?} telegram enum");
+        assert!(
+            action_enum.iter().any(|a| a == TELEGRAM_ACTION_LIST),
+            "{surface:?} telegram enum must include `{TELEGRAM_ACTION_LIST}`"
+        );
+        assert_same_action_set(
+            &extract_single_quoted_tokens(
+                schema["inputSchema"]["properties"]["action"]["description"]
+                    .as_str()
+                    .unwrap(),
+            ),
+            TELEGRAM_ACTIONS,
+            "telegram action description",
+        );
+        assert_eq!(
+            schema["inputSchema"]["properties"]["commands"]["maxItems"],
+            json!(crate::telegram::types::MAX_BOT_COMMANDS)
+        );
+
+        let desc = schema["description"].as_str().unwrap();
+        assert!(
+            desc.contains(&format!(
+                "`{TELEGRAM_ACTION_LIST}` is an alias for `{TELEGRAM_ACTION_STATUS}`"
+            )),
+            "{surface:?} missing list alias note: {desc}"
+        );
+
+        let expected_approval: Vec<&str> = TELEGRAM_ACTIONS
+            .iter()
+            .copied()
+            .filter(|act| {
+                required_approval(surface, "telegram", &json!({ "action": act })).is_some()
+            })
+            .collect();
+        let expected_autonomous_writes: Vec<&str> = TELEGRAM_ACTIONS
+            .iter()
+            .copied()
+            .filter(|act| {
+                let args = json!({ "action": act });
+                !is_telegram_read_action(&args)
+                    && required_approval(surface, "telegram", &args).is_none()
+                    && (surface != ServerSurface::Main
+                        || main_mode_allows(MainApprovalMode::AutoSafe, "telegram", &args))
+            })
+            .collect();
+
+        let (_, approval_tail) = desc.rsplit_once(". ").unwrap();
+        let (needs_clause, after_needs) = approval_tail.split_once(" need Admin approval").unwrap();
+        let listed_approval = extract_backticked_tokens(needs_clause);
+        assert_eq!(
+            listed_approval, expected_approval,
+            "{surface:?} telegram approval clause: {desc}"
+        );
+        if expected_autonomous_writes.is_empty() {
+            assert!(
+                !desc.contains("autonomous"),
+                "{surface:?} unexpectedly mentions autonomous: {desc}"
+            );
+        } else {
+            assert!(
+                after_needs.contains("autonomous"),
+                "{surface:?} missing autonomous note: {desc}"
+            );
+            let listed_autonomous = extract_backticked_tokens(after_needs);
+            assert_eq!(
+                listed_autonomous, expected_autonomous_writes,
+                "{surface:?} telegram autonomous clause: {desc}"
+            );
+        }
+    }
+
+    // Main orchestration schemas
+    for (tool, expected_actions) in [
+        ("provision", PROVISION_ACTIONS),
+        ("update_request", UPDATE_REQUEST_ACTIONS),
+        ("project", PROJECT_ACTIONS),
+        ("handoff", HANDOFF_ACTIONS),
+        ("main_memory", MAIN_MEMORY_ACTIONS),
+        ("knowledge", KNOWLEDGE_ACTIONS),
+        ("bug_report", BUG_REPORT_ACTIONS),
+        ("schedule", SCHEDULE_ACTIONS),
+        ("diagnostics", DIAGNOSTICS_ACTIONS),
+    ] {
+        assert_eq!(
+            json_string_array(&main_map[tool]["inputSchema"]["properties"]["action"]["enum"]),
+            expected_actions,
+            "{tool} action enum"
+        );
+    }
+
+    let expected_profiles: Vec<Value> = [Profile::Restricted, Profile::Full]
+        .iter()
+        .map(|p| serde_json::to_value(p).unwrap())
+        .collect();
+    assert_eq!(
+        main_map["provision"]["inputSchema"]["properties"]["profile"]["enum"],
+        Value::Array(expected_profiles)
+    );
+
+    assert_eq!(
+        main_map["update_request"]["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["source", "binary"])
+    );
+    let update_desc = main_map["update_request"]["description"].as_str().unwrap();
+    assert!(update_desc.contains("`mode=source`"));
+    assert!(update_desc.contains("`mode=binary`"));
+
+    let project_desc = main_map["project"]["description"].as_str().unwrap();
+    assert!(project_desc.contains("`approvals_list`"));
+    assert!(project_desc.contains("`annotate`"));
+
+    let handoff = &main_map["handoff"];
+    assert_eq!(
+        json_string_array(&handoff["inputSchema"]["properties"]["workflow"]["enum"]),
+        WorkflowRegistry::with_builtins().names()
+    );
+    let handoff_desc = handoff["description"].as_str().unwrap();
+    assert!(handoff_desc.contains(&format!("`{}`", Direct.name())));
+    assert!(handoff_desc.contains(&format!("`{}`", DesignLoop.name())));
+    assert!(handoff_desc.contains("`list`"));
+    assert!(handoff_desc.contains("`transcript`"));
+
+    let mem_desc = main_map["main_memory"]["description"].as_str().unwrap();
+    assert!(mem_desc.contains(&format!("{} KiB each", MEMORY_ENTRY_MAX_BYTES / 1024)));
+    assert!(mem_desc.contains(&format!("{} KiB total", MEMORY_TOTAL_MAX_BYTES / 1024)));
+
+    let kb = &main_map["knowledge"];
+    let kb_desc = kb["description"].as_str().unwrap();
+    assert!(kb_desc.contains(ROOT_DOC_NAME));
+    for name in CRATE_DOC_NAMES.iter().chain(MODULE_DOC_NAMES.iter()) {
+        assert!(
+            kb_desc.contains(name),
+            "knowledge missing `{name}`: {kb_desc}"
+        );
+    }
+    assert!(kb_desc.contains("`links`"));
+    assert_eq!(
+        kb["inputSchema"]["properties"]["links"]["maxItems"],
+        json!(MAX_LINKS_PER_PAGE)
+    );
+    assert_eq!(
+        json_string_array(&kb["inputSchema"]["properties"]["kind"]["enum"]),
+        [
+            PageKind::Architecture.as_str(),
+            PageKind::Decision.as_str(),
+            PageKind::Runbook.as_str(),
+            PageKind::Handoff.as_str(),
+            PageKind::Changelog.as_str(),
+            PageKind::Note.as_str(),
+        ]
+    );
+    assert_eq!(
+        json_string_array(&kb["inputSchema"]["properties"]["link_kind"]["enum"]),
+        [
+            LinkKind::Page.as_str(),
+            LinkKind::RepoFile.as_str(),
+            LinkKind::Url.as_str(),
+        ]
+    );
+    assert_eq!(
+        json_string_array(&kb["inputSchema"]["properties"]["relation"]["enum"]),
+        [
+            LinkRelation::Related.as_str(),
+            LinkRelation::Child.as_str(),
+            LinkRelation::Parent.as_str(),
+            LinkRelation::SeeAlso.as_str(),
+            LinkRelation::Supersedes.as_str(),
+            LinkRelation::Reference.as_str(),
+        ]
+    );
+
+    let bugs = &main_map["bug_report"];
+    assert_eq!(
+        json_string_array(&bugs["inputSchema"]["properties"]["kind"]["enum"]),
+        [BugKind::Bug.as_str(), BugKind::Limitation.as_str()]
+    );
+    assert_eq!(
+        json_string_array(&bugs["inputSchema"]["properties"]["severity"]["enum"]),
+        [
+            Severity::Low.as_str(),
+            Severity::Medium.as_str(),
+            Severity::High.as_str(),
+            Severity::Critical.as_str(),
+        ]
+    );
+    assert_eq!(
+        json_string_array(&bugs["inputSchema"]["properties"]["status"]["enum"]),
+        [
+            BugStatus::Open.as_str(),
+            BugStatus::Fixing.as_str(),
+            BugStatus::Fixed.as_str(),
+            BugStatus::Wontfix.as_str(),
+            BugStatus::NeedsHuman.as_str(),
+        ]
+    );
+
+    let sched = &main_map["schedule"]["inputSchema"]["properties"];
+    assert_eq!(sched["delay_secs"]["minimum"], json!(MIN_DELAY_SECS));
+    assert_eq!(sched["delay_secs"]["maximum"], json!(MAX_DELAY_SECS));
+    assert_eq!(sched["interval_secs"]["minimum"], json!(MIN_INTERVAL_SECS));
+    assert_eq!(sched["interval_secs"]["maximum"], json!(MAX_DELAY_SECS));
+
+    let diag_desc = main_map["diagnostics"]["description"].as_str().unwrap();
+    assert!(diag_desc.contains(DIAGNOSTICS_ACTIONS[0]));
+}
+
+#[test]
+fn schemas_render_deterministically() {
+    let default_opts = AdminMcpOptions::default();
+    let ask_opts = AdminMcpOptions {
+        with_ask_human: true,
+        ..AdminMcpOptions::default()
+    };
+
+    let render_pairs = [
+        (
+            admin_tool_schemas_with_opts(default_opts),
+            admin_tool_schemas_with_opts(default_opts),
+        ),
+        (
+            admin_tool_schemas_with_opts(ask_opts),
+            admin_tool_schemas_with_opts(ask_opts),
+        ),
+        (
+            admin_mcp_schemas(false, default_opts, true),
+            admin_mcp_schemas(false, default_opts, true),
+        ),
+        (
+            admin_mcp_schemas(true, default_opts, true),
+            admin_mcp_schemas(true, default_opts, true),
+        ),
+        (
+            profile_schemas(
+                ServerSurface::TelegramAdmin,
+                SurfaceOffers::telegram_admin(true),
+            ),
+            profile_schemas(
+                ServerSurface::TelegramAdmin,
+                SurfaceOffers::telegram_admin(true),
+            ),
+        ),
+        (main_tool_schemas(), main_tool_schemas()),
+    ];
+
+    for (first, second) in render_pairs {
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
+    }
+
+    assert_eq!(
+        serde_json::to_string(&crate::admin::tools::telegram_tool_schema()).unwrap(),
+        serde_json::to_string(&crate::admin::tools::telegram_tool_schema()).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::admin::tools::main_telegram_tool_schema()).unwrap(),
+        serde_json::to_string(&crate::admin::tools::main_telegram_tool_schema()).unwrap()
+    );
+}

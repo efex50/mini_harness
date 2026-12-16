@@ -8,7 +8,10 @@ use harness_core::tools::{
     CORE_WORKSPACE_TOOLS, ToolGroup, Toolset, WorkspaceSurface, workspace_tool_descriptor,
     workspace_tool_names,
 };
-use mini_harness::settings::{CONFIGURABLE_ROLE_CANDIDATES, SUBAGENT_ROLES};
+use mini_harness::backends::selection::agent_help_ids;
+use mini_harness::backends::{account_family, auto_backends, preset_id, provider_for};
+use mini_harness::config::BackendPreset;
+use mini_harness::settings::{CONFIGURABLE_ROLE_CANDIDATES, SUBAGENT_ROLES, default_role_model};
 use mini_harness::tools::roles::ROLE_CUSTOM;
 use mini_harness::tools::{EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, INBOX_TOOL, SubagentAction};
 
@@ -91,12 +94,47 @@ fn default_toolsets() -> Vec<&'static str> {
         .collect()
 }
 
+fn codex_role_defaults(backend: &str) -> String {
+    let target = |role| {
+        let defaults = default_role_model(role, backend).expect("Codex role default");
+        match defaults.reasoning {
+            Some(level) => format!("{} ({level})", defaults.model),
+            None => defaults.model,
+        }
+    };
+    let coder = target("coder");
+    let designer = target("designer");
+    let advisor = target("advisor");
+    let design_roles = if designer == advisor {
+        format!("designer/advisor={designer}")
+    } else {
+        format!("designer={designer}, advisor={advisor}")
+    };
+    let fast = target("fast");
+    let research = target("research");
+    format!("coder={coder}, {design_roles},\n  fast={fast}, research={research}")
+}
+
 fn format_agent_help_with(inputs: &AgentHelpInputs<'_>) -> String {
     let cli_roles = inputs.cli_roles.join("|");
+    let backend_ids = agent_help_ids().join("|");
+    let codex_backend = preset_id(BackendPreset::Codex);
+    let codex_levels = provider_for(BackendPreset::Codex)
+        .expect("Codex provider")
+        .default_reasoning_levels()
+        .join(", ");
+    let codex_defaults = codex_role_defaults(codex_backend);
+    let codex_family = account_family(BackendPreset::Codex)
+        .expect("Codex account family")
+        .label();
     let mut help = render_template(
         AGENT_HELP_INTRO,
         &[
             ("cli_roles", &cli_roles),
+            ("backend_ids", &backend_ids),
+            ("codex_backend", codex_backend),
+            ("codex_levels", &codex_levels),
+            ("codex_defaults", &codex_defaults),
             ("subagent_tool", inputs.subagent_tool),
         ],
     );
@@ -126,6 +164,27 @@ fn format_agent_help_with(inputs: &AgentHelpInputs<'_>) -> String {
         .map(|role| format!("`{role}`"))
         .collect::<Vec<_>>()
         .join(", ");
+    let mut families = Vec::new();
+    for family in auto_backends()
+        .into_iter()
+        .filter_map(|provider| account_family(provider.preset()))
+    {
+        if !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    let provider_families = families
+        .into_iter()
+        .map(|family| {
+            let label = family.label();
+            if label == codex_family {
+                format!("{label} (serves the {codex_backend} backend)")
+            } else {
+                label.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     help.push_str(&render_template(
         AGENT_HELP_REST,
         &[
@@ -135,6 +194,8 @@ fn format_agent_help_with(inputs: &AgentHelpInputs<'_>) -> String {
             ("toolsets", &toolsets),
             ("read_only_tools", &read_only_tools),
             ("workspace_cli_tools", &cli_tools),
+            ("provider_families", &provider_families),
+            ("codex_family", codex_family),
             ("subagent_tool", inputs.subagent_tool),
             (
                 "configurable_role_candidates",
@@ -197,10 +258,10 @@ Run a single autonomous task and exit:
 Key flags:
   --role <{cli_roles}>
                                 Resolve backend/model/reasoning from role defaults & settings
-  --backend <agy|claude|claude-adapter|opencode|codex|gemini|custom>
+  --backend <{backend_ids}>
   --model <name>                Model override (or backend/model in advise)
   --reasoning <level>           Reasoning effort (alias: --effort)
-                                Codex: low, medium, high, xhigh, max, ultra, persistent
+                                Codex: {codex_levels}
   --account <name>              Select existing provider account (select-only)
   --permission <mode>           auto-read (default) | plan | ask | auto-all
   --output-filter <mode>        raw | clean (text+errors) | final (last answer only)
@@ -216,8 +277,7 @@ Key flags:
                                 subcommands (`serve`, `worker`, `account`, `update`, etc.);
                                 accounts hard-deny and secret redaction remain enforced.
 
-  Codex backend defaults: coder=gpt-6.2-sol (high), designer/advisor=gpt-6.3-astra (high),
-  fast=gpt-6-luna (medium), research=gpt-6.3-astra (medium). ChatGPT accounts serve codex.
+  Codex backend defaults: {codex_defaults}. ChatGPT accounts serve {codex_backend}.
 
 2. SUBAGENT ORCHESTRATION (`{subagent_tool}` MCP tool)
 -----------------------------------------------
@@ -307,8 +367,8 @@ Direct deterministic tool execution (no LLM turn):
   MINI_HARNESS_ADMIN_TOKEN     Admin HTTP token (for `ui --admin-url`)
   Account management (`mini_harness account ...` / Telegram `/accounts`) is human-only; agents must not run it.
                                Human-only commands include: `mini_harness account add|enable|disable|tag|priority <name> <n>|remove`.
-                               Provider families: claude, agy, chatgpt (serves the codex backend). Register
-                               with `mini_harness account add <name> --backend chatgpt`; the device login
+                               Provider families: {provider_families}. Register
+                               with `mini_harness account add <name> --backend {codex_family}`; the device login
                                (`codex login --device-auth`) needs a local interactive terminal.
                                `account priority <name> <n>` sets failover order (lower runs first; default 100).
 
@@ -507,6 +567,22 @@ mod tests {
         assert_eq!(
             parse_harness_tool_spec(tools_example).unwrap(),
             Toolset::ReadOnly.harness_tools()
+        );
+    }
+
+    #[test]
+    fn backend_help_preserves_order_and_codex_metadata() {
+        let help = agent_help();
+        assert!(
+            help.contains("--backend <agy|claude|claude-adapter|opencode|codex|gemini|custom>")
+        );
+        assert!(help.contains("Codex: low, medium, high, xhigh, max, ultra, persistent"));
+        assert!(help.contains(concat!(
+            "Codex backend defaults: coder=gpt-6.2-sol (high), designer/advisor=gpt-6.3-astra (high),\n",
+            "  fast=gpt-6-luna (medium), research=gpt-6.3-astra (medium). ChatGPT accounts serve codex."
+        )));
+        assert!(
+            help.contains("Provider families: claude, agy, chatgpt (serves the codex backend).")
         );
     }
 

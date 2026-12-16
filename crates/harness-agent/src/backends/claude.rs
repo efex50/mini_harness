@@ -5,6 +5,15 @@ use anyhow::Context;
 use crate::backends::{BackendProvider, CatalogModel};
 use crate::config::{BackendPreset, split_command_line};
 
+macro_rules! claude_id {
+    () => {
+        "claude"
+    };
+}
+
+pub const CLAUDE_ID: &str = claude_id!();
+pub const CLAUDE_CLI_EXAMPLES: &str = concat!("`", claude_id!(), " -p`");
+
 pub const CLAUDE_FULL_REASONING_LEVELS: &[&str] =
     &["default", "low", "medium", "high", "xhigh", "max"];
 pub const CLAUDE_LEGACY_REASONING_LEVELS: &[&str] = &["default", "low", "medium", "high", "max"];
@@ -74,7 +83,7 @@ impl BackendProvider for ClaudeBackend {
     }
 
     fn id(&self) -> &'static str {
-        "claude"
+        CLAUDE_ID
     }
 
     fn display_name(&self) -> &'static str {
@@ -82,7 +91,7 @@ impl BackendProvider for ClaudeBackend {
     }
 
     fn aliases(&self) -> &'static [&'static str] {
-        &["claude", "claude-acp"]
+        &[CLAUDE_ID, "claude-acp"]
     }
 
     fn default_models(&self) -> &'static [CatalogModel] {

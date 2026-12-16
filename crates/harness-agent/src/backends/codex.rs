@@ -11,6 +11,15 @@ mod sandbox;
 #[allow(unused_imports)]
 pub(crate) use sandbox::confine_codex;
 
+macro_rules! codex_id {
+    () => {
+        "codex"
+    };
+}
+
+pub const CODEX_ID: &str = codex_id!();
+pub const CODEX_CLI_EXAMPLES: &str = concat!("`", codex_id!(), " -p`, `", codex_id!(), " exec`");
+
 pub const CODEX_DEFAULT_MODEL: &str = "gpt-6.3-astra";
 pub const CODEX_DEFAULT_EFFORT: &str = "medium";
 pub const CODEX_REASONING_LEVELS: &[&str] = &[
@@ -53,7 +62,7 @@ impl BackendProvider for CodexBackend {
     }
 
     fn id(&self) -> &'static str {
-        "codex"
+        CODEX_ID
     }
 
     fn display_name(&self) -> &'static str {
@@ -61,7 +70,7 @@ impl BackendProvider for CodexBackend {
     }
 
     fn aliases(&self) -> &'static [&'static str] {
-        &["codex", "codex-acp"]
+        &[CODEX_ID, "codex-acp"]
     }
 
     fn default_models(&self) -> &'static [CatalogModel] {

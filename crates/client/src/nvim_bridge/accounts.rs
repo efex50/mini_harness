@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use super::*;
+use crate::backends::{account_family as preset_account_family, primary_backends};
 use harness_agent::accounts::{
     AccountBackend, AccountStore, QuotaSnapshot, quota_score, refresh_quota_cache, validate_name,
 };
@@ -17,12 +18,6 @@ const MAX_LABEL_CHARS: usize = 32;
 /// Older snapshots are still shown, marked as stale.
 const STALE_QUOTA_SECS: u64 = 30 * 60;
 const REFRESH_MAX_AGE: Duration = Duration::from_secs(30);
-const PICKER_BACKENDS: [BackendPreset; 4] = [
-    BackendPreset::Agy,
-    BackendPreset::Claude,
-    BackendPreset::OpenCode,
-    BackendPreset::Codex,
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PickerAccount {
@@ -73,7 +68,7 @@ impl AccountChoice {
 pub(super) fn account_family(backend: &str) -> Option<AccountBackend> {
     parse_backend_name(backend)
         .ok()
-        .and_then(AccountBackend::from_preset)
+        .and_then(preset_account_family)
 }
 
 /// `HarnessConfig::account` for a launch of `backend`; `None` lets the router choose.
@@ -81,7 +76,7 @@ pub(super) fn resolve_account(
     overrides: &HashMap<String, AccountChoice>,
     backend: BackendPreset,
 ) -> Option<String> {
-    let family = AccountBackend::from_preset(backend)?;
+    let family = preset_account_family(backend)?;
     match overrides.get(family.label())? {
         AccountChoice::Auto => None,
         AccountChoice::Named(name) => Some(name.clone()),
@@ -212,11 +207,10 @@ impl UiActor {
             return Vec::new();
         };
         let store = self.account_store();
-        PICKER_BACKENDS
+        primary_backends()
             .into_iter()
-            .filter_map(crate::backends::provider_for)
             .map(|provider| {
-                let family = account_family(provider.id());
+                let family = preset_account_family(provider.preset());
                 let selected = family
                     .and_then(|f| tab.account_override.get(f.label()))
                     .map_or(AUTO, AccountChoice::label);
@@ -346,7 +340,7 @@ impl UiActor {
         account: &str,
     ) -> Result<(BackendPreset, Option<AccountBackend>, AccountChoice), RpcError> {
         let preset = parse_backend_name(backend).map_err(|_| invalid_params("unknown backend"))?;
-        let family = AccountBackend::from_preset(preset);
+        let family = preset_account_family(preset);
         let choice = AccountChoice::parse(account);
         if let AccountChoice::Named(name) = &choice {
             let family =

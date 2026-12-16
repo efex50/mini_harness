@@ -5,7 +5,10 @@
 //! reachable only through the Lua JSON-RPC channel, never from agent or model output.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::sync::LazyLock;
+
 use super::*;
+use crate::backends::selection::{settings_ids, settings_levels};
 use crate::history::DEFAULT_COMPACT_STALE_TTL_SECS;
 use serde::Serialize;
 use serde_json::Map;
@@ -78,122 +81,127 @@ const fn field(
     }
 }
 
+static BACKEND_OPTIONS: LazyLock<Vec<&'static str>> = LazyLock::new(settings_ids);
+static REASONING_OPTIONS: LazyLock<Vec<&'static str>> = LazyLock::new(settings_levels);
+
 /// The only settings the UI can see or change.
-pub(super) const SETTINGS_SCHEMA: &[FieldSpec] = &[
-    field(
-        "default_backend",
-        "Model",
-        "Varsayılan backend",
-        "Yeni oturumlarda kullanılacak backend.",
-        FieldKind::Enum {
-            options: &["auto", "claude", "agy", "opencode", "codex"],
-        },
-        DefaultValue::Str("auto"),
-        Applies::NextSession,
-    ),
-    field(
-        "default_model",
-        "Model",
-        "Varsayılan model",
-        "Boş bırakılırsa backend varsayılanı kullanılır.",
-        FieldKind::Str {
-            max_len: MAX_MODEL_LEN,
-        },
-        DefaultValue::Str(""),
-        Applies::NextSession,
-    ),
-    field(
-        "default_reasoning",
-        "Model",
-        "Varsayılan akıl yürütme",
-        "Akıl yürütme seviyesi.",
-        FieldKind::Enum {
-            options: &["auto", "low", "medium", "high", "xhigh", "max"],
-        },
-        DefaultValue::Str("auto"),
-        Applies::NextSession,
-    ),
-    field(
-        "account_strategy",
-        "Hesaplar",
-        "Hesap seçme stratejisi",
-        "Birden çok hesap varken hangisinin seçileceği.",
-        FieldKind::Enum {
-            options: crate::settings::ACCOUNT_STRATEGIES,
-        },
-        DefaultValue::Str("failover"),
-        Applies::NextSession,
-    ),
-    field(
-        "show_thoughts",
-        "Görünüm",
-        "Düşünceleri göster",
-        "Ajanın düşünce akışını transkriptte gösterir.",
-        FieldKind::Bool,
-        DefaultValue::Bool(false),
-        Applies::Live,
-    ),
-    field(
-        "rtk_condense",
-        "Görünüm",
-        "Komut çıktısını sıkıştır (rtk)",
-        "Basit shell komutlarının çıktısını rtk ile kısaltır.",
-        FieldKind::Bool,
-        DefaultValue::Bool(false),
-        Applies::Live,
-    ),
-    field(
-        "native_compact",
-        "Bağlam",
-        "Yerel /compact",
-        "Destekleyen backend'lerde ajanın kendi /compact komutunu kullanır.",
-        FieldKind::Bool,
-        DefaultValue::Bool(false),
-        Applies::Live,
-    ),
-    field(
-        "compact_stale_ttl_secs",
-        "Bağlam",
-        "Eski oturum süresi (sn)",
-        "Bu kadar boşta kalan oturum eski sayılır; 0 kapatır.",
-        FieldKind::Int {
-            min: 0,
-            max: 604_800,
-            step: 300,
-        },
-        DefaultValue::Int(DEFAULT_COMPACT_STALE_TTL_SECS),
-        Applies::NextSession,
-    ),
-    field(
-        "backend_switch_replay",
-        "Bağlam",
-        "Backend değişiminde geçmişi aktar",
-        "Backend değişince önceki konuşmayı yeni oturuma aktarır.",
-        FieldKind::Bool,
-        DefaultValue::Bool(true),
-        Applies::NextSession,
-    ),
-    field(
-        "primer_enabled",
-        "Bağlam",
-        "Proje primer'ı",
-        "Alt ajan istemlerine proje özetini ekler.",
-        FieldKind::Bool,
-        DefaultValue::Bool(true),
-        Applies::NextSession,
-    ),
-    field(
-        "skills_repo",
-        "Skills",
-        "Depo skill'leri",
-        "Çalışma dizinindeki skill'lerin yüklenme kuralı.",
-        FieldKind::Enum {
-            options: &["ask", "on", "off"],
-        },
-        DefaultValue::Str("ask"),
-        Applies::NextSession,
-    ),
-];
+pub(super) static SETTINGS_SCHEMA: LazyLock<Vec<FieldSpec>> = LazyLock::new(|| {
+    vec![
+        field(
+            "default_backend",
+            "Model",
+            "Varsayılan backend",
+            "Yeni oturumlarda kullanılacak backend.",
+            FieldKind::Enum {
+                options: BACKEND_OPTIONS.as_slice(),
+            },
+            DefaultValue::Str("auto"),
+            Applies::NextSession,
+        ),
+        field(
+            "default_model",
+            "Model",
+            "Varsayılan model",
+            "Boş bırakılırsa backend varsayılanı kullanılır.",
+            FieldKind::Str {
+                max_len: MAX_MODEL_LEN,
+            },
+            DefaultValue::Str(""),
+            Applies::NextSession,
+        ),
+        field(
+            "default_reasoning",
+            "Model",
+            "Varsayılan akıl yürütme",
+            "Akıl yürütme seviyesi.",
+            FieldKind::Enum {
+                options: REASONING_OPTIONS.as_slice(),
+            },
+            DefaultValue::Str("auto"),
+            Applies::NextSession,
+        ),
+        field(
+            "account_strategy",
+            "Hesaplar",
+            "Hesap seçme stratejisi",
+            "Birden çok hesap varken hangisinin seçileceği.",
+            FieldKind::Enum {
+                options: crate::settings::ACCOUNT_STRATEGIES,
+            },
+            DefaultValue::Str("failover"),
+            Applies::NextSession,
+        ),
+        field(
+            "show_thoughts",
+            "Görünüm",
+            "Düşünceleri göster",
+            "Ajanın düşünce akışını transkriptte gösterir.",
+            FieldKind::Bool,
+            DefaultValue::Bool(false),
+            Applies::Live,
+        ),
+        field(
+            "rtk_condense",
+            "Görünüm",
+            "Komut çıktısını sıkıştır (rtk)",
+            "Basit shell komutlarının çıktısını rtk ile kısaltır.",
+            FieldKind::Bool,
+            DefaultValue::Bool(false),
+            Applies::Live,
+        ),
+        field(
+            "native_compact",
+            "Bağlam",
+            "Yerel /compact",
+            "Destekleyen backend'lerde ajanın kendi /compact komutunu kullanır.",
+            FieldKind::Bool,
+            DefaultValue::Bool(false),
+            Applies::Live,
+        ),
+        field(
+            "compact_stale_ttl_secs",
+            "Bağlam",
+            "Eski oturum süresi (sn)",
+            "Bu kadar boşta kalan oturum eski sayılır; 0 kapatır.",
+            FieldKind::Int {
+                min: 0,
+                max: 604_800,
+                step: 300,
+            },
+            DefaultValue::Int(DEFAULT_COMPACT_STALE_TTL_SECS),
+            Applies::NextSession,
+        ),
+        field(
+            "backend_switch_replay",
+            "Bağlam",
+            "Backend değişiminde geçmişi aktar",
+            "Backend değişince önceki konuşmayı yeni oturuma aktarır.",
+            FieldKind::Bool,
+            DefaultValue::Bool(true),
+            Applies::NextSession,
+        ),
+        field(
+            "primer_enabled",
+            "Bağlam",
+            "Proje primer'ı",
+            "Alt ajan istemlerine proje özetini ekler.",
+            FieldKind::Bool,
+            DefaultValue::Bool(true),
+            Applies::NextSession,
+        ),
+        field(
+            "skills_repo",
+            "Skills",
+            "Depo skill'leri",
+            "Çalışma dizinindeki skill'lerin yüklenme kuralı.",
+            FieldKind::Enum {
+                options: &["ask", "on", "off"],
+            },
+            DefaultValue::Str("ask"),
+            Applies::NextSession,
+        ),
+    ]
+});
 
 pub(super) fn field_spec(key: &str) -> Option<&'static FieldSpec> {
     SETTINGS_SCHEMA.iter().find(|f| f.key == key)
@@ -286,7 +294,7 @@ fn view_values(settings: &HarnessSettings, show_thoughts: bool) -> Map<String, V
     let text =
         |v: &Option<String>, unset: &str| json!(redact_secrets(v.as_deref().unwrap_or(unset)));
     let mut values = Map::new();
-    for spec in SETTINGS_SCHEMA {
+    for spec in SETTINGS_SCHEMA.iter() {
         let value = match spec.key {
             "default_backend" => text(&settings.default_backend, "auto"),
             "default_model" => text(&settings.default_model, ""),
@@ -346,7 +354,7 @@ impl UiActor {
         view_json(&SettingsView {
             rev,
             values: view_values(&settings, raw_thoughts(&map).unwrap_or(false)),
-            schema: SETTINGS_SCHEMA,
+            schema: SETTINGS_SCHEMA.as_slice(),
         })
     }
 
@@ -384,7 +392,7 @@ impl UiActor {
         let view = SettingsView {
             rev: sha256_hex(json.as_bytes()),
             values: view_values(&settings, thoughts.unwrap_or(false)),
-            schema: SETTINGS_SCHEMA,
+            schema: SETTINGS_SCHEMA.as_slice(),
         };
         self.cache_settings(spec, settings, thoughts);
         view_json(&view)

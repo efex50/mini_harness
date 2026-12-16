@@ -10,7 +10,7 @@ use super::policy::{
 use super::registry::ServerOpDescriptor;
 use crate::admin::tools::{
     admin_ask_human_schema, admin_connections_schema, admin_tokens_schema, fleet_schema,
-    telegram_tool_schema,
+    main_telegram_tool_schema, telegram_tool_schema,
 };
 use crate::main_agent::tools::{
     bug_report_schema, diagnostics_schema, handoff_schema, knowledge_schema,
@@ -321,7 +321,7 @@ server_ops! {
             SurfaceExposure {
                 surface: ServerSurface::Main,
                 condition: OfferCondition::Always,
-                schema: telegram_tool_schema,
+                schema: main_telegram_tool_schema,
             },
             SurfaceExposure {
                 surface: ServerSurface::AdminMcp,

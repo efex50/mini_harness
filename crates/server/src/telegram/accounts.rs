@@ -8,18 +8,18 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use harness_agent::accounts::{
     AccountBackend, AccountStore, check, format_account_usage_text, login_plan, usage_report,
 };
+use harness_agent::backends::selection::{remote_account_families, telegram_account_family};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 
-use crate::config::BackendPreset;
 use crate::fleet::store_util::now_unix;
 use crate::telegram::TelegramHub;
 use crate::telegram::auth::TgPrincipal;
@@ -40,14 +40,44 @@ const MAX_TAGS: usize = 16;
 /// Login output scanned for a link is capped to this window.
 const OUTPUT_WINDOW_MAX: usize = 16 * 1024;
 const OUTPUT_WINDOW_KEEP: usize = 4 * 1024;
-const CHATGPT_LOCAL_LOGIN: &str = "chatgpt accounts require local device login. Run `mini_harness account add <name> --backend chatgpt` with the local CLI";
-const USAGE_TEXT: &str = "Usage: <code>/accounts [list]</code>\n\
-    <code>/accounts check [name]</code>\n\
-    <code>/accounts usage [name]</code>\n\
-    <code>/accounts add &lt;name&gt; &lt;claude|agy&gt; [tags...]</code> (private chat only)\n\
-    <code>/accounts enable|disable|remove &lt;name&gt;</code>\n\
-    <code>/accounts tag &lt;name&gt; &lt;tags...&gt;</code>\n\
-    <code>/accounts priority &lt;name&gt; &lt;0-9999&gt;</code> (lower runs first)";
+
+fn local_device_login_error(backend: AccountBackend) -> String {
+    let label = backend.label();
+    format!(
+        "{label} accounts require local device login. Run `mini_harness account add <name> --backend {label}` with the local CLI"
+    )
+}
+
+fn remote_account_families_error() -> String {
+    let families = remote_account_families();
+    let labels: Vec<&'static str> = families.iter().map(|b| b.label()).collect();
+    match labels.as_slice() {
+        [] => "no backends support remote account login".to_string(),
+        [only] => format!("backend must be {only}"),
+        [first, second] => format!("backend must be {first} or {second}"),
+        [init @ .., last] => format!("backend must be {}, or {last}", init.join(", ")),
+    }
+}
+
+fn usage_text_html() -> &'static str {
+    static USAGE: LazyLock<String> = LazyLock::new(|| {
+        let families = remote_account_families()
+            .into_iter()
+            .map(AccountBackend::label)
+            .collect::<Vec<_>>()
+            .join("|");
+        format!(
+            "Usage: <code>/accounts [list]</code>\n\
+            <code>/accounts check [name]</code>\n\
+            <code>/accounts usage [name]</code>\n\
+            <code>/accounts add &lt;name&gt; &lt;{families}&gt; [tags...]</code> (private chat only)\n\
+            <code>/accounts enable|disable|remove &lt;name&gt;</code>\n\
+            <code>/accounts tag &lt;name&gt; &lt;tags...&gt;</code>\n\
+            <code>/accounts priority &lt;name&gt; &lt;0-9999&gt;</code> (lower runs first)"
+        )
+    });
+    USAGE.as_str()
+}
 
 /// A mutation of the account store. Held behind a step-up confirmation as
 /// `PendingAction::Account`.
@@ -202,10 +232,9 @@ pub(crate) fn parse_accounts_args(args: &str, is_private: bool) -> Result<Accoun
         ("check", [name]) => Ok(AccountsCommand::Check(Some(name_of(name)?))),
         ("add", [name, backend, tags @ ..]) => {
             let name = name_of(name)?;
-            let backend = backend_from_word(backend)
-                .ok_or_else(|| "backend must be claude or agy".to_string())?;
-            if backend == AccountBackend::Chatgpt {
-                return Err(CHATGPT_LOCAL_LOGIN.to_string());
+            let backend = backend_from_word(backend).ok_or_else(remote_account_families_error)?;
+            if backend.requires_local_device_login() {
+                return Err(local_device_login_error(backend));
             }
             let tags = valid_tags(tags)?;
             Ok(AccountsCommand::Mutate(AccountAction::Add {
@@ -534,7 +563,7 @@ pub(crate) async fn handle_accounts(
     let cmd = match parse_accounts_args(args, is_dm) {
         Ok(cmd) => cmd,
         Err(msg) => {
-            let html = format!("❌ {}\n{USAGE_TEXT}", hub.safe_html(&msg));
+            let html = format!("❌ {}\n{}", hub.safe_html(&msg), usage_text_html());
             let _ = hub
                 .send_html(
                     principal.chat_id,
@@ -860,8 +889,8 @@ async fn prepare_add(
     backend: &AccountBackend,
     tags: &[String],
 ) -> Result<harness_agent::accounts::LaunchPlan, String> {
-    if *backend == AccountBackend::Chatgpt {
-        return Err(CHATGPT_LOCAL_LOGIN.to_string());
+    if backend.requires_local_device_login() {
+        return Err(local_device_login_error(*backend));
     }
     let store = match open_store() {
         Ok(store) => store,
@@ -1086,7 +1115,8 @@ fn open_store() -> Result<AccountStore, String> {
 // `harness_agent::accounts` did not exist when this module was written. Every call into it is in
 // this section. Known from existing callers (crates/harness-agent/src/acp/mod.rs, oneshot.rs):
 //   AccountStore::open_default() -> anyhow::Result<AccountStore>
-//   AccountBackend::from_preset(BackendPreset) -> Option<AccountBackend>
+//   harness_agent::backends::selection::{remote_account_families, telegram_account_family}
+//   AccountBackend::requires_local_device_login(self) -> bool
 //   LaunchPlan { program, args, label_program, label_args, env_set, env_remove }
 // Assumed (fix here if the real API differs):
 //   AccountBackend: Clone + Debug + PartialEq + Eq
@@ -1103,12 +1133,7 @@ fn open_store() -> Result<AccountStore, String> {
 // ================================================================================================
 
 fn backend_from_word(word: &str) -> Option<AccountBackend> {
-    match word.to_ascii_lowercase().as_str() {
-        "claude" => AccountBackend::from_preset(BackendPreset::Claude),
-        "agy" => AccountBackend::from_preset(BackendPreset::Agy),
-        "chatgpt" | "codex" | "codex-acp" => AccountBackend::from_preset(BackendPreset::Codex),
-        _ => None,
-    }
+    telegram_account_family(word)
 }
 
 fn backend_label(backend: &AccountBackend) -> &'static str {
@@ -1256,6 +1281,83 @@ mod tests {
             let err = cmd(&format!("add work {backend}")).unwrap_err();
             assert!(err.contains("require local device login"), "{err}");
             assert!(err.contains("--backend chatgpt"), "{err}");
+        }
+    }
+
+    #[test]
+    fn backend_catalog_drives_telegram_account_families_and_messages() {
+        for word in [
+            "claude",
+            "CLAUDE",
+            "agy",
+            "AgY",
+            "chatgpt",
+            "codex",
+            "codex-acp",
+            "CoDeX-ACP",
+            "gemini",
+            "opencode",
+            "custom",
+            "",
+        ] {
+            assert_eq!(
+                backend_from_word(word),
+                telegram_account_family(word),
+                "{word:?}"
+            );
+        }
+
+        let remote = remote_account_families();
+        let expected_pipe = remote
+            .iter()
+            .map(|b| b.label())
+            .collect::<Vec<_>>()
+            .join("|");
+        assert_eq!(expected_pipe, "claude|agy");
+        assert!(
+            usage_text_html().contains(&format!("&lt;{expected_pipe}&gt;")),
+            "{}",
+            usage_text_html()
+        );
+        assert_eq!(
+            usage_text_html(),
+            "Usage: <code>/accounts [list]</code>\n\
+            <code>/accounts check [name]</code>\n\
+            <code>/accounts usage [name]</code>\n\
+            <code>/accounts add &lt;name&gt; &lt;claude|agy&gt; [tags...]</code> (private chat only)\n\
+            <code>/accounts enable|disable|remove &lt;name&gt;</code>\n\
+            <code>/accounts tag &lt;name&gt; &lt;tags...&gt;</code>\n\
+            <code>/accounts priority &lt;name&gt; &lt;0-9999&gt;</code> (lower runs first)"
+        );
+
+        assert_eq!(
+            cmd("add work gemini").unwrap_err(),
+            "backend must be claude or agy"
+        );
+        assert_eq!(
+            remote_account_families_error(),
+            "backend must be claude or agy"
+        );
+        assert_eq!(
+            local_device_login_error(AccountBackend::Chatgpt),
+            "chatgpt accounts require local device login. Run `mini_harness account add <name> --backend chatgpt` with the local CLI"
+        );
+
+        for backend in [
+            AccountBackend::Claude,
+            AccountBackend::Agy,
+            AccountBackend::Chatgpt,
+        ] {
+            if backend.requires_local_device_login() {
+                let err = cmd(&format!("add work {}", backend.label())).unwrap_err();
+                assert!(err.contains("require local device login"), "{err}");
+                assert!(
+                    err.contains(&format!("--backend {}", backend.label())),
+                    "{err}"
+                );
+            } else {
+                assert!(remote.contains(&backend), "{}", backend.label());
+            }
         }
     }
 

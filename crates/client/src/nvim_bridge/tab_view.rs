@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::primary_backends;
 
 impl UiActor {
     pub(super) fn notify_ui(&mut self, method: &str, params: Value) {
@@ -269,15 +270,7 @@ impl UiActor {
                 )) = model_meta
                 {
                     let mut grouped = Vec::new();
-                    for preset in [
-                        BackendPreset::Agy,
-                        BackendPreset::Claude,
-                        BackendPreset::OpenCode,
-                        BackendPreset::Codex,
-                    ] {
-                        let Some(p) = crate::backends::provider_for(preset) else {
-                            continue;
-                        };
+                    for p in primary_backends() {
                         let mut header = json!({
                             "header": true,
                             "label": p.display_name(),
@@ -482,10 +475,14 @@ impl UiActor {
             "shell" => self.slash_shell(id, Some(args)),
             "backend" => {
                 if args.trim().is_empty() {
+                    let backends: Vec<_> = primary_backends()
+                        .into_iter()
+                        .map(|provider| provider.id())
+                        .collect();
                     self.tab_notice(
                         id,
                         NoticeLevel::Error,
-                        "usage: /backend <agy|claude|opencode|codex>",
+                        format!("usage: /backend <{}>", backends.join("|")),
                     );
                     return;
                 }

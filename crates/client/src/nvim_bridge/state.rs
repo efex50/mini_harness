@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::{find_backend, primary_backends};
 
 const QUEUE_PREVIEW_CHARS: usize = 160;
 
@@ -44,10 +45,13 @@ pub(super) fn quota_source_label(
     account_active: Option<&str>,
     account_override: Option<&str>,
 ) -> Option<String> {
-    let backend_l = backend.unwrap_or_default().to_ascii_lowercase();
+    let backend = backend.unwrap_or_default();
+    let preset = find_backend(backend)
+        .filter(|provider| provider.id().eq_ignore_ascii_case(backend))
+        .map(|provider| provider.preset());
     let model_l = model.unwrap_or_default().to_ascii_lowercase();
-    let pool = match backend_l.as_str() {
-        "agy" => {
+    let pool = match preset {
+        Some(BackendPreset::Agy) => {
             if model_l.contains("claude")
                 || model_l.contains("opus")
                 || model_l.contains("sonnet")
@@ -59,15 +63,15 @@ pub(super) fn quota_source_label(
                 "Gemini"
             }
         }
-        "claude" | "claude-adapter" => "Claude",
-        "opencode" => {
+        Some(BackendPreset::Claude | BackendPreset::ClaudeAdapter) => "Claude",
+        Some(BackendPreset::OpenCode) => {
             if model_l.contains("deepseek") {
                 "DeepSeek"
             } else {
                 "OpenCode"
             }
         }
-        "gemini" => "Gemini",
+        Some(BackendPreset::Gemini) => "Gemini",
         _ => return account_active.or(account_override).map(str::to_string),
     };
     let who = account_active
@@ -77,6 +81,31 @@ pub(super) fn quota_source_label(
         Some(acc) => format!("{acc}·{pool}"),
         None => pool.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_source_labels_use_canonical_ids_and_preserve_fallback() {
+        for (backend, model, expected) in [
+            ("AGY", "SONNET", "current·Claude/GPT"),
+            ("agy", "gemini", "current·Gemini"),
+            ("gemini", "sonnet", "current·Gemini"),
+            ("Claude-Adapter", "sonnet", "current·Claude"),
+            ("OpenCode", "DeepSeek", "current·DeepSeek"),
+            ("opencode", "other", "current·OpenCode"),
+            ("antigravity", "sonnet", "current"),
+            ("claude-agent-acp", "sonnet", "current"),
+            (" agy ", "sonnet", "current"),
+            ("codex", "gpt", "current"),
+        ] {
+            let label = quota_source_label(Some(backend), Some(model), Some("current"), None);
+            assert_eq!(label.as_deref(), Some(expected), "{backend}");
+        }
+        assert_eq!(quota_source_label(Some("codex"), None, None, None), None);
+    }
 }
 
 impl TabState {
@@ -157,16 +186,10 @@ impl TabState {
                 .map(|v| CatalogItem::new(v.clone(), ""))
                 .collect()
         };
-        let backends = [
-            BackendPreset::Agy,
-            BackendPreset::Claude,
-            BackendPreset::OpenCode,
-            BackendPreset::Codex,
-        ]
-        .into_iter()
-        .filter_map(crate::backends::provider_for)
-        .map(|p| CatalogItem::new(p.id(), p.display_name()))
-        .collect();
+        let backends = primary_backends()
+            .into_iter()
+            .map(|p| CatalogItem::new(p.id(), p.display_name()))
+            .collect();
         let models = if self.info.models.is_empty() {
             crate::backends::provider_for(
                 parse_backend_name(&self.info.backend).unwrap_or(BackendPreset::Agy),

@@ -14,7 +14,9 @@ use harness_agent::tools::roles::{SubagentRole, split_role_spec};
 use crate::acp::AcpSession;
 use crate::acp::callbacks::{HarnessEvent, PendingPermission, PermissionDecision};
 use crate::acp::types::ModelInfo;
-use crate::backends::{catalog_models_for, find_backend, merge_models, picker_backends};
+use crate::backends::{
+    all_backends, catalog_models_for, find_backend, merge_models, picker_backends, role_id,
+};
 use crate::config::{BackendPreset, HarnessConfig, PermissionMode, parse_backend_name};
 use crate::history::{HistoryEntry, HistoryStore};
 use crate::settings::{
@@ -272,9 +274,16 @@ pub fn parse_remote_role_arg(raw: &str) -> anyhow::Result<String> {
     let parsed_role = SubagentRole::parse(&role_part)?;
     if let Some(ref b) = spec_backend {
         let preset = parse_backend_name(b)?;
-        if preset == BackendPreset::Custom {
+        if role_id(preset).is_none() {
+            let eligible: Vec<_> = all_backends()
+                .into_iter()
+                .filter(|provider| role_id(provider.preset()).is_some())
+                .map(|provider| provider.id())
+                .collect();
+            let (last, leading) = eligible.split_last().expect("role catalog has backends");
             anyhow::bail!(
-                "role-based connections need backend 'agy', 'gemini', 'claude', 'claude-adapter' or 'opencode'"
+                "role-based connections need backend '{}' or '{last}'",
+                leading.join("', '")
             );
         }
         Ok(format!("{}/{preset}", parsed_role.as_str()))
@@ -310,7 +319,7 @@ pub fn resolve_remote_role_and_backend(
         .as_deref()
         .map(parse_backend_name)
         .transpose()?;
-    if backend == Some(BackendPreset::Custom) {
+    if backend.is_some_and(|preset| role_id(preset).is_none()) {
         anyhow::bail!("--role cannot be combined with custom backend");
     }
     if let (Some(spec_b), Some(pin_b)) = (spec_backend, backend)
@@ -1906,6 +1915,8 @@ mod remote_tests {
             ("designer/opencode", "designer/opencode"),
             ("coder/gemini", "coder/gemini"),
             ("coder/claude-adapter", "coder/claude-adapter"),
+            ("coder/codex", "coder/codex"),
+            ("coder/codex-acp", "coder/codex"),
         ] {
             assert_eq!(
                 parse_remote_role_arg(raw).unwrap(),
@@ -1930,6 +1941,19 @@ mod remote_tests {
                 "expected rejection for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn remote_role_backend_error_lists_eligible_presets_in_catalog_order() {
+        assert_eq!(
+            parse_remote_role_arg("coder/custom")
+                .unwrap_err()
+                .to_string(),
+            concat!(
+                "role-based connections need backend ",
+                "'agy', 'gemini', 'claude', 'claude-adapter', 'opencode' or 'codex'"
+            )
+        );
     }
 
     #[test]
@@ -1993,6 +2017,13 @@ mod remote_tests {
         assert!(
             resolve_remote_role_and_backend(Some("coder/claude".into()), Some(BackendPreset::Agy))
                 .is_err()
+        );
+        assert!(
+            resolve_remote_role_and_backend(
+                Some("coder/claude-adapter".into()),
+                Some(BackendPreset::Claude)
+            )
+            .is_err()
         );
         assert!(
             resolve_remote_role_and_backend(Some("coder".into()), Some(BackendPreset::Custom))

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use anyhow::bail;
 use serde_json::{Value, json};
 
@@ -34,168 +36,341 @@ pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value> {
     crate::ops::admin_tool_schemas_with_opts(opts)
 }
 
+pub(crate) const ADMIN_TOKENS_DEFAULT_ACTION: &str = "list";
+pub(crate) const ADMIN_TOKENS_MUTATION_ACTIONS: &[&str] = &["freeze", "unfreeze", "revoke"];
+pub(crate) const ADMIN_TOKENS_ACTIONS: &[&str] = &[
+    ADMIN_TOKENS_DEFAULT_ACTION,
+    ADMIN_TOKENS_MUTATION_ACTIONS[0],
+    ADMIN_TOKENS_MUTATION_ACTIONS[1],
+    ADMIN_TOKENS_MUTATION_ACTIONS[2],
+];
+
+pub(crate) const ADMIN_CONNECTIONS_DEFAULT_ACTION: &str = "list";
+pub(crate) const ADMIN_CONNECTIONS_DISCONNECT_ACTION: &str = "disconnect";
+pub(crate) const ADMIN_CONNECTIONS_ACTIONS: &[&str] = &[
+    ADMIN_CONNECTIONS_DEFAULT_ACTION,
+    ADMIN_CONNECTIONS_DISCONNECT_ACTION,
+];
+
+pub(crate) const FLEET_ACTION_LIST: &str = "list";
+pub(crate) const FLEET_ACTION_EXEC: &str = "exec";
+pub(crate) const FLEET_ACTION_TOOL: &str = "tool";
+pub(crate) const FLEET_ACTION_PROMPT: &str = "prompt";
+pub(crate) const FLEET_ACTIONS: &[&str] = &[
+    FLEET_ACTION_LIST,
+    FLEET_ACTION_EXEC,
+    FLEET_ACTION_TOOL,
+    FLEET_ACTION_PROMPT,
+];
+
+pub(crate) const ASK_HUMAN_MIN_OPTIONS: usize = 1;
+pub(crate) const ASK_HUMAN_MAX_OPTIONS: usize = 8;
+pub(crate) const ASK_HUMAN_MIN_TIMEOUT_SECS: u64 = 5;
+pub(crate) const ASK_HUMAN_MAX_TIMEOUT_SECS: u64 = 3600;
+pub(crate) const ASK_HUMAN_DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+pub(crate) const TELEGRAM_ACTION_STATUS: &str = "status";
+pub(crate) const TELEGRAM_ACTION_GET_COMMANDS: &str = "get_commands";
+pub(crate) const TELEGRAM_ACTION_LIST: &str = "list";
+pub(crate) const TELEGRAM_ACTION_SET_COMMANDS: &str = "set_commands";
+pub(crate) const TELEGRAM_ACTION_FORCE_SYNC_COMMANDS: &str = "force_sync_commands";
+pub(crate) const TELEGRAM_ACTION_NOTIFY: &str = "notify";
+
+pub(crate) const TELEGRAM_READ_ACTIONS: &[&str] = &[
+    TELEGRAM_ACTION_STATUS,
+    TELEGRAM_ACTION_GET_COMMANDS,
+    TELEGRAM_ACTION_LIST,
+];
+pub(crate) const TELEGRAM_ACTIONS: &[&str] = &[
+    TELEGRAM_ACTION_STATUS,
+    TELEGRAM_ACTION_GET_COMMANDS,
+    TELEGRAM_ACTION_LIST,
+    TELEGRAM_ACTION_SET_COMMANDS,
+    TELEGRAM_ACTION_FORCE_SYNC_COMMANDS,
+    TELEGRAM_ACTION_NOTIFY,
+];
+
+fn format_joined_list(items: &[&str], quote: char, conjunction: &str) -> String {
+    match items {
+        [] => String::new(),
+        [a] => format!("{quote}{a}{quote}"),
+        [a, b] => format!("{quote}{a}{quote} {conjunction} {quote}{b}{quote}"),
+        [rest @ .., last] => {
+            let head = rest
+                .iter()
+                .map(|item| format!("{quote}{item}{quote}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{head}, {conjunction} {quote}{last}{quote}")
+        }
+    }
+}
+
+fn format_backtick_and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => format!("`{a}`"),
+        [a, b] => format!("`{a}` and `{b}`"),
+        [rest @ .., last] => {
+            let head = rest
+                .iter()
+                .map(|item| format!("`{item}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{head} and `{last}`")
+        }
+    }
+}
+
 /// JSON schema for the `admin_tokens` tool.
 pub(crate) fn admin_tokens_schema() -> Value {
-    json!({
-        "name": "admin_tokens",
-        "description": "Manage mini_harness authentication tokens: list tokens, freeze, unfreeze, or revoke an existing token. Agents cannot create or rotate tokens; a human admin creates them through the bearer Admin API.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "freeze", "unfreeze", "revoke"],
-                    "description": "Token action: 'list' (default), 'freeze', 'unfreeze', or 'revoke'."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Token ID (e.g. 'tk_...' or 'cli:worker') required for 'freeze', 'unfreeze', and 'revoke'."
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            let mut_or = format_joined_list(ADMIN_TOKENS_MUTATION_ACTIONS, '\'', "or");
+            let mut_and = format_joined_list(ADMIN_TOKENS_MUTATION_ACTIONS, '\'', "and");
+            json!({
+                "name": "admin_tokens",
+                "description": "Manage mini_harness authentication tokens: list tokens, freeze, unfreeze, or revoke an existing token. Agents cannot create or rotate tokens; a human admin creates them through the bearer Admin API.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ADMIN_TOKENS_ACTIONS,
+                            "description": format!("Token action: '{ADMIN_TOKENS_DEFAULT_ACTION}' (default), {mut_or}.")
+                        },
+                        "id": {
+                            "type": "string",
+                            "description": format!("Token ID (e.g. 'tk_...' or 'cli:worker') required for {mut_and}.")
+                        }
+                    },
+                    "additionalProperties": false
                 }
-            },
-            "additionalProperties": false
-        }
-    })
+            })
+        })
+        .clone()
 }
 
 /// JSON schema for the `admin_connections` tool.
 pub(crate) fn admin_connections_schema() -> Value {
-    json!({
-        "name": "admin_connections",
-        "description": "Inspect live connections (workers, clients, controllers, sidecars, admin agent) or forcefully disconnect a connection by conn_id.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "disconnect"],
-                    "description": "Connection action: 'list' (default) or 'disconnect'."
-                },
-                "conn_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Numeric connection ID required for 'disconnect'."
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            json!({
+                "name": "admin_connections",
+                "description": "Inspect live connections (workers, clients, controllers, sidecars, admin agent) or forcefully disconnect a connection by conn_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ADMIN_CONNECTIONS_ACTIONS,
+                            "description": format!("Connection action: '{ADMIN_CONNECTIONS_DEFAULT_ACTION}' (default) or '{ADMIN_CONNECTIONS_DISCONNECT_ACTION}'.")
+                        },
+                        "conn_id": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": format!("Numeric connection ID required for '{ADMIN_CONNECTIONS_DISCONNECT_ACTION}'.")
+                        }
+                    },
+                    "additionalProperties": false
                 }
-            },
-            "additionalProperties": false
-        }
-    })
+            })
+        })
+        .clone()
 }
 
 /// JSON schema for the `fleet` tool.
 pub(crate) fn fleet_schema() -> Value {
-    json!({
-        "name": "fleet",
-        "description": "Inspect connected fleet workers or run commands, harness tools, or agent prompts across remote fleet workers.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "exec", "tool", "prompt"],
-                    "description": "Fleet action: 'list' (default), 'exec' (shell fan-out), 'tool' (harness tool fan-out), or 'prompt' (run agent prompt on a single worker)."
-                },
-                "selector": {
-                    "type": "string",
-                    "description": "Worker selector: 'all', 'tag:<name>', '<worker_id>', or comma-separated unions."
-                },
-                "command": {
-                    "type": "string",
-                    "description": "Shell command to execute when action='exec'."
-                },
-                "tool_name": {
-                    "type": "string",
-                    "description": "Harness tool name ('ls', 'read', 'edit', 'shell', 'search', etc.) when action='tool'."
-                },
-                "tool_args": {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            let tool_examples = harness_core::tools::remote_workspace_tools()
+                .map(|spec| format!("'{}'", spec.meta.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            json!({
+                "name": "fleet",
+                "description": "Inspect connected fleet workers or run commands, harness tools, or agent prompts across remote fleet workers.",
+                "inputSchema": {
                     "type": "object",
-                    "description": "JSON arguments object for the target harness tool when action='tool'."
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Task prompt to send to the matched worker when action='prompt'."
-                },
-                "backend": {
-                    "type": "string",
-                    "description": "Optional ACP backend preset for action='prompt'."
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional model identifier for action='prompt'."
-                },
-                "reasoning": {
-                    "type": "string",
-                    "description": "Optional reasoning / thinking effort level for action='prompt'."
-                },
-                "cwd": {
-                    "type": "string",
-                    "description": "Optional working directory relative to each worker's workspace root for action='exec'."
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Timeout in milliseconds (default 30000 for 'exec'/'tool'; for 'prompt', converted to seconds with 1800s default, or 0 for unlimited / no timeout)."
-                },
-                "parallel": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 128,
-                    "description": "Maximum concurrent workers for 'exec'/'tool' fan-out (default 64)."
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": FLEET_ACTIONS,
+                            "description": format!("Fleet action: '{FLEET_ACTION_LIST}' (default), '{FLEET_ACTION_EXEC}' (shell fan-out), '{FLEET_ACTION_TOOL}' (harness tool fan-out), or '{FLEET_ACTION_PROMPT}' (run agent prompt on a single worker).")
+                        },
+                        "selector": {
+                            "type": "string",
+                            "description": "Worker selector: 'all', 'tag:<name>', '<worker_id>', or comma-separated unions."
+                        },
+                        "command": {
+                            "type": "string",
+                            "description": format!("Shell command to execute when action='{FLEET_ACTION_EXEC}'.")
+                        },
+                        "tool_name": {
+                            "type": "string",
+                            "description": format!("Harness tool name ({tool_examples}, etc.) when action='{FLEET_ACTION_TOOL}'.")
+                        },
+                        "tool_args": {
+                            "type": "object",
+                            "description": format!("JSON arguments object for the target harness tool when action='{FLEET_ACTION_TOOL}'.")
+                        },
+                        "prompt": {
+                            "type": "string",
+                            "description": format!("Task prompt to send to the matched worker when action='{FLEET_ACTION_PROMPT}'.")
+                        },
+                        "backend": {
+                            "type": "string",
+                            "description": format!("Optional ACP backend preset for action='{FLEET_ACTION_PROMPT}'.")
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": format!("Optional model identifier for action='{FLEET_ACTION_PROMPT}'.")
+                        },
+                        "reasoning": {
+                            "type": "string",
+                            "description": format!("Optional reasoning / thinking effort level for action='{FLEET_ACTION_PROMPT}'.")
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": format!("Optional working directory relative to each worker's workspace root for action='{FLEET_ACTION_EXEC}'.")
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": format!("Timeout in milliseconds (default 30000 for '{FLEET_ACTION_EXEC}'/'{FLEET_ACTION_TOOL}'; for '{FLEET_ACTION_PROMPT}', converted to seconds with 1800s default, or 0 for unlimited / no timeout).")
+                        },
+                        "parallel": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 128,
+                            "description": format!("Maximum concurrent workers for '{FLEET_ACTION_EXEC}'/'{FLEET_ACTION_TOOL}' fan-out (default 64).")
+                        }
+                    },
+                    "additionalProperties": false
                 }
-            },
-            "additionalProperties": false
-        }
-    })
+            })
+        })
+        .clone()
 }
 
 /// JSON schema for the `ask_human` tool.
 pub(crate) fn admin_ask_human_schema() -> Value {
-    json!({
-        "name": ASK_HUMAN_TOOL_NAME,
-        "description": "Ask an authorized Telegram admin a question with explicit button options and wait for their selection.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["question", "options"],
-            "properties": {
-                "question": {
-                    "type": "string",
-                    "description": "Question or prompt to display to the human admin."
-                },
-                "options": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "minItems": 1,
-                    "maxItems": 8,
-                    "description": "Clickable answer choices shown as inline buttons."
-                },
-                "timeout_secs": {
-                    "type": "integer",
-                    "minimum": 5,
-                    "maximum": 3600,
-                    "description": "Optional timeout in seconds (default 120)."
-                },
-                "chat_id": {
-                    "type": "integer",
-                    "description": "Optional target allowlisted Admin Telegram chat_id; defaults to configured approval Admin chats."
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            json!({
+                "name": ASK_HUMAN_TOOL_NAME,
+                "description": "Ask an authorized Telegram admin a question with explicit button options and wait for their selection.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["question", "options"],
+                    "properties": {
+                        "question": {
+                            "type": "string",
+                            "description": "Question or prompt to display to the human admin."
+                        },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": ASK_HUMAN_MIN_OPTIONS,
+                            "maxItems": ASK_HUMAN_MAX_OPTIONS,
+                            "description": "Clickable answer choices shown as inline buttons."
+                        },
+                        "timeout_secs": {
+                            "type": "integer",
+                            "minimum": ASK_HUMAN_MIN_TIMEOUT_SECS,
+                            "maximum": ASK_HUMAN_MAX_TIMEOUT_SECS,
+                            "description": format!("Optional timeout in seconds (default {ASK_HUMAN_DEFAULT_TIMEOUT_SECS}).")
+                        },
+                        "chat_id": {
+                            "type": "integer",
+                            "description": "Optional target allowlisted Admin Telegram chat_id; defaults to configured approval Admin chats."
+                        }
+                    },
+                    "additionalProperties": false
                 }
-            },
-            "additionalProperties": false
-        }
-    })
+            })
+        })
+        .clone()
 }
 
-/// Schema of the `telegram` tool. It never exposes the bot token.
-pub fn telegram_tool_schema() -> Value {
+fn build_telegram_tool_schema(surface: crate::ops::ServerSurface) -> Value {
+    let mut approval_actions = Vec::new();
+    let mut autonomous_write_actions = Vec::new();
+    for &act in TELEGRAM_ACTIONS {
+        let args = json!({ "action": act });
+        let needs_approval =
+            crate::ops::required_approval(surface, TELEGRAM_TOOL_NAME, &args).is_some();
+        let is_read = is_telegram_read_action(&args);
+        if needs_approval {
+            approval_actions.push(act);
+        } else if !is_read {
+            let auto_safe = surface != crate::ops::ServerSurface::Main
+                || crate::ops::main_mode_allows(
+                    crate::main_agent::MainApprovalMode::AutoSafe,
+                    TELEGRAM_TOOL_NAME,
+                    &args,
+                );
+            if auto_safe {
+                autonomous_write_actions.push(act);
+            }
+        }
+    }
+
+    let approval_sentence = match (
+        approval_actions.is_empty(),
+        autonomous_write_actions.is_empty(),
+    ) {
+        (false, true) => format!(
+            "{} need Admin approval.",
+            format_backtick_and_list(&approval_actions)
+        ),
+        (false, false) => format!(
+            "{} need Admin approval; {} {} autonomous (no Admin approval required).",
+            format_backtick_and_list(&approval_actions),
+            format_backtick_and_list(&autonomous_write_actions),
+            if autonomous_write_actions.len() == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        ),
+        (true, false) => format!(
+            "{} {} autonomous (no Admin approval required).",
+            format_backtick_and_list(&autonomous_write_actions),
+            if autonomous_write_actions.len() == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        ),
+        (true, true) => String::new(),
+    };
+
+    let description = format!(
+        "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message to a configured chat. `{TELEGRAM_ACTION_LIST}` is an alias for `{TELEGRAM_ACTION_STATUS}`. `{TELEGRAM_ACTION_FORCE_SYNC_COMMANDS}` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. {approval_sentence}"
+    );
+
     json!({
         "name": TELEGRAM_TOOL_NAME,
-        "description": "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message to a configured chat. `force_sync_commands` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. `set_commands`, `force_sync_commands` and `notify` need Admin approval.",
+        "description": description,
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": { "type": "string", "enum": ["status", "get_commands", "set_commands", "force_sync_commands", "notify"] },
+                "action": {
+                    "type": "string",
+                    "enum": TELEGRAM_ACTIONS,
+                    "description": format!(
+                        "Telegram action: '{TELEGRAM_ACTION_STATUS}' (default; '{TELEGRAM_ACTION_LIST}' is an alias), '{TELEGRAM_ACTION_GET_COMMANDS}', '{TELEGRAM_ACTION_SET_COMMANDS}', '{TELEGRAM_ACTION_FORCE_SYNC_COMMANDS}', or '{TELEGRAM_ACTION_NOTIFY}'."
+                    )
+                },
                 "commands": {
                     "type": "array",
-                    "maxItems": 30,
+                    "maxItems": crate::telegram::types::MAX_BOT_COMMANDS,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -205,22 +380,44 @@ pub fn telegram_tool_schema() -> Value {
                         "required": ["command", "description"],
                         "additionalProperties": false
                     },
-                    "description": "New menu for 'set_commands' (empty removes it); optional for 'force_sync_commands' (omit to re-sync the built-in defaults)."
+                    "description": format!("New menu for '{TELEGRAM_ACTION_SET_COMMANDS}' (empty removes it); optional for '{TELEGRAM_ACTION_FORCE_SYNC_COMMANDS}' (omit to re-sync the built-in defaults).")
                 },
-                "chat_id": { "type": "integer", "description": "Configured chat for 'notify'; defaults to the approval Admin chats." },
-                "text": { "type": "string", "description": "Message for 'notify'." }
+                "chat_id": {
+                    "type": "integer",
+                    "description": format!("Configured chat for '{TELEGRAM_ACTION_NOTIFY}'; defaults to the approval Admin chats.")
+                },
+                "text": {
+                    "type": "string",
+                    "description": format!("Message for '{TELEGRAM_ACTION_NOTIFY}'.")
+                }
             },
             "additionalProperties": false
         }
     })
 }
 
-/// `true` for the `telegram` actions that change nothing. Anything else needs Admin approval.
+/// Schema of the `telegram` tool. It never exposes the bot token.
+pub fn telegram_tool_schema() -> Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| build_telegram_tool_schema(crate::ops::ServerSurface::AdminMcp))
+        .clone()
+}
+
+/// Schema of the `telegram` tool for the Main Agent surface (where `notify` is autonomous).
+pub(crate) fn main_telegram_tool_schema() -> Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| build_telegram_tool_schema(crate::ops::ServerSurface::Main))
+        .clone()
+}
+
+/// `true` for the `telegram` actions that change nothing. Anything else needs Admin approval on
+/// Admin surfaces (while `notify` is autonomous on Main).
 pub(crate) fn is_telegram_read_action(arguments: &Value) -> bool {
-    matches!(
-        normalized_action(arguments).as_deref(),
-        Some("status" | "get_commands" | "list")
-    )
+    normalized_action(arguments)
+        .as_deref()
+        .is_some_and(|act| TELEGRAM_READ_ACTIONS.contains(&act))
 }
 
 /// Executes the `telegram` tool; approval has already been handled by the caller.
@@ -233,10 +430,15 @@ pub(crate) async fn exec_telegram_tool(
         .ok_or_else(|| anyhow::anyhow!("Telegram bridge is not active on this server"))?;
     let action =
         normalized_action(arguments).ok_or_else(|| anyhow::anyhow!("'action' must be a string"))?;
+    if !TELEGRAM_ACTIONS.contains(&action.as_str()) {
+        bail!("unknown telegram action `{action}`");
+    }
     Ok(match action.as_str() {
-        "status" | "list" => hub.status_view().to_string(),
-        "get_commands" => json!({ "commands": hub.get_commands().await? }).to_string(),
-        "set_commands" => {
+        TELEGRAM_ACTION_STATUS | TELEGRAM_ACTION_LIST => hub.status_view().to_string(),
+        TELEGRAM_ACTION_GET_COMMANDS => {
+            json!({ "commands": hub.get_commands().await? }).to_string()
+        }
+        TELEGRAM_ACTION_SET_COMMANDS => {
             let commands: Vec<crate::telegram::types::BotCommand> = serde_json::from_value(
                 arguments
                     .get("commands")
@@ -246,7 +448,7 @@ pub(crate) async fn exec_telegram_tool(
             hub.set_commands(&commands).await?;
             json!({ "updated": commands.len() }).to_string()
         }
-        "force_sync_commands" => {
+        TELEGRAM_ACTION_FORCE_SYNC_COMMANDS => {
             let commands: Option<Vec<crate::telegram::types::BotCommand>> =
                 match arguments.get("commands") {
                     None | Some(Value::Null) => None,
@@ -257,7 +459,7 @@ pub(crate) async fn exec_telegram_tool(
                 .map_err(|e| anyhow::anyhow!(e))?
                 .to_string()
         }
-        "notify" => {
+        TELEGRAM_ACTION_NOTIFY => {
             let text = arguments
                 .get("text")
                 .and_then(Value::as_str)

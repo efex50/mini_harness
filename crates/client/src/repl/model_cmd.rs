@@ -1,4 +1,5 @@
 use super::*;
+use crate::backends::preset_id;
 
 pub(super) fn grouped_model_entries(
     current_preset: BackendPreset,
@@ -9,7 +10,7 @@ pub(super) fn grouped_model_entries(
         .map(|provider| {
             let preset = provider.preset();
             let title = if preset == BackendPreset::Agy {
-                "agy / gemini".to_string()
+                format!("{} / {}", provider.id(), preset_id(BackendPreset::Gemini))
             } else {
                 provider.id().to_string()
             };
@@ -503,3 +504,15 @@ pub(super) async fn switch_repl_backend(
 pub(super) const REPLAYED_AFTER_SWITCH_NOTE: &str =
     "[Conversation context replayed after backend switch]";
 pub(super) const REPLAYED_AFTER_SWITCH_HINT: &str = "Note: previous conversation replayed as context (disable: /settings replay backend-switch-replay off)";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_groups_keep_display_labels_and_order() {
+        let groups = grouped_model_entries(BackendPreset::Gemini, &[]);
+        let labels: Vec<_> = groups.iter().map(|(_, label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["agy / gemini", "claude", "codex"]);
+    }
+}
