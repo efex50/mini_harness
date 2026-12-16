@@ -677,6 +677,7 @@ impl MainAgentHub {
         let a: ProvisionArgs = serde_json::from_value(args.clone())?;
         let broker = &self.core.fleet.provision;
         let err = |(_, msg): (u16, String)| anyhow!(msg);
+        let mut approval_note = None;
         let view = match a.action.as_str() {
             "request" => {
                 let kind = match a.kind.as_deref().unwrap_or("worker") {
@@ -691,7 +692,7 @@ impl MainAgentHub {
                         "unknown provision kind `{other}`; worker batches are retired; ctl, client and admin tokens are created by a human through the Admin API"
                     ),
                 };
-                broker
+                let mut req = broker
                     .request(
                         &self.core,
                         kind,
@@ -700,7 +701,27 @@ impl MainAgentHub {
                         &a.note,
                         self.origin(principal.as_ref()),
                     )
-                    .map_err(err)?
+                    .map_err(err)?;
+                if let Some(enabler) = self
+                    .full_auto_enabled_by()
+                    .filter(|p| p.level >= AdminLevel::Admin)
+                {
+                    let approver = AuditActor::new("main")
+                        .token(enabler.token_id, enabler.token_name)
+                        .admin_level(enabler.level.as_str());
+                    match broker.decide(
+                        &self.core,
+                        &req.id,
+                        true,
+                        Some(&req.params_hash),
+                        approver,
+                        "full-auto",
+                    ) {
+                        Ok(approved) => req = approved,
+                        Err(_) => approval_note = Some("Automatic approval failed."),
+                    }
+                }
+                req
             }
             "status" => match &a.id {
                 Some(id) => broker
@@ -713,14 +734,17 @@ impl MainAgentHub {
                 .map_err(err)?,
             other => bail!("unknown provision action `{other}`"),
         };
-        Ok(json!({
+        let mut reply = json!({
             "id": view.id,
             "status": view.status,
             "expires_at": view.expires_at,
             "token_id": view.token_id,
             "workers": view.bound_workers,
-        })
-        .to_string())
+        });
+        if let Some(note) = approval_note {
+            reply["note"] = json!(note);
+        }
+        Ok(reply.to_string())
     }
 
     /// Runs after a human approved the call or while `MainApprovalMode::FullAuto` is active

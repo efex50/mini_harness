@@ -1,4 +1,4 @@
-<!-- synced_at: 970cefe -->
+<!-- synced_at: 62a333d -->
 # workflow-core — API
 
 Public contract, verified from `crates/workflow-core/src`. Everything is re-exported at the crate
@@ -158,9 +158,23 @@ impl Workflow for Direct { /* name() == "direct" */ }
 ### `struct DirectInput`
 ```rust
 #[serde(deny_unknown_fields)]
-pub struct DirectInput { pub title: String, pub spec: String, pub acceptance: Vec<String> }
+pub struct DirectInput {
+    pub title: String, pub spec: String, pub acceptance: Vec<String>,
+    #[serde(default)] pub orchestration: OrchestrationPromptParams,
+}
 ```
-`Default` (`title`/`acceptance` empty). `spec` is the task text.
+`Default` (`title`/`acceptance` empty, `orchestration` defaults to `OrchestrationPromptParams::default()`). `spec` is the task text.
+
+### `struct OrchestrationPromptParams`
+```rust
+#[serde(default, deny_unknown_fields)]
+pub struct OrchestrationPromptParams {
+    pub subagent_tool: String,
+    pub roles: Vec<String>,
+    pub external_cli_policy: String,
+}
+```
+`Default`: `subagent_tool = "subagent"`, `roles = ["fast", "designer", "coder", "advisor", "research"]`, and the built-in external-CLI policy. Caller-injected facts for `orchestration_instructions`.
 
 ### `enum ReportStatus`
 `Done | Partial | Blocked | Failed`.
@@ -207,10 +221,13 @@ Pass order: explicit `handoff_report` fence (last wins) → `json`/unlabeled fen
 trailing bare JSON object. Explicit `handoff_report`/schema errors are returned; fallback failures
 are skipped. Report size cap is 32 KiB.
 
-### Constants
+### Constants and prompt helpers
 ```rust
-pub const ORCHESTRATION_INSTRUCTIONS: &str; // delegation + report instructions embedded in prompts
+pub const ORCHESTRATION_INSTRUCTIONS: &str; // default ## Orchestration Rules section
+pub fn orchestration_instructions(params: &OrchestrationPromptParams) -> String;
+pub fn report_instructions() -> &'static str; // cached ## Final Report Format from CANONICAL_REPORT_KEYS and ReportStatus::ALL
 ```
+`orchestration_instructions` renders `## Orchestration Rules` deterministically from `params` (LF-only, falling back to defaults when `subagent_tool` or `external_cli_policy` is blank). `report_instructions()` replaces a static `REPORT_INSTRUCTIONS` constant and caches the generated section via `OnceLock`.
 
 ## Module `design_loop` (`src/design_loop.rs`, re-exported)
 

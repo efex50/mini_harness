@@ -1,4 +1,4 @@
-<!-- synced_at: 5c1165e -->
+<!-- synced_at: 62a333d -->
 # server API
 
 [Architecture](ARCHITECTURE.md) · [CLI](#cli) · [Admin HTTP](#admin-http) · [Fleet and ACP RPC](#fleet-and-acp-rpc) · [MCP](#mcp) · [Rust library](#rust-library)
@@ -62,7 +62,7 @@ The worker request dispatcher also accepts `fleet/tg_send` and `fleet/knowledge_
 
 ## MCP
 
-[Admin schemas](src/admin/tools.rs) · [Main schemas](src/main_agent/tools.rs). Below, fields are strings unless typed otherwise. All inputs are objects. Both schema families disallow undeclared top-level properties. The Main action-based schema builder declares `action` required even where handlers default an omitted action.
+[Ops registry](#ops) · [Admin schemas](src/admin/tools.rs) · [Main schemas](src/main_agent/tools.rs). Below, fields are strings unless typed otherwise. All inputs are objects. Both schema families disallow undeclared top-level properties. The Main action-based schema builder declares `action` required even where handlers default an omitted action.
 
 | Tool | Actions and input fields |
 |---|---|
@@ -81,19 +81,20 @@ The worker request dispatcher also accepts `fleet/tg_send` and `fleet/knowledge_
 | `diagnostics` | `overview,worker_logs,handoff_detail,config`; `worker_id,id`, `limit` (integer 1–200). |
 | `telegram` | Requires `action` (`status,get_commands,set_commands,force_sync_commands,notify`); `commands` (up to 30 objects with required string `command,description`), `chat_id` (integer), `text` (for `notify`). Applicable approval mode and Admin authority govern mutations. |
 | `skill_read` | Schema from → [crates/harness-agent/API.md#skills](../harness-agent/API.md#skills-crateskills). Requires a string `id` from the session's skill index. The server derives the skill tier and scope. |
-| `worker_<tool>` | Main profile only. One proxy per workspace descriptor that opts into remote execution (`FleetWorker` surface, `project_remote`, a valid worker rule); today `worker_read`. Input `{ project_id \| worker_id, arguments }`: exactly one of `project_id` (registered active project, confines the call to its worker subdirectory) or `worker_id` (exact worker ID, requires worker-wide authority), plus `arguments` matching the descriptor's own input schema. Anything else is rejected, including `project_root`, leases, dispatch IDs and principals, which are server-owned. Execution happens on the worker; the server never reads its own workspace for these calls. Read rules need no approval; edit and exec rules need an operator. |
+| `worker_<tool>` | Main profile only. One proxy per workspace descriptor that opts into remote execution (`FleetWorker` surface, `project_remote`, a valid worker rule); today `worker_ls`, `worker_read`, `worker_edit`, `worker_shell`, `worker_search`. Input `{ project_id \| worker_id, arguments }`: exactly one of `project_id` (registered active project, confines the call to its worker subdirectory) or `worker_id` (exact worker ID, requires worker-wide authority), plus `arguments` matching the descriptor's own input schema. Anything else is rejected, including `project_root`, leases, dispatch IDs and principals, which are server-owned. Execution happens on the worker; the server never reads its own workspace for these calls. Read rules need no approval; edit and exec rules need an operator. |
 
-### Main tool registry and recognition
+### Operation registry, recognition, and directives
 
-`main_agent::tools` is the single source for the Main inventory:
+`crate::ops` (`src/ops/`) is the single source of truth for static server MCP operations (`SERVER_OPS`), profile/surface exposure (`ServerSurface::{Main, AdminMcp, TelegramAdmin}`, `SurfaceOffers`), schemas, ACP name resolution/admission (`canonical_server_op_name`, `is_tool_admitted`), read-only and approval classifiers (`is_admin_tool_read_only`, `required_approval`), and `AutoModePolicy` (`Covered` by default; `ExcludedFromAutoAll` on `admin_tokens`, `provision`, `update_request`). `main_agent::tools` and `admin::tools` are thin wrappers over `crate::ops`:
 
-- `MAIN_TOOL_NAMES` lists only the static operations.
-- `main_tool_names() -> impl Iterator<Item = &'static str>` chains them with each remote spec's canonical `worker_<name>` (from `harness_core::tools::remote_workspace_tools()`); `is_main_tool(&str) -> bool` is its exact (case- and whitespace-sensitive) membership test.
-- `worker_proxy_schemas() -> Vec<Value>` generates one strict schema per spec: an object with `project_id`, `worker_id` and `arguments` (the descriptor schema, with `$defs`/`definitions` hoisted to the root), `required: ["arguments"]`, `oneOf: [{required: ["project_id"]}, {required: ["worker_id"]}]` and `additionalProperties: false`. `main_tool_schemas()` appends them. Adding a descriptor that opts in is enough to advertise it; nothing here is edited.
+- `MAIN_TOOL_NAMES` lists only the static Main operations; `ADMIN_TOOL_NAMES` lists the `admin_base` operations (`admin_tokens`, `admin_connections`, `fleet`).
+- `ops::main_tool_names()` (re-exported in `main_agent::tools`) chains `MAIN_TOOL_NAMES` with each remote spec's canonical `worker_<name>` (from `harness_core::tools::remote_workspace_tools()`); `is_main_tool(&str) -> bool` is its exact (case- and whitespace-sensitive) membership test.
+- `main_agent::tools::worker_proxy_schemas() -> Vec<Value>` generates one strict schema per spec: an object with `project_id`, `worker_id` and `arguments` (the descriptor schema, with `$defs`/`definitions` hoisted to the root), `required: ["arguments"]`, `oneOf: [{required: ["project_id"]}, {required: ["worker_id"]}]` and `additionalProperties: false`. `ops::main_tool_schemas()` appends them. Adding a descriptor that opts in is enough to advertise it; `ops` validates prefix/collision invariants via `validate_catalog()`.
+- `MAIN_DIRECTIVE` (`main_agent/mod.rs`) and `render_admin_system_directive` (`admin/agent.rs`, used in `admin/agent/session.rs`) render their tool lists directly from `ops`.
 
-The ordinary Admin MCP profile (`admin_tool_schemas*`, `admin-mcp` without the `main` profile) is unchanged and never lists `worker_*`. `admin-mcp` serves `main_tool_schemas()` only when `MINI_HARNESS_ADMIN_MCP_PROFILE=main`, and its proxy rejects any call whose name is not in the served list before forwarding.
+`admin-mcp` serves `ops::admin_mcp_schemas(main_profile, opts, telegram)`: `main_tool_schemas()` when `MINI_HARNESS_ADMIN_MCP_PROFILE=main`, otherwise the Admin MCP tools (which include `inbox`, optional `ask_human`, and optional `telegram`, and never list `worker_*`), rejecting any unadvertised call before forwarding.
 
-ACP permission recognition (`is_admin_mcp_tool`) accepts `worker_*` names in every title form that other Admin tools accept. `is_admin_tool_read_only` classifies an exact `worker_*` proxy name by its descriptor rule alone and `fleet(action=tool)` by `fleet::server::admit_ctl_tool(tool_name)`, so direct and nested calls cannot disagree: `ReadPath`/`Traverse` rules and the legacy `ls`/`search` routes are read-only; edit, exec, `subagent`, opted-out and unknown tools are not. Whether a read-only call needs approval is decided by the approval gate, not by this classification.
+ACP permission recognition (`is_admin_mcp_tool`) resolves canonical names via `ops::canonical_server_op_name` (including `worker_*` names), while `admin/agent/bridge.rs` (`acp_permission_admits`) blocks `worker_*` proxies on non-Main sessions. `is_admin_tool_read_only` classifies an exact `worker_*` proxy name by its descriptor rule alone and `fleet(action=tool)` by `fleet::server::admit_ctl_tool(tool_name)`, so direct and nested calls cannot disagree: `ReadPath`/`Traverse` rules and the legacy `ls`/`search` routes are read-only; edit, exec, `subagent`, opted-out and unknown tools are not. Whether a read-only call needs approval is decided by the approval gate, not by this classification.
 
 ## Rust library
 
@@ -112,6 +113,7 @@ Each module's API reference lives next to its source. Anchors below resolve to t
 | `fleet` | [src/fleet/API.md](src/fleet/API.md) |
 | `knowledge` | [src/knowledge/API.md](src/knowledge/API.md) |
 | `main_agent` | [src/main_agent/API.md](src/main_agent/API.md) |
+| `ops` | [ops](#ops) |
 | `profile` | [src/profile/API.md](src/profile/API.md) |
 | `project_gate` | [src/project_gate/API.md](src/project_gate/API.md) |
 | `project_naming` | [src/project_naming/API.md](src/project_naming/API.md) |
@@ -124,3 +126,49 @@ Each module's API reference lives next to its source. Anchors below resolve to t
 | `telegram` | [src/telegram/API.md](src/telegram/API.md) |
 | `tls` | [src/tls/API.md](src/tls/API.md) |
 | `update` | [src/update/API.md](src/update/API.md) |
+
+### ops
+
+[Source](src/ops/mod.rs) (`catalog`, `policy`, `registry` submodules, all `pub`).
+
+```rust
+pub const WORKER_PROXY_PREFIX: &str = "worker_";
+pub const INTENTIONAL_AGENT_TOOL_OVERLAPS: &[&str];
+pub const SERVER_OPS: &[ServerOpDescriptor];
+pub const ADMIN_TOOL_NAMES: &[&str];
+pub const MAIN_TOOL_NAMES: &[&str];
+
+pub enum ServerSurface { Main, AdminMcp, TelegramAdmin }
+pub enum OfferCondition { Always, AskHuman, TelegramBridge, Inbox }
+pub enum AutoModePolicy { Covered /* default */, ExcludedFromAutoAll }
+pub struct SurfaceExposure { pub surface: ServerSurface, pub condition: OfferCondition, pub schema: fn() -> Value }
+pub struct SurfaceOffers { pub with_ask_human: bool, pub with_telegram: bool, pub with_inbox: bool }
+pub struct ServerOpDescriptor {
+    pub id: &'static str, pub name: &'static str, pub aliases: &'static [&'static str],
+    pub surfaces: &'static [SurfaceExposure], pub admin_base: bool, pub is_main_orchestration: bool,
+    pub read_only: fn(&Value) -> bool, pub approval: fn(ServerSurface, &Value) -> Option<AdminLevel>,
+    pub auto_safe: fn(&Value) -> bool, pub auto_mode: AutoModePolicy,
+}
+pub enum OpRegistryError { /* InvalidId, DuplicateId, InvalidName, DuplicateNameOrAlias, ReservedWorkerPrefix, WorkerProxyCollision, AccidentalAgentOverlap, StaleIntentionalOverlap, EmptySurfaces, DuplicateSurface, InvalidSchema */ }
+
+pub fn surface_for_policy(policy: &AdminToolPolicy, has_telegram_hub: bool) -> (ServerSurface, SurfaceOffers);
+pub fn server_op(name: &str) -> Option<&'static ServerOpDescriptor>;
+pub fn main_op(name: &str) -> Option<&'static ServerOpDescriptor>;
+pub fn canonical_server_op_name(name: &str) -> Option<&'static str>;
+pub fn normalize_op_name(raw: &str) -> String;
+pub fn main_tool_names() -> impl Iterator<Item = &'static str>;
+pub fn is_main_tool(name: &str) -> bool;
+pub fn is_main_orchestration(name: &str) -> bool;
+pub fn is_tool_admitted(surface: ServerSurface, offers: SurfaceOffers, name: &str) -> bool;
+pub fn profile_tool_names(surface: ServerSurface, offers: SurfaceOffers) -> Vec<&'static str>;
+pub fn profile_schemas(surface: ServerSurface, offers: SurfaceOffers) -> Vec<Value>;
+pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value>;
+pub fn admin_mcp_schemas(main_profile: bool, opts: AdminMcpOptions, telegram: bool) -> Vec<Value>;
+pub fn main_tool_schemas() -> Vec<Value>;
+pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool;
+pub fn required_approval(surface: ServerSurface, name: &str, args: &Value) -> Option<AdminLevel>;
+pub fn main_orchestration_required_approval(name: &str, args: &Value) -> Option<AdminLevel>;
+pub fn main_mode_allows(mode: MainApprovalMode, tool_name: &str, args: &Value) -> bool;
+pub fn validate_ops(ops: &[ServerOpDescriptor]) -> Result<(), OpRegistryError>;
+pub fn validate_catalog() -> Result<(), OpRegistryError>;
+```

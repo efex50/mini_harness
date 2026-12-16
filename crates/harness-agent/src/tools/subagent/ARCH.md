@@ -1,4 +1,4 @@
-<!-- synced_at: 28fec41 -->
+<!-- synced_at: 62a333d -->
 # tools/subagent — Internal ARCH
 
 Subagent delegation, its pools, background jobs, advisor and the tree-wide broker. Public contract: [`../../../API.md`](../../../API.md). Details moved from the old crate overview.
@@ -8,8 +8,8 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
 | File | Responsibility |
 |---|---|
 | `subagent.rs` | Module wiring and re-exports. |
-| `args.rs` | `SubagentArgs`, `RemoteSubagentTarget`, env constants, spawn-grant attenuation, permission/account-policy parsing. |
-| `prepare.rs` | Role/backend/model resolution, sub-workspace guard, primer, account policy, timeout caps, remote prompt preparation. |
+| `args.rs` | `SubagentArgs`, `RemoteSubagentTarget`, env constants, `ADVISOR_PROMPT_PREFIX` / `format_advisor_prompt`, spawn-grant attenuation, permission/account-policy parsing. |
+| `prepare.rs` | Role/backend/model resolution, sub-workspace guard, primer, role directive & prompt assembly (`insert_after_directive`), account policy, timeout caps, remote prompt preparation. |
 | `exec.rs` | Admission, remote/pooled/fresh connection choice, event collection, output formatting, recursive-depth guard. |
 | `jobs.rs` | Background jobs: status/wait/cancel, message delivery (`queue`/`steer`/`interrupt`), live output/tool snapshot, `queued=N`, escalation grant/deny. |
 | `advisor.rs` | Lazy advisor session shared per subagent run, policy building, call cap. |
@@ -23,7 +23,10 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
 1. role resolution (`tools::roles`) → backend/model/reasoning (explicit overrides role defaults; installed-fallback unless custom);
 2. permission, timeout (clamped by `effective_max_timeout_ms`), recursion depth;
 3. a sub-workspace guard and optional root-cwd optimization;
-4. primer selection, advisor policy and the parent broker task id;
+4. primer selection, advisor policy, cache-stable prompt/directive assembly, and parent broker task id:
+   - If `advisor` is enabled, `args::format_advisor_prompt` prepends constant `ADVISOR_PROMPT_PREFIX` (built from `HARNESS_TOOL_NAMES`/`subagent` and `SubagentAction::Advise` via `tools::roles` const helpers) and appends a trailing `[Advisor limits] up to <max_calls> advise call(s); advisor: <backend>/<model>.` line so prefixes stay cache-stable.
+   - `prepare.rs` then prepends `roles::role_directive(&selection.role)`: `manager_directive()` for `designer`/`manager` (from `SUBAGENT_ROLES` + `EXTERNAL_CLI_AGENT_POLICY`), `advisor_directive()` for `advisor` (with `EXTERNAL_CLI_AGENT_POLICY`), or `RESEARCH_DIRECTIVE` for `research`. `EXTERNAL_CLI_AGENT_POLICY` in `tools/roles.rs` embeds the `subagent` tool name and forbids unrequested `agy -p`/`claude -p`/`codex -p`/`codex exec`/`mini_harness -p` invocations via bash/shell `-p`. `exec.rs` inserts the skill index via `insert_after_directive` after the leading role directive.
+   - On the first ACP turn in strict tools mode (`!allow_agent_tools`, `acp/mod.rs`), `STRICT_TOOLS_DIRECTIVE` / `strict_tools_directive` / `strict_tools_directive_with_extras` list active MCP tools (`HARNESS_TOOL_NAMES` or `allowed_tools` + `extra_tools`, or `STRICT_TOOLS_NONE_DIRECTIVE` when empty) and append `EXTERNAL_CLI_AGENT_POLICY` whenever `shell` is included;
 5. spawn-time `scope_grants` are canonicalized and attenuated to the caller's own scope (max 16).
 
 `execute_admitted` connects to a remote target, a pooled local process with child broker env, or a fresh session. Events are collected into a snapshot; the result header shows backend/role/model/session/stop/elapsed plus tools, blocked built-ins and errors; it returns worker turns and usage. Background jobs add `status`/`wait`/`cancel` and `message` (`mode=queue|steer|interrupt`; local, broker, or forwarded-broker path; rejects non-running jobs and never applies to completed jobs). Advisor runs are lazy, shared for one run and capped by policy; subagent/advisor/fork-base/forwarded sessions deliberately clear the `knowledge` and `telegram_reply` task-locals.

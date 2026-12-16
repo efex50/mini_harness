@@ -1,4 +1,4 @@
-<!-- synced_at: 970cefe -->
+<!-- synced_at: 62a333d -->
 # workflow-core — Architecture
 
 **Package:** `workflow-core` 0.1.0, edition 2024, `publish = false`. Library crate, no binary.
@@ -35,17 +35,16 @@ No dependency on harness-core, harness-agent or any async runtime.
 - No I/O, threads or timers. A timeout is an input (`WorkflowEvent::Timeout`), not a sleep.
 - No ACP, fleet or REPL types. Agents are named by `AgentTarget` and `call_id`; the executor
   decides how a call is run and reports back an `AgentOutcome`.
-- Operator configuration enters only through `DesignLoopInput`. Panelist specs are resolved by the
-  executor from operator configuration (`spec_ref`), never from model output.
+- Operator configuration enters only through `DesignLoopInput` (with optional `DesignPromptConfig`) and `DirectInput` (with optional `OrchestrationPromptParams`). Panelist specs are resolved by the executor from operator configuration (`spec_ref`), never from model output.
 
 ## 3. Layers / Module Map
 
 | Path | Responsibility |
 |---|---|
 | `src/lib.rs` | `Workflow` trait, boundary types, `WorkflowRegistry`, `sha256_bytes`/`sha256_hex`. Declares and re-exports `design_loop` and `direct`. |
-| `src/direct.rs` | `Direct` workflow: envelope rendering, strict `HandoffReport` extraction/parsing (32 KiB cap), single optional human question. |
-| `src/design_loop.rs` | `DesignLoop` workflow entry: configuration, persisted state, consensus, prompts, human-decision handler. |
-| `src/design_loop/` | Sub-architecture in `src/design_loop/ARCH.md` (`state`, `types`, `parse`, `convergence`). |
+| `src/direct.rs` | `Direct` workflow: envelope rendering with caller-injected `OrchestrationPromptParams` (`orchestration_instructions`) and cached `report_instructions()` (generated from `CANONICAL_REPORT_KEYS`/`ReportStatus::ALL`), strict `HandoffReport` extraction/parsing (32 KiB cap), single optional human question. |
+| `src/design_loop.rs` | `DesignLoop` workflow entry: configuration, `DesignPromptConfig` re-export, persisted state, consensus, prompts, human-decision handler. |
+| `src/design_loop/` | Sub-architecture in `src/design_loop/ARCH.md` (`state` including `DesignPromptConfig`, `types`, `parse`, `convergence`). |
 
 ## 4. Decisions & Rationale
 
@@ -94,7 +93,8 @@ appendix) is written and its SHA-256 recorded.
 
 - `WorkflowRegistry::names()` and `get()` key on `workflow.name()`; `register` silently replaces an
   entry with the same name.
-- `direct` accepts either a plain string or a `DirectInput` object; unknown fields are rejected.
+- `direct` accepts either a plain string or a `DirectInput` object (whose `orchestration: OrchestrationPromptParams` defaults when omitted); unknown fields are rejected.
+- `DesignLoopInput.prompt_config` is optional; omitted `prompt_config` in input or legacy persisted `DesignLoopState` loads with `DesignPromptConfig::default()` (`design_review`, `design_edit`, `60%`).
 - `design_loop` clamps `max_rounds` to `2..=HARD_MAX_ROUNDS` and `min_voters` to at least 2 in
   `DesignLoopState::new`; a panelist id must be non-empty, ≤48 chars, ASCII alnum/`-`/`_`, and
   unique (ids become artifact file names).

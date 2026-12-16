@@ -2097,6 +2097,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provision_full_auto_approves_only_the_new_request() {
+        use crate::fleet::audit::AuditQuery;
+        use crate::provision::ProvisionStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub) = hub_with_ttl(dir.path(), Some(0));
+        let mut pending_ids = Vec::new();
+        for mode in [MainApprovalMode::Ask, MainApprovalMode::AutoAll] {
+            hub.set_approval_mode(mode).unwrap();
+            let reply = hub
+                .call_tool(
+                    "provision",
+                    &json!({ "action": "request", "name": mode.to_string() }),
+                    Some(viewer()),
+                )
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["status"]["state"], "pending_human", "{mode}");
+            pending_ids.push(reply["id"].as_str().unwrap().to_owned());
+        }
+
+        let admin = AdminPrincipal {
+            level: AdminLevel::Admin,
+            token_id: "tk_admin".into(),
+            token_name: "admin-alice".into(),
+        };
+        hub.set_approval_mode_by(MainApprovalMode::FullAuto, Some(admin.clone()))
+            .unwrap();
+        let reply = hub
+            .call_tool(
+                "provision",
+                &json!({ "action": "request", "name": "full-auto" }),
+                Some(viewer()),
+            )
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let approved_id = reply["id"].as_str().unwrap();
+        assert_eq!(reply["status"]["state"], "approved");
+        assert_eq!(
+            state.provision.get(approved_id).unwrap().status,
+            ProvisionStatus::Approved
+        );
+        for id in pending_ids {
+            assert_eq!(
+                state.provision.get(&id).unwrap().status,
+                ProvisionStatus::PendingHuman,
+                "{id}"
+            );
+        }
+
+        let approvals = state.audit.recent(&AuditQuery {
+            action_prefix: Some("provision.approve".into()),
+            ..Default::default()
+        });
+        assert_eq!(approvals.len(), 1);
+        let approval = &approvals[0];
+        assert_eq!(approval.action, "provision.approve");
+        assert_eq!(approval.target.as_deref(), Some(approved_id));
+        assert_eq!(approval.detail["source"], "full-auto");
+        assert_eq!(
+            approval.actor.token_id.as_deref(),
+            Some(admin.token_id.as_str())
+        );
+        assert_eq!(
+            approval.actor.token_name.as_deref(),
+            Some(admin.token_name.as_str())
+        );
+        assert_eq!(approval.actor.admin_level.as_deref(), Some("admin"));
+    }
+
+    #[tokio::test]
     async fn set_approval_mode_applies_live_to_pending_approvals_and_preserves_invariants() {
         let dir = tempfile::tempdir().unwrap();
         let (_state, hub) = hub_with_ttl(&dir.path().join("main_agent"), Some(0));

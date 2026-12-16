@@ -1,4 +1,4 @@
-<!-- synced_at: 28fec41 -->
+<!-- synced_at: 62a333d -->
 
 ### main_agent
 
@@ -448,10 +448,15 @@ Workspace types → [crates/workflow-core/API.md#ArtifactKey](../../../workflow-
 [Source](../../src/main_agent/tools.rs)
 
 ```rust
-pub const MAIN_TOOL_NAMES: &[&str];
+pub const MAIN_TOOL_NAMES: &[&str]; // re-exported from crate::ops::MAIN_TOOL_NAMES
+pub fn main_tool_names() -> impl Iterator<Item = &'static str>;
+pub fn is_main_tool(name: &str) -> bool;
+pub fn worker_proxy_schemas() -> Vec<Value>;
 pub fn main_tool_schemas() -> Vec<Value>;
 pub fn required_approval(name: &str, args: &Value) -> Option<AdminLevel>;
 ```
+
+Thin wrapper over [`crate::ops`](../../API.md#ops): `MAIN_TOOL_NAMES`, `main_tool_names`, `is_main_tool`, `main_tool_schemas`, and `required_approval` (via `ops::main_orchestration_required_approval`) delegate to `ops`, while `worker_proxy_schemas()` generates `worker_<name>` schemas from `harness_core::tools::remote_workspace_tools()`. `MAIN_DIRECTIVE` (`main_agent/mod.rs`) renders tool lists from `main_tool_names()`, and `MainApprovalMode::allows` delegates to `ops::main_mode_allows` (`AutoModePolicy::Covered` by default; `ExcludedFromAutoAll` keeps human gates on `admin_tokens`, `provision`, `update_request`).
 
 Related server types — [`AdminLevel`](../fleet/API.md#adminlevel).
 

@@ -1,4 +1,4 @@
-<!-- synced_at: 970cefe -->
+<!-- synced_at: 62a333d -->
 # `fleet::worker` internal architecture
 
 This directory is the worker daemon core. `worker.rs` owns `WorkerConfig`, the private
@@ -26,8 +26,9 @@ notifications ─► handle_notification (tunnel/*, shell/input|resize|ack|detac
 | `connection.rs` | `run_worker` loop, `run_worker_connection`, hello/auth/welcome, `WorkerCaps`, heartbeat watchdog, backoff, managed reload, pending-update recovery |
 | `control.rs` | configure/inventory/health snapshots, `/control` drain-undrain-shutdown-restart, logs/processes/kill, self-update and OS-update handlers |
 | `exec.rs` | `harness/tool_call`, remote exec approval, `fleet/exec_stream` credit/output pump, `fleet/exec_cancel` |
+| `scoped_tool.rs` | `harness/tool_preflight_v1` / `harness/tool_call_v1` (`ScopedToolCallParams`), confined `WorkspaceGuard`, lease & `Ask`-approval rechecks |
 | `files.rs` | `files/list|stat|read`, chunked `files/write`, offset/hash/atomic-rename validation, upload slots |
-| `fleet_task.rs` | `fleet/run_task`/`fleet/cancel`, ticket validation, subdir, resume compaction, pushed-skill index, `execute_fleet_task` |
+| `fleet_task.rs` | `fleet/run_task`/`fleet/cancel`, ticket validation, subdir, resume compaction, pushed-skill index, cache-stable advisor prompt prefix, `execute_fleet_task` |
 | `sessions.rs` | `sessions/list|history` with cwd confinement, redaction and size budgets |
 | `scope.rs` | `resolve_subdir`, `task_permission`, `--max-project-escape`, L2 `scope/grant`, scope leases/audit, protected paths |
 | `policy_gate.rs` | `PolicyHost`, `LeaseState`, audit chain, path/capability/named-action gates, signed policy swaps, lease sweep/forced close |
@@ -56,6 +57,8 @@ Arc<std::sync::RwLock<ManagedWorkerSettings>>`; `lease_state: std::sync::Mutex<L
 ## Data flows / gotchas
 * **Exec**: one `ActiveExecEntry` per `exec_id`; output becomes `fleet/exec_out` chunks (or `gap`),
   cancellation signals a `watch` sender, lease deadlines clamp `timeout_ms`.
+* **Scoped tool calls** (`scoped_tool.rs`): `WorkerCaps` advertises `scoped_tool_call: true`. `policy_gate` lets `harness/tool_preflight_v1` (`METHOD_TOOL_PREFLIGHT_V1`) and `harness/tool_call_v1` (`METHOD_TOOL_CALL_V1`) pass to `handle_scoped_tool_call`, which checks draining/inflight capacity, parses `ScopedToolCallParams` (`exec_id`, canonical `remote_workspace_tool` name, validated args), enforces `PermissionMode` (`AutoRead`/`Plan` allow `ReadPath`/`Traverse` only), confines `WorkspaceGuard` to `project_root` (`resolve_subdir` + `check_not_secret` + `confined_child`), resolves the target (no symlinks on `EditPath`, no `sandbox=false` on `Shell`, `check_not_secret`), and runs `gate_scoped_tool` under the lease lock (`consume=false` on preflight or before `Ask` approval; after approval re-verifies permission, `project_root` directory identity, and target; consumes the lease with `consume=true` and clamps shell timeout before `execute_workspace_tool`).
+* **Advisor prompts** (`fleet_task.rs`): when `params.advisor` is enabled and `subagents` is permitted, `execute_fleet_task` wraps `task_prompt` with `format_advisor_prompt`: a `LazyLock`-cached `ADVISOR_PROMPT_PREFIX` (built from `HARNESS_TOOL_NAMES` `subagent` and `SubagentAction::Advise`) leads, followed by the task and a trailing `[Advisor limits] up to <max_calls> advise call(s); advisor: <backend>/<model>.` line (matching `harness_agent`'s `format_advisor_prompt`).
 * **Files**: uploads hold an `UploadSlot` (`Busy`/`Ready(ActiveUpload)`); idle reaping and the
   concurrency cap live in `files.rs`; final SHA-256/size and atomic rename are mandatory.
 * **Tasks**: `ActiveTaskEntry` carries `cancel_tx`, `session_id`, and the task's `ScopeSet`; the

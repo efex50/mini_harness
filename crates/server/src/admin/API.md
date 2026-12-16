@@ -1,4 +1,4 @@
-<!-- synced_at: 5c1165e -->
+<!-- synced_at: 62a333d -->
 
 ### admin
 
@@ -131,6 +131,8 @@ pub struct AdminAgent { /* opaque */ }
 ```rust
 impl AdminAgent {
     pub fn new(admin: AdminCore, cfg: AdminAgentConfig) -> Arc<Self>;
+    pub fn new_with_inbox( admin: AdminCore, cfg: AdminAgentConfig, inbox: Arc<harness_core::inbox::AgentInbox>, ) -> Arc<Self>;
+    pub fn inbox(&self) -> Arc<harness_core::inbox::AgentInbox>;
     pub fn new_for_telegram(admin: AdminCore, mut cfg: AdminAgentConfig) -> Arc<Self>;
     pub fn admin_events_receiver_count(&self) -> usize;
     pub fn subscribe_for( &self, level: AdminLevel, last_event_id: Option<u64>, ) -> (Vec<AdminAgentEvent>, broadcast::Receiver<AdminAgentEvent>);
@@ -143,6 +145,7 @@ impl AdminAgent {
 }
 ```
 
+- `AdminAgent` — First-turn system prompts for non-Main sessions render `ADMIN_SYSTEM_DIRECTIVE` dynamically from [`crate::ops::profile_tool_names`](../../API.md#ops).
 - `subscribe_for` — Returns redacted buffered events after `last_event_id` and a live receiver for the authorized level.
 - `subscribe` — Subscribes to the live SSE event stream (fail-safe `Viewer` stream), returning buffered events after `last_event_id`.
 - `status` — Returns a point-in-time status snapshot for the Admin API.
@@ -482,7 +485,6 @@ impl HttpResponse {
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self;
     pub fn body(mut self, bytes: impl Into<Vec<u8>>) -> Self;
     pub fn text(status: u16, body: impl Into<String>) -> Self;
-    pub fn html(status: u16, body: impl Into<String>) -> Self;
     pub fn json<T: Serialize>(status: u16, value: &T) -> Self;
     pub fn error_json(status: u16, message: &str) -> Self;
     pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> io::Result<()>;
@@ -699,9 +701,10 @@ impl RecordingStore {
 pub const ADMIN_BRIDGE_SECRET_ENV: &str;
 pub const ADMIN_MCP_PROFILE_ENV: &str;
 pub const ADMIN_MCP_SERVER_NAME: &str;
-pub const ADMIN_TOOL_NAMES: &[&str];
+pub const ADMIN_TOOL_NAMES: &[&str]; // re-exported from crate::ops::ADMIN_TOOL_NAMES
 pub const ASK_HUMAN_TOOL_NAME: &str;
 pub const TELEGRAM_TOOL_NAME: &str;
+pub const INBOX_TOOL_NAME: &str;
 pub const ADMIN_MCP_TELEGRAM_ENV: &str;
 pub fn admin_tool_schemas() -> Vec<Value>;
 pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value>;
@@ -712,10 +715,12 @@ pub async fn run_admin_mcp_stdio(connect_addr: &str) -> anyhow::Result<()>;
 pub async fn run_admin_mcp_stdio_with_opts( connect_addr: &str, opts: AdminMcpOptions, ) -> anyhow::Result<()>;
 ```
 
-- `admin_tool_schemas` — Returns the JSON schemas for the Admin assistant MCP tools.  Intentionally excludes any server shell or server filesystem read/write tools.
-- `admin_tool_schemas_with_opts` — Returns the JSON schemas for the Server Main Agent MCP tools according to `opts`.
-- `is_admin_tool_read_only` — Returns `true` iff invoking `name` with `arguments` is strictly read-only.
-- `run_admin_mcp_stdio` — Runs the authenticated admin MCP stdio proxy (`mini_harness admin-mcp --connect <addr>`).  Fails fast if `MINI_HARNESS_ADMIN_BRIDGE_SECRET` is missing or empty.
+Thin wrapper over [`crate::ops`](../../API.md#ops): `ADMIN_TOOL_NAMES`, `admin_tool_schemas_with_opts`, `is_admin_tool_read_only`, and `admin-mcp` schema selection delegate to `ops`, and `is_admin_mcp_tool` resolves canonical names via `ops::canonical_server_op_name` (including `worker_*` proxies, which `admin/agent/bridge.rs` blocks for non-Main ACP permission requests).
+
+- `admin_tool_schemas` — Returns the base Admin MCP schemas (`admin_tokens`, `admin_connections`, `fleet`, `inbox`). Intentionally excludes any server shell or server filesystem read/write tools.
+- `admin_tool_schemas_with_opts` — Delegates to `ops::admin_tool_schemas_with_opts(opts)` (adds `ask_human` when `opts.with_ask_human` is set).
+- `is_admin_tool_read_only` — Delegates to `ops::is_admin_tool_read_only(name, arguments)`; returns `true` iff invoking `name` with `arguments` is strictly read-only.
+- `run_admin_mcp_stdio` — Runs the authenticated admin MCP stdio proxy (`mini_harness admin-mcp --connect <addr>`). Fails fast if `MINI_HARNESS_ADMIN_BRIDGE_SECRET` is missing or empty.
 
 #### AdminMcpOptions
 

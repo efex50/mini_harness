@@ -1,4 +1,4 @@
-<!-- synced_at: 5c1165e -->
+<!-- synced_at: 62a333d -->
 # Admin server internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Admin HTTP contract](../../API.md#admin-http)
@@ -25,4 +25,6 @@ Native `fleet forward` opens a TCP tunnel over controller RPC. Admin HTTP lists 
 
 ## Agent isolation
 
-`AdminAgent` uses the authenticated loopback MCP bridge. The Admin token tool lists, freezes, unfreezes and revokes tokens. Main policy exposes only the list operation. Token creation and renewal go through human-operated Admin HTTP. The assistant stream carries redacted events and the Main Agent keeps zero subscribers on `admin_events_tx`.
+`AdminAgent` uses the authenticated loopback MCP bridge. Server operation names, surface exposure (`ServerSurface::{Main, AdminMcp, TelegramAdmin}`, `SurfaceOffers`), schemas, ACP tool admission, read-only classification and approval levels live in `crate::ops` (`src/ops/`). `admin/tools.rs` is a thin wrapper over `ops`, and `admin/agent.rs` / `admin/agent/session.rs` render `ADMIN_SYSTEM_DIRECTIVE` (`render_admin_system_directive`) from `ops::profile_tool_names(ServerSurface::AdminMcp, ...)` so the system prompt lists exactly the active MCP tools.
+
+`AdminAgent` dispatch (`admin/agent/tools.rs`) computes surface/offers via `ops::surface_for_policy`, checks `ops::is_tool_admitted` and `ops::is_main_orchestration`, and resolves `ops::required_approval`. Loopback ACP permission handling (`admin/agent/bridge.rs`) uses `acp_permission_admits(main_tools, name)` so non-Main sessions never auto-allow `worker_*` proxies. The Admin token tool lists, freezes, unfreezes and revokes tokens; Main policy exposes only the list operation (`AutoModePolicy::ExcludedFromAutoAll`). Token creation and renewal go through human-operated Admin HTTP. The assistant stream carries redacted events and the Main Agent keeps zero subscribers on `admin_events_tx`.

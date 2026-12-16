@@ -948,7 +948,7 @@ pub struct RankedRoleCandidate {
     pub best_account: Option<String>, pub status: String, pub selected: bool,
 }
 pub fn rank_role_candidates<F>(candidates: &[RoleCandidate], eval_fn: F) -> Vec<RankedRoleCandidate>;
-pub const EXTERNAL_CLI_AGENT_POLICY: &str; pub const MANAGER_DIRECTIVE: &str; pub const ADVISOR_DIRECTIVE: &str; pub const RESEARCH_DIRECTIVE: &str;
+pub const EXTERNAL_CLI_AGENT_POLICY: &str; pub fn manager_directive() -> &'static str; pub fn advisor_directive() -> &'static str; pub const RESEARCH_DIRECTIVE: &str;
 pub fn role_directive(role: &str) -> Option<&'static str>;
 pub fn role_candidate_backends(role_name: &str, settings: &HarnessSettings) -> anyhow::Result<Vec<&'static str>>;
 pub fn role_candidates_for_with_source(role_name: &str, settings: &HarnessSettings, loaded: &LoadedRoleCandidates) -> anyhow::Result<Vec<RoleCandidate>>;
