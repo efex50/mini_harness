@@ -121,6 +121,61 @@ Every step: `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo
 - [x] **S13 — Extension recipes & coverage audit (old R12b):** `AGENTS.md` "add a tool / backend / DTO field / server op" recipes; final count of edit sites vs §4 targets.
   - Done (2026-12-16): `AGENTS.md` §7 "Genişletme Tarifleri" (9 kinds: workspace tool, agent tool, server op, backend, account family, setting, Main event, wire DTO, registry-rendered prompt). Audit `docs/research/s13-coverage-audit.md`: workspace tool 2, account family 3, Main event 2-4, backend 3, setting 2 core; partial: agent tool 5, server op 3-4, wire DTO (14 Admin HTTP DTOs still in `client/admin_http.rs`). Follow-ups: Neovim `picker/preview.lua` hard-coded backend hint, `main_agent/mod.rs` role list from `SUBAGENT_ROLES`, move the 14 DTOs to `harness-wire` with `#[serde(other)] Unknown`, server op executor/precheck unification, REPL `/settings` + AdminApi from `SETTINGS_DESCRIPTORS`.
 - [ ] **S14 — Pre-merge test review (user request 2026-12-17, BLOCKS merging `redesign` into `main`):** review the whole test suite (~2290 Rust tests + 99 Neovim Lua tests) and find (a) useless tests (assert nothing meaningful, only exercise mocks, `assert!(true)`-like, never fail), (b) duplicates (same behaviour asserted in several places, e.g. old per-surface tests now covered by S6-S13 registry parity/freeze tests), (c) tests that measure the wrong thing (assert implementation details or log text instead of behaviour, pass for the wrong reason, cfg-dependent assertions such as the ACP vs ACP-less worker refusal text, timing/port races). Output: a report (`docs/research/s14-test-review.md`) with file:test → verdict (keep / merge / rewrite / delete) and reason; then delete/merge/rewrite in small slices with the gates green. Security freeze tests (S7, S10, S11 Slice 0, secret/redaction, `admin_events_receiver_count() == 0`) are never deleted, only made stronger.
+  - [x] **Phase 1 — report** (2026-12-17, `8c71a2b`): `docs/research/s14-test-review.md`. 2296 Rust + 101 Lua tests screened; 175 findings: 133 strengthen, 18 rewrite, 9 merge, 1 delete (`src/main.rs` `clap_command_tree_is_valid`), 14 keep. Main themes: fixed `sleep` before asserting (Telegram cards, worker register), self-comparing schema parity (`server/src/ops/tests.rs` `schemas_json_parity`), wall-clock `<200ms` Markdown tests, bare `is_err()` / substring refusal checks on security tests, account test whose fixtures all return at a `cfg!(test)` guard.
+  - [ ] **Phase 2 — apply the 53 slices** (each one crate, ≤3 files, crate tests + base gates green, commit per slice; finding ids F### and exact files in the report's "Proposed slices" table). Waiting for user approval to start.
+  - [ ] Slice 01 (`worker`): Worker approval timeouts — F001, F007, F034
+  - [ ] Slice 02 (`worker`): Worker policy and signatures — F002, F003, F006
+  - [ ] Slice 03 (`worker`): Worker scope and leases — F005, F008, F009, F010
+  - [ ] Slice 04 (`worker`): Worker refusals across features — F004, F011
+  - [ ] Slice 05 (`server`): Telegram approval delivery — F012, F013, F014
+  - [ ] Slice 06 (`server`): Admin approval and cancellation readiness — F173, F174, F175
+  - [ ] Slice 07 (`harness-agent`): ACP permission decisions — F015, F138, F139
+  - [ ] Slice 08 (`server`): Server schema parity — F016
+  - [ ] Slice 09 (`server`): Server dispatch authority — F148, F149, F154, F164
+  - [ ] Slice 10 (`server`): Token issuance and file permissions — F155, F161, F162, F163
+  - [ ] Slice 11 (`harness-core`): Sandbox command assembly — F069, F070, F073, F022
+  - [ ] Slice 12 (`harness-core`): Live sandbox masks — F071, F072
+  - [ ] Slice 13 (`harness-core`): Workspace guard paths — F086, F087, F088, F089
+  - [ ] Slice 14 (`harness-core`): Secret discovery and permissions — F090, F091
+  - [ ] Slice 15 (`harness-core`): Container masks — F082, F083, F084, F085
+  - [ ] Slice 16 (`harness-core`): Browser grants and cleanup — F079, F080, F081
+  - [ ] Slice 17 (`harness-core`): Egress and DNS isolation — F095, F096, F124
+  - [ ] Slice 18 (`harness-core`): Web responses and transport selection — F097, F121, F122, F123
+  - [ ] Slice 19 (`harness-agent`): Agent network policy and inputs — F169, F170, F171
+  - [ ] Slice 20 (`harness-agent`): Account refresh and launch isolation — F039, F040, F045, F046
+  - [ ] Slice 21 (`harness-agent`): Quota selection and display — F041, F042, F043, F044
+  - [ ] Slice 22 (`harness-agent`): Storage and sandbox guards — F047, F048
+  - [ ] Slice 23 (`server`): Server webhook and package validation — F166, F167, F168
+  - [ ] Slice 24 (`server`): Project skill isolation and updates — F156, F024, F165
+  - [ ] Slice 25 (`mini_harness`): Root authorization and pairing — F106, F129, F130, F131
+  - [ ] Slice 26 (`mini_harness`): Proxy and file confinement — F102, F103, F104
+  - [ ] Slice 27 (`mini_harness`): Provisioning and media privacy — F109, F132, F133
+  - [ ] Slice 28 (`worker`): Worker PTY isolation — F032, F038
+  - [ ] Slice 29 (`worker`): Worker failover and replay — F035, F036
+  - [ ] Slice 30 (`server`): Server worker registration — F023, F150, F151, F152
+  - [ ] Slice 31 (`server`): Approval and scope deadlines — F153, F157, F158
+  - [ ] Slice 32 (`server`): Knowledge worker readiness — F159, F160
+  - [ ] Slice 33 (`mini_harness`): Root listeners and authentication — F064, F065, F066, F110, F112
+  - [ ] Slice 34 (`mini_harness`): Root job and event checks — F105, F107, F108, F134
+  - [ ] Slice 35 (`harness-core`): Shell streaming and termination — F074, F075, F076, F077, F078
+  - [ ] Slice 36 (`harness-agent`): Pool eviction and reuse — F098, F099, F100
+  - [ ] Slice 37 (`harness-agent`): ACP session accounting — F142, F143, F144, F145
+  - [ ] Slice 38 (`harness-agent`): Subagent admission and shutdown — F020, F021, F125
+  - [ ] Slice 39 (`mini_harness`): Account CLI isolation — F126, F127, F128
+  - [ ] Slice 40 (`harness-agent`): Role migration and settings — F049, F050, F051, F052, F053
+  - [ ] Slice 41 (`harness-core`): Workspace schema and output limits — F117, F118, F119, F120
+  - [ ] Slice 42 (`harness-core`): File tool fixtures — F092, F093, F094
+  - [ ] Slice 43 (`worker`): Worker install dry runs — F028, F029, F030
+  - [ ] Slice 44 (`worker`): Worker artifact selection — F031
+  - [ ] Slice 45 (`client`): Neovim runtime, trimming and previews — F025, F136, F137
+  - [ ] Slice 46 (`repl-core`): REPL rejection events — F026, F027
+  - [ ] Slice 47 (`server`): Markdown scaling — F057, F058, F059
+  - [ ] Slice 48 (`mini_harness`): Root server startup and CLI settings — F063, F111
+  - [ ] Slice 49 (`server`): Autofix prompt output — F172
+  - [ ] Slice 50 (`mini_harness`): CLI parsing and help — F061, F062, F067
+  - [ ] Slice 51 (`harness-agent`): Provider aliases and model capabilities — F056, F147
+  - [ ] Slice 52 (`harness-agent`): Account weight tables — F054, F055
+  - [ ] Slice 53 (`harness-core`): Worktree and proxy fixtures — F033, F135
 
 ### Progress notes (branch `redesign`)
 
