@@ -19,6 +19,7 @@ use crate::telegram::acl::{ActivateError, TelegramAcl, USER_TOKEN_PREFIX};
 use crate::telegram::acl_target::sanitize_display_name;
 use crate::telegram::auth::{InboundRateLimiter, audit_denied_action, resolve_principal_with_acl};
 use crate::telegram::config::TelegramConfig;
+use crate::telegram::strangers;
 use crate::telegram::types::{Message, Update, User};
 
 const ATTEMPTS_PER_USER: usize = 5;
@@ -102,7 +103,7 @@ pub(super) fn is_secret_message(msg: &Message) -> bool {
 }
 
 /// The human who wrote `msg` themselves in their own private chat.
-fn private_sender<'a>(hub: &TelegramHub, msg: &'a Message) -> Option<&'a User> {
+pub(super) fn private_sender<'a>(hub: &TelegramHub, msg: &'a Message) -> Option<&'a User> {
     if msg.sender_chat.is_some()
         || msg.via_bot.is_some()
         || msg.forward_origin.is_some()
@@ -117,7 +118,7 @@ fn private_sender<'a>(hub: &TelegramHub, msg: &'a Message) -> Option<&'a User> {
         .filter(|u| !u.is_bot && u.id == msg.chat.id && hub.bot_id() != Some(u.id))
 }
 
-fn is_known(hub: &TelegramHub, cfg: &TelegramConfig, user_id: i64) -> bool {
+pub(super) fn is_known(hub: &TelegramHub, cfg: &TelegramConfig, user_id: i64) -> bool {
     cfg.find_user(user_id).is_some() || hub.acl.dynamic_user(cfg, user_id).is_some()
 }
 
@@ -295,6 +296,7 @@ pub(super) async fn handle_start(
         return true;
     }
     deny(hub, msg, update_id, "activation_required");
+    strangers::record(hub, cfg, msg).await;
     say(hub, msg, START_REPLY).await;
     true
 }
@@ -585,6 +587,62 @@ mod tests {
         assert_eq!(denied_for(&hub, "activation_rate_limited"), 1);
         dm(&hub, 51, &format!("/activate {token}")).await;
         assert_eq!(role(&hub, 51), Some(UserRole::Viewer));
+        hub.shutdown().await;
+    }
+
+    fn stored(dir: &Path) -> Vec<(i64, String)> {
+        let now = i64::try_from(now_unix()).unwrap();
+        strangers::load(&strangers::inbox_path(dir), now)
+            .into_iter()
+            .map(|m| (m.chat_id, m.text))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn refused_messages_of_strangers_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, calls) = hub(dir.path()).await;
+        dm(&hub, 50, "merhaba").await;
+        assert!(calls.lock().unwrap().is_empty(), "no reply to a stranger");
+        dm(&hub, 51, "/start").await;
+
+        assert_eq!(
+            stored(dir.path()),
+            vec![(50, "merhaba".to_string()), (51, "/start".to_string())]
+        );
+        assert_eq!(denied_for(&hub, "chat_not_allowlisted"), 1);
+        assert_eq!(denied_for(&hub, "activation_required"), 1);
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tokens_groups_bots_and_known_users_are_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, _calls) = hub(dir.path()).await;
+        let token = issue(&hub, None);
+        dm(&hub, 50, &token).await;
+        dm(&hub, 50, "/activate nope").await;
+        dm(&hub, ADMIN, "/help").await;
+        hub.process_inbound_update(update(-100, 50, "grup")).await;
+        let mut bot = update(52, 52, "beep");
+        if let Some(from) = bot.message.as_mut().and_then(|m| m.from.as_mut()) {
+            from.is_bot = true;
+        }
+        hub.process_inbound_update(bot).await;
+        let mut forwarded = update(53, 53, "fwd");
+        if let Some(msg) = forwarded.message.as_mut() {
+            msg.forward_origin = Some(json!({}));
+        }
+        hub.process_inbound_update(forwarded).await;
+        let mut edited = update(54, 54, "edit");
+        edited.message = None;
+        edited.edited_message = Some(json!({}));
+        hub.process_inbound_update(edited).await;
+        // A newly activated user is known from then on.
+        dm(&hub, 55, &format!("/activate {token}")).await;
+        dm(&hub, 55, "/help").await;
+
+        assert!(stored(dir.path()).is_empty(), "{:?}", stored(dir.path()));
         hub.shutdown().await;
     }
 

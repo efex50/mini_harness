@@ -21,9 +21,10 @@ use crate::admin::auth::AdminPrincipal;
 use crate::admin::tools::{
     ADMIN_TOKENS_DEFAULT_ACTION, ASK_HUMAN_DEFAULT_TIMEOUT_SECS, ASK_HUMAN_MAX_OPTIONS,
     ASK_HUMAN_MAX_TIMEOUT_SECS, ASK_HUMAN_MIN_OPTIONS, ASK_HUMAN_MIN_TIMEOUT_SECS,
-    ASK_HUMAN_TOOL_NAME, TELEGRAM_ACTION_SEND_DOCUMENT, TELEGRAM_TOOL_NAME, TG_SEND_TOOL_NAME,
-    exec_telegram_tool, exec_tg_send, is_telegram_read_action, telegram_audit_detail,
-    tg_send_audit_detail, validate_telegram_send_document_args, validate_tg_send_args,
+    ASK_HUMAN_TOOL_NAME, TELEGRAM_ACTION_SEND_DOCUMENT, TELEGRAM_TOOL_NAME, TG_CONTACTS_TOOL_NAME,
+    TG_SEND_TOOL_NAME, exec_telegram_tool, exec_tg_contacts, exec_tg_send, is_telegram_read_action,
+    telegram_audit_detail, tg_contacts_audit_detail, tg_send_audit_detail,
+    validate_telegram_send_document_args, validate_tg_contacts_args, validate_tg_send_args,
 };
 use crate::bugs::{
     BugKind, BugListFilter, BugReportInput, BugStatus, RealGhRunner, Severity, sync_pending_bug,
@@ -965,6 +966,23 @@ impl MainAgentHub {
                 }
                 result
             }
+            TG_CONTACTS_TOOL_NAME => {
+                let result = exec_tg_contacts(&self.core, args).await;
+                if !crate::ops::policy::is_tg_contacts_read_only(args) {
+                    let detail = tg_contacts_audit_detail(args);
+                    match &result {
+                        Ok(_) => self.core.audit.ok("tg_contacts.add", actor, None, detail),
+                        Err(err) => self.core.audit.error(
+                            "tg_contacts.add",
+                            actor,
+                            None,
+                            detail,
+                            redact_secrets(&format!("{err:#}")),
+                        ),
+                    }
+                }
+                result
+            }
             ASK_HUMAN_TOOL_NAME => {
                 let question = args["question"]
                     .as_str()
@@ -1159,6 +1177,9 @@ impl MainAgentHub {
         }
         if name == TG_SEND_TOOL_NAME {
             return validate_tg_send_args(args);
+        }
+        if name == TG_CONTACTS_TOOL_NAME {
+            return validate_tg_contacts_args(args);
         }
         if name == TELEGRAM_TOOL_NAME {
             if args
@@ -3574,6 +3595,17 @@ mod tests {
         assert_eq!(required_approval("tg_send", &json!({})), None);
         assert_eq!(
             required_approval("tg_send", &json!({ "chat_id": 999 })),
+            Some(AdminLevel::Admin)
+        );
+        for act in ["list", "unregistered"] {
+            assert_eq!(
+                required_approval("tg_contacts", &json!({ "action": act })),
+                None,
+                "tg_contacts {act}"
+            );
+        }
+        assert_eq!(
+            required_approval("tg_contacts", &json!({ "action": "add" })),
             Some(AdminLevel::Admin)
         );
         assert_eq!(

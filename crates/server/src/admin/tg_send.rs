@@ -307,7 +307,7 @@ pub(crate) fn validate_telegram_send_document_args(args: &Value) -> anyhow::Resu
 }
 
 /// Address book of the `tg-send` CLI, resolved the way the CLI does.
-fn tg_send_config_path() -> Option<PathBuf> {
+pub(super) fn tg_send_config_path() -> Option<PathBuf> {
     let var = |key| std::env::var_os(key).filter(|v| !v.is_empty());
     if let Some(path) = var("TG_SEND_CONFIG") {
         return Some(path.into());

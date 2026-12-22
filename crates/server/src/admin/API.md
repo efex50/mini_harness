@@ -703,12 +703,14 @@ pub const ADMIN_TOOL_NAMES: &[&str]; // re-exported from crate::ops::ADMIN_TOOL_
 pub const ASK_HUMAN_TOOL_NAME: &str;
 pub const TELEGRAM_TOOL_NAME: &str;
 pub const TG_SEND_TOOL_NAME: &str;
+pub const TG_CONTACTS_TOOL_NAME: &str;
 pub const INBOX_TOOL_NAME: &str;
 pub const ADMIN_MCP_TELEGRAM_ENV: &str;
 pub fn admin_tool_schemas() -> Vec<Value>;
 pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value>;
 pub fn telegram_tool_schema() -> Value;
 pub fn tg_send_tool_schema() -> Value;
+pub fn tg_contacts_tool_schema() -> Value;
 pub fn is_admin_mcp_tool( title: &str, raw_input: &Value, meta: Option<&Value>, ) -> Option<&'static str>;
 pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool;
 pub async fn run_admin_mcp_stdio(connect_addr: &str) -> anyhow::Result<()>;

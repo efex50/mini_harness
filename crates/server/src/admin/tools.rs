@@ -4,6 +4,10 @@ use std::sync::OnceLock;
 use anyhow::bail;
 use serde_json::{Value, json};
 
+pub use super::tg_contacts::{TG_CONTACTS_TOOL_NAME, tg_contacts_tool_schema};
+pub(crate) use super::tg_contacts::{
+    exec_tg_contacts, tg_contacts_audit_detail, validate_tg_contacts_args,
+};
 pub use super::tg_send::{TG_SEND_TOOL_NAME, tg_send_tool_schema};
 pub(crate) use super::tg_send::{
     exec_tg_send, load_local_document_bytes, load_worker_document_bytes, telegram_audit_detail,

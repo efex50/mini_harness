@@ -2131,6 +2131,7 @@ mod tests {
                 &["status", "get_commands", "list", "notify", "send_document"][..],
             ),
             ("tg_send", &["send"][..]),
+            ("tg_contacts", &["list", "unregistered"][..]),
         ] {
             for action in actions {
                 assert!(allows(safe, tool, action), "{tool} {action}");
@@ -2168,6 +2169,7 @@ mod tests {
                 ][..],
             ),
             ("tg_send", &["send"][..]),
+            ("tg_contacts", &["list", "unregistered"][..]),
             ("handoff", &["start", "reply", "create"][..]),
             ("project", &["create", "pause", "archive"][..]),
             ("schedule", &["create", "cancel", "list"][..]),
@@ -2181,7 +2183,10 @@ mod tests {
                 assert!(allows(all, tool, action), "{tool} {action}");
             }
         }
+        assert!(!allows(safe, "tg_contacts", "add"));
+        assert!(!all.allows("tg_send", &json!({ "chat_id": 999 })));
         for (tool, actions) in [
+            ("tg_contacts", &["add"][..]),
             ("provision", &["list", "request", "cancel"][..]),
             ("update_request", &["list", "request"][..]),
             (

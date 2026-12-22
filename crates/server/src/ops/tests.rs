@@ -25,6 +25,7 @@ const FROZEN_MAIN_STATIC: &[&str] = &[
     "schedule",
     "diagnostics",
     "tg_send",
+    "tg_contacts",
     "telegram",
     "skill_read",
 ];
@@ -377,7 +378,7 @@ fn schemas_json_parity() {
     }
 
     let actual_main = schema_map(main_tool_schemas());
-    assert_eq!(actual_main.len(), 21);
+    assert_eq!(actual_main.len(), 22);
 
     let admin_map = schema_map(admin_tool_schemas_with_opts(ask_opts));
     assert_eq!(
@@ -520,6 +521,16 @@ fn read_only_classification_parity() {
         all_cases.push((tool, json!({ "action": "read" }), false));
     }
 
+    for (args, expected) in [
+        (json!({}), true),
+        (json!({ "action": "list" }), true),
+        (json!({ "action": "unregistered" }), true),
+        (json!({ "action": "add" }), false),
+        (json!({ "action": 7 }), false),
+    ] {
+        all_cases.push(("tg_contacts", args, expected));
+    }
+
     for (tool, args, expected) in all_cases {
         let actual = is_admin_tool_read_only(tool, &args);
         let legacy = crate::admin::tools::is_admin_tool_read_only(tool, &args);
@@ -542,6 +553,7 @@ fn approval_classification_parity() {
         "schedule",
         "diagnostics",
         "tg_send",
+        "tg_contacts",
         "telegram",
         "skill_read",
     ] {
@@ -620,6 +632,24 @@ fn approval_classification_parity() {
             Some(AdminLevel::Admin),
         ),
         ("telegram", json!({ "action": 1 }), Some(AdminLevel::Admin)),
+        ("tg_contacts", json!({}), None),
+        ("tg_contacts", json!({ "action": "list" }), None),
+        ("tg_contacts", json!({ "action": "unregistered" }), None),
+        (
+            "tg_contacts",
+            json!({ "action": "add" }),
+            Some(AdminLevel::Admin),
+        ),
+        (
+            "tg_contacts",
+            json!({ "action": "LIST" }),
+            Some(AdminLevel::Admin),
+        ),
+        (
+            "tg_contacts",
+            json!({ "action": 7 }),
+            Some(AdminLevel::Admin),
+        ),
     ];
 
     let mut all_main_cases = main_cases;
@@ -946,7 +976,31 @@ fn main_approval_mode_parity_and_default_auto_all_coverage() {
         ),
         ("tg_send", json!({}), true, true, true),
         ("tg_send", json!({ "dry_run": true }), true, true, true),
-        ("tg_send", json!({ "chat_id": 999 }), false, true, true),
+        ("tg_send", json!({ "chat_id": 999 }), false, false, true),
+        ("tg_contacts", json!({}), true, true, true),
+        ("tg_contacts", json!({ "action": "list" }), true, true, true),
+        (
+            "tg_contacts",
+            json!({ "action": "unregistered" }),
+            true,
+            true,
+            true,
+        ),
+        (
+            "tg_contacts",
+            json!({ "action": "add" }),
+            false,
+            false,
+            true,
+        ),
+        (
+            "tg_contacts",
+            json!({ "action": "unknown" }),
+            false,
+            false,
+            true,
+        ),
+        ("tg_contacts", json!({ "action": 7 }), false, false, true),
         (
             "telegram",
             json!({ "action": "set_commands" }),

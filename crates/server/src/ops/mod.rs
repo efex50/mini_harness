@@ -160,7 +160,10 @@ pub fn main_mode_allows(mode: MainApprovalMode, tool_name: &str, args: &Value) -
         match mode {
             MainApprovalMode::Ask => false,
             MainApprovalMode::AutoSafe => (op.auto_safe)(args),
-            MainApprovalMode::AutoAll => op.auto_mode == AutoModePolicy::Covered,
+            // Never stricter than `AutoSafe`.
+            MainApprovalMode::AutoAll => {
+                op.auto_mode == AutoModePolicy::Covered || (op.auto_safe)(args)
+            }
             MainApprovalMode::FullAuto => true,
         }
     } else if remote_workspace_tools().any(|spec| spec.proxy_name == tool_name) {

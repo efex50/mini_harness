@@ -4,14 +4,14 @@ use super::policy::{
     AutoModePolicy, OfferCondition, ServerSurface, SurfaceExposure, admin_connections_approval,
     admin_tokens_approval, always_admin_approval, always_auto_safe, fleet_approval,
     handoff_auto_safe, is_fleet_read_only, is_inbox_read_only, is_list_action,
-    is_telegram_read_only, never_auto_safe, never_read_only, no_approval, project_approval,
-    project_auto_safe, schedule_auto_safe, telegram_approval, telegram_auto_safe, tg_send_approval,
-    tg_send_auto_safe,
+    is_telegram_read_only, is_tg_contacts_read_only, never_auto_safe, never_read_only, no_approval,
+    project_approval, project_auto_safe, schedule_auto_safe, telegram_approval, telegram_auto_safe,
+    tg_contacts_approval, tg_send_approval, tg_send_auto_safe,
 };
 use super::registry::ServerOpDescriptor;
 use crate::admin::tools::{
     admin_ask_human_schema, admin_connections_schema, admin_tokens_schema, fleet_schema,
-    main_telegram_tool_schema, telegram_tool_schema, tg_send_tool_schema,
+    main_telegram_tool_schema, telegram_tool_schema, tg_contacts_tool_schema, tg_send_tool_schema,
 };
 use crate::main_agent::tools::{
     bug_report_schema, diagnostics_schema, handoff_schema, knowledge_schema,
@@ -341,6 +341,21 @@ server_ops! {
         read_only: never_read_only,
         approval: tg_send_approval,
         auto_safe: tg_send_auto_safe,
+        auto_mode: AutoModePolicy::ExcludedFromAutoAll,
+    },
+    {
+        id: "server.tg_contacts",
+        name: "tg_contacts",
+        surfaces: &[SurfaceExposure {
+            surface: ServerSurface::Main,
+            condition: OfferCondition::Always,
+            schema: tg_contacts_tool_schema,
+        }],
+        is_main_orchestration: true,
+        read_only: is_tg_contacts_read_only,
+        approval: tg_contacts_approval,
+        auto_safe: is_tg_contacts_read_only,
+        auto_mode: AutoModePolicy::ExcludedFromAutoAll,
     },
     {
         id: "server.telegram",

@@ -138,7 +138,13 @@ pub(super) fn require_nonempty_str<'a>(args: &'a Value, key: &str, ctx: &str) ->
 }
 
 pub(super) fn summarize_admin_call(name: &str, args: &Value) -> String {
-    let raw = format!("{name} {args}");
+    // Name and chat id lead, so a long note cannot push them out of the approval summary.
+    let raw = match (args.get("name"), args.get("chat_id")) {
+        (Some(who), Some(chat_id)) if name == "tg_contacts" => {
+            format!("{name} add name={who} chat_id={chat_id}")
+        }
+        _ => format!("{name} {args}"),
+    };
     let mut chars = raw.chars();
     let head: String = chars.by_ref().take(180).collect();
     if chars.next().is_some() {

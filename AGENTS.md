@@ -72,7 +72,7 @@ Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
    - Skill güveni yalnızca konumdan türetilir (`main:`/`project:`/`user:`/`repo:`); `O_NOFOLLOW`, `nlink==1`, SHA-256 doğrulama, değiştirilmiş `Repo`-tier skill reddi ve `.mini_harness/{,manager/}skills` için `bwrap --ro-bind` korunur.
 4. **Telegram İzolasyonu:**
    - `MainAgentHub` asla `admin_events_tx`'e abone olmaz (`admin_events_receiver_count() == 0`).
-   - `Notify` rolündeki sohbetler asla inline onay butonu almaz; yetkisiz kullanıcı/sohbetler sessizce reddedilir (`tg.denied` audit). Tek istisna: özel sohbette `/start` ve `/activate <token>` hız sınırlı yanıt alır.
+   - `Notify` rolündeki sohbetler asla inline onay butonu almaz; yetkisiz kullanıcı/sohbetler sessizce reddedilir (`tg.denied` audit). Tek istisna: özel sohbette `/start` ve `/activate <token>` hız sınırlı yanıt alır. Yetkisiz kişilerin özel mesajları yine yanıtsız kalır, ancak Main Agent için güvenilmeyen veri olarak (redakte, sınırlı) saklanır.
    - Admin olmayan Telegram kullanıcısı Main Agent'a **asla** ulaşmaz; yalnızca kendi `confined` kişisel projesine (`u<user_id>`, `mini_harness/users/<user_id>/`) düşer. Hata durumunda Main'e geri düşme yoktur. `confined` tek yönlüdür ve ortak bilgi bankası bu projelere kapalıdır.
    - `mhu_*` kullanıcı token'ları tek kullanımlıktır, 24 saat geçerlidir, yalnızca SHA-256 özeti saklanır ve yalnızca `Viewer` rolü verir.
    - Middle Manager Telegram çıktısı yalnızca sunucu tarafından üretilen tek-projeli opak `OriginRef` üzerinden iletilir; model/worker asla `chat_id` görmez veya hedef seçemez, subagent'lar `telegram_reply` aracını asla devralmaz.

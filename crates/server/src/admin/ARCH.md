@@ -37,3 +37,5 @@ A server-local file must be a regular file outside the block list, checked on th
 
 Audit records (`tg_send.tool`, `telegram.tool`) hold counts, flags, target, file name and size, never message or caption text or file paths (the redacted error text of a failed call can still name a path). Approval views and summaries are redacted.
 
+`admin/tg_contacts.rs` holds the Main-only `tg_contacts` tool over the same address book and the [stranger inbox](../telegram/ARCH.md#inbound-routing-and-roles). It never returns other config keys, and checks for an existing name or chat_id both before approval and before running `tg-send users add` (which would overwrite).
+

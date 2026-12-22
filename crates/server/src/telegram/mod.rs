@@ -29,6 +29,7 @@ mod role_cmd;
 pub mod session;
 mod settings_cmd;
 pub mod state;
+pub(crate) mod strangers;
 pub mod targets;
 #[cfg(test)]
 mod tests;
@@ -203,6 +204,8 @@ pub struct TelegramHub {
     inbound_limiter: InboundRateLimiter,
     /// Reply and attempt limits for people who are not (yet) authorized.
     activation_limits: activation::ActivationLimits,
+    /// Messages of people who are not allowlisted.
+    stranger_inbox: strangers::StrangerInbox,
     /// Pending inbound batches (albums) and the group album gate.
     albums: album::Albums,
     /// Dynamic chats/users and channel tokens, on top of the static configuration.
@@ -338,6 +341,7 @@ impl TelegramHub {
             rate_limiter: OutboundRateLimiter::new(),
             inbound_limiter: InboundRateLimiter::default(),
             activation_limits: activation::ActivationLimits::default(),
+            stranger_inbox: strangers::StrangerInbox::default(),
             albums: album::Albums::default(),
             acl,
             targets,
@@ -781,7 +785,15 @@ impl TelegramHub {
                 return;
             }
         }
+        let refused = update
+            .message
+            .as_ref()
+            .filter(|msg| strangers::is_stranger(self, &cfg_snapshot, msg))
+            .cloned();
         let authorized = self.dispatch_authorized(update, &cfg_snapshot).await;
+        if !authorized && let Some(msg) = refused {
+            strangers::record(self, &cfg_snapshot, &msg).await;
+        }
         // Siblings are released only by an addressed part that itself passed the gate.
         if authorized && let Some(key) = group_album {
             let held = self.albums.mark_addressed(key, tokio::time::Instant::now());

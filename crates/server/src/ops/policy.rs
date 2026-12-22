@@ -107,6 +107,8 @@ pub fn surface_for_policy(
 
 /// Whether a Main Agent operation is covered by `MainApprovalMode::AutoAll`.
 ///
+/// An excluded operation is still allowed under `AutoAll` for the calls its `auto_safe` admits.
+///
 /// [`Self::Covered`] is intentionally the default so new Main Agent operations are covered by
 /// both `AutoAll` and `FullAuto` unless explicitly marked [`Self::ExcludedFromAutoAll`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,6 +140,14 @@ pub(crate) fn is_fleet_read_only(args: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(admitted_tool_is_read_only),
         _ => false,
+    }
+}
+
+/// Exact match: anything but a missing action, `list` or `unregistered` needs a human.
+pub(crate) fn is_tg_contacts_read_only(args: &Value) -> bool {
+    match args.get("action") {
+        None | Some(Value::Null) => true,
+        Some(action) => matches!(action.as_str(), Some("list" | "unregistered")),
     }
 }
 
@@ -218,6 +228,10 @@ pub(crate) fn tg_send_approval(surface: ServerSurface, args: &Value) -> Option<A
             Some(AdminLevel::Admin)
         }
     }
+}
+
+pub(crate) fn tg_contacts_approval(_surface: ServerSurface, args: &Value) -> Option<AdminLevel> {
+    (!is_tg_contacts_read_only(args)).then_some(AdminLevel::Admin)
 }
 
 // --- AutoSafe classifiers (`fn(&Value) -> bool`) ---
