@@ -1,4 +1,4 @@
-<!-- synced_at: 9c906f2 -->
+<!-- synced_at: b2698ec -->
 # Telegram bridge internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Telegram API](API.md#telegram)

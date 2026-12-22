@@ -1,4 +1,4 @@
-<!-- synced_at: 9c906f2 -->
+<!-- synced_at: b2698ec -->
 # server crate architecture
 
 `server` hosts the fleet and legacy ACP bridge, the bearer-only Admin HTTP/SSE API, and the Server Main Agent. The standalone `server` binary exposes `serve` and `tls-keygen`. The Admin API assistant and Main Agent are server-side ACP sessions with bounded MCP surfaces.
