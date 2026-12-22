@@ -19,8 +19,8 @@ adds the daemon loop, dispatch, enforcement, deployment helpers and update/rollb
 | `shell-pty` | `[]` (Unix-only code) | Gates `fleet::pty`, `shell/*` and the shell capability |
 
 Without `acp`: re-exports `harness_core::tools`, no `subagent`/fleet tools, and `sessions/list`,
-`sessions/history`, `fleet/run_task`, `fleet/steer` answer "not supported by worker-lite". Without `shell-pty`
-(or off Unix): `shell/open` answers "remote shell is disabled". `lib.rs` keeps
+`sessions/history`, `fleet/run_task`, `fleet/steer` are unsupported. Without `shell-pty`
+(or off Unix): `shell/open` is refused. `lib.rs` keeps
 `#![cfg_attr(not(feature="acp"), allow(dead_code))]`.
 
 ## Module map
@@ -31,10 +31,10 @@ Without `acp`: re-exports `harness_core::tools`, no `subagent`/fleet tools, and 
 | `fleet/worker.rs` | `WorkerConfig`, private `WorkerRuntime`, `wlog!`, `handle_request` dispatch |
 | `.../connection.rs` / `control.rs` | Reconnect loop, hello/auth/welcome, caps, heartbeat; configure/health/control/logs/kill/updates |
 | `.../exec.rs` / `scoped_tool.rs` / `files.rs` | `harness/tool_call`, `harness/tool_{preflight,call}_v1`, exec stream/cancel; `files/*` with `WorkspaceGuard` |
-| `.../fleet_task.rs` / `sessions.rs` | acp tasks (subdir, resume, pushed skills, live `fleet/steer`) and session history |
+| `.../fleet_task.rs` / `sessions.rs` | acp tasks (subdir, resume, skills, `fleet/steer`), session history |
 | `.../user_memory.rs` | acp + Linux: confined-task memory, history, locked files |
 | `.../scope.rs` / `policy_gate.rs` | Subdir/per-task/L2 grants; G14 policy + G15 leases + audit |
-| `.../tunnel.rs` / `pty_shell.rs` | Port forwarding + consent/access log; shell open/attach/close |
+| `.../tunnel.rs` / `pty_shell.rs` | Port forwarding + consent/access log; PTY shell |
 | `.../managed.rs` / `state.rs` | Managed settings; log ring, running-task journal, path helpers |
 | `.../tg_relay.rs` / `knowledge_relay.rs` / `bug_relay.rs` / `escalation.rs` | acp-only relays and `FleetEscalator` |
 | `desktop_consent.rs` / `install.rs` / `inventory.rs` | Consent hook; install + systemd unit; blocking inventory |
@@ -60,10 +60,10 @@ shell-pty, `shell/input|resize|ack|detach`; unknown methods return `method not f
 Data flows: `src/fleet/worker/ARCH.md`.
 
 ## Security invariants
-* `WorkspaceGuard` confines relative paths to `--cwd`; `--allow-outside-workspace` is explicit; symlinks rejected on writes; parent traversal rejected.
-* Modes `auto-read`, `plan`, `ask`, `auto-all`; `ask` needs remote `fleet/permission_request` (only explicit `allow` passes, never `allow_always`). The one exception is a shell tool call the server marks `pre_approved`: it skips the request, not the permission, policy, lease or path checks. `--allow-tools` hard-allows tool/shell/exec/file ops.
-* A scoped shell call (`harness/tool_call_v1`) is sandboxed to its `cwd`, not the project root, with the confined shell profile below, so it needs bwrap.
-* `--policy-file` is deny-by-default (methods, `[paths]`, capabilities); policy/pubkeys/audit/identity/token/managed files are protected. Signed updates verify `<key_id>.pub`, target, higher serial, expiry, check executables, write 0600, swap under lease lock and stop leases/work. In-memory leases verify policy keys/`max_lease_ttl_secs`; v2 (`MHLEASEv2`) path leases require trusted signatures; expired leases sweep every second; revoke/task-end/disconnect/policy-update stop matching work.
+* `WorkspaceGuard` confines relative paths to `--cwd`; `--allow-outside-workspace` is explicit; symlink writes rejected; `..` rejected.
+* Modes `auto-read`, `plan`, `ask`, `auto-all`; `ask` needs remote `fleet/permission_request` (only `allow` passes, never `allow_always`). A `pre_approved` shell call skips only that request. `--allow-tools` hard-allows tool/shell/exec/file ops.
+* Scoped shell: confined profile (below), rooted at `cwd`.
+* `--policy-file` is deny-by-default (methods, `[paths]`, capabilities); policy, key, audit, identity and token files are protected. Signed updates verify `<key_id>.pub`, target, higher serial, expiry, check executables, write 0600, swap under lease lock and stop leases/work. Leases verify policy keys/`max_lease_ttl_secs`; v2 (`MHLEASEv2`) path leases require trusted signatures; expired leases sweep every second; revoke/task-end/disconnect/policy-update stop matching work.
 * `subdir` must be relative, no `..`, inside the worker root and a directory; project tasks get
   `auto-all` only with `--allow-project-auto-all` and working bwrap; pushed skills are in-memory,
   ≤32 / 64 KiB, hash-verified, never written to disk; host `user:` skills never loaded.

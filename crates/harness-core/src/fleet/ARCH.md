@@ -18,7 +18,9 @@ limits. [Wire and Rust contract](../../API.md#fleetproto)
 3. A successful `Welcome` is followed by JSON-RPC over capped NDJSON.
    `WorkerCaps` gates optional calls and task fields (including `scoped_tool_call`
    for `harness/tool_preflight_v1` and `harness/tool_call_v1` via
-   `ScopedToolCallParams`). Exec and PTY output, approvals, tunnels, files,
+   `ScopedToolCallParams`; `task_steer` for `fleet/steer`; `pre_approved_exec`
+   for the `pre_approved` flag on tool calls, sent for Main Agent shell calls in
+   `auto-all` or `full-auto` mode). Exec and PTY output, approvals, tunnels, files,
    sessions, lifecycle, Telegram, knowledge and bug-report relays use the shared contracts. `BUG_REPORT_CALL`
    carries only a raw title and detail (plus an informational role); the
    server derives the project from the task ticket, which `Debug` hides.

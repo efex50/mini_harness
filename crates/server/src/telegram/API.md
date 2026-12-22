@@ -118,6 +118,7 @@ impl TelegramHub {
     pub async fn set_commands(&self, commands: &[BotCommand]) -> Result<(), TelegramError>;
     pub async fn force_sync_commands( &self, commands: Option<Vec<BotCommand>>, ) -> Result<Value, String>;
     pub async fn notify_text( &self, chat_id: Option<i64>, text: &str, admin_only: bool, ) -> Result<Vec<i64>, String>;
+    pub async fn notify_document( &self, chat_id: Option<i64>, filename: &str, bytes: &[u8], caption: Option<&str>, admin_only: bool, ) -> Result<Vec<i64>, String>;
     pub async fn sync_external_resolution( &self, target: ExternalTarget<'_>, approved: bool, by: &str, source: &str, );
     pub async fn sweep_expired_interactions(&self);
     pub fn update_runtime_config(&self, patch: TelegramRuntimePatch) -> Result<Value, String>;
@@ -130,6 +131,7 @@ impl TelegramHub {
 - `attach_web_agent` and `web_agent` — Attach and retrieve the Admin HTTP assistant for approval reconciliation under the existing Rust method names.
 - `process_inbound_update` — Processes a single inbound update through the fail-closed auth gate and dispatcher.
 - `notify` — Sends an event notification to `target` respecting coalescing, chat event filters, and strict Admin-only approval button rules.
+- `notify_document` — Uploads a non-empty file (up to `client::MAX_DOCUMENT_BYTES`, 50 MiB) to one configured chat or every approval Admin chat, with an optional redacted, escaped caption capped at 1024 characters. The file content is not redacted.
 - `update_runtime_config` — Updates non-secret runtime settings (`enabled`, `users`, `chats`, `max_sessions`, `approval_ttl_secs`) live and returns the updated `GET /api/telegram` view.
 
 ```rust
@@ -861,7 +863,7 @@ pub async fn handle_authorized_update( hub: &Arc<TelegramHub>, update: Update, p
 - `parse_message_command` — Parses an inbound message according to DM vs group routing rules.  In groups (`chat.id < 0`), privacy mode stays ON: only `/cmd` (optionally `/cmd@botname`), `@botname` mentions, and replies to bot messages are processed. `/steer! <text>` is recognized from raw text (Telegram command names cannot contain `!`) and parses to `Interrupt`; `/interrupt`, `/steer` and `/queue` parse through the command table.
 
 - `/user_token [name]`, `/user_token list`, `/user_token revoke <id>` (private Admin DM only): single-use `mhu_` token, 24 h, max 10 outstanding per admin / 32 total, binds the first presenter as viewer. Unknown private users get replies only to `/start` (3/hour, 60/hour overall) and `/activate <token>` (5 per 15 min, 100 overall), silent beyond that. Audit: `tg.user_token.issue`, `tg.user_token.revoke`, `tg.user.activate`.
-- Users below Admin who are not named in `serve.toml` have only `/start`, `/help`, `/ask`, `/cancel`, messages and files, all served by their own confined project `u<user_id>` (`mini_harness/users/<user_id>`, audit `tg.user_workspace.create` / `tg.user_workspace.unavailable`). `/steer`, `/interrupt` and `/queue` answer that they are unavailable; every other command is denied (`tg.denied`). `/run` and `/exec` require Admin.
+- Users below Admin who are not named in `serve.toml` have only `/start`, `/help`, `/ask`, `/cancel`, `/steer`, `/interrupt`, messages and files, all served by their own confined project `u<user_id>` (`mini_harness/users/<user_id>`, audit `tg.user_workspace.create` / `tg.user_workspace.unavailable`). `/queue` answers that it is unavailable; every other command is denied (`tg.denied`). `/run` and `/exec` require Admin.
 - `/cancel` also drops the sender's pending album batch and queued project messages. A message sent while the chat's project turn runs is queued and answered in one following turn.
 
 #### ParsedCommand
@@ -1309,6 +1311,7 @@ Workspace types → [crates/harness-core/API.md#TgSendOutcome](../../../harness-
 ```rust
 pub const MAX_CHUNK_CHARS: usize = 3900;
 pub const MAX_CHUNKS_BEFORE_DOCUMENT: usize = 5;
+pub const MAX_RENDER_DOCUMENT_BYTES: usize;
 pub fn redact_for_telegram(text: &str, bot_token: Option<&str>) -> String;
 pub fn escape_html(s: &str) -> String;
 pub fn safe_html(text: &str, bot_token: Option<&str>) -> String;

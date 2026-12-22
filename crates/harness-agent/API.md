@@ -261,6 +261,8 @@ impl CallbackHandler {
     pub fn with_inbox(self, inbox: Option<Arc<AgentInbox>>) -> Self;
     pub fn has_inbox(&self) -> bool;
     pub fn inbox(&self) -> Option<Arc<AgentInbox>>;
+    pub fn deliver_session_inbox_message(&self, mode: FleetSteerMode, from: &str, text: &str)
+        -> anyhow::Result<(u64, usize, FleetSteerMode)>; // (message id, queue length, effective mode)
     pub fn with_tg_reply(mut self, sink: Option<Arc<dyn TgReplySink>>) -> Self;
     pub fn has_tg_reply(&self) -> bool;
     pub fn with_knowledge(mut self, sink: Option<Arc<dyn KnowledgeSink>>) -> Self;
@@ -352,6 +354,10 @@ pub fn has_bug_report(&self) -> bool;
 pub fn has_inbox(&self) -> bool;
 pub fn inbox(&self) -> Option<Arc<AgentInbox>>;
 pub fn set_auto_drain_inbox(&self, enabled: bool);
+pub fn enable_inbox_interrupt(&self);
+pub fn disable_inbox_interrupt(&self);
+pub fn clear_session_inbox(&self);
+pub fn handler_weak(&self) -> std::sync::Weak<CallbackHandler>;
 pub fn skills_read(&self) -> Vec<String>;
 pub fn forked(&self) -> bool;
 pub fn set_broker_task(&self, id: u64);
@@ -377,6 +383,8 @@ pub async fn shutdown(&mut self);
 A remote-target session whose guard is confined never offers `scope_request`.
 
 `prompt_with_blocks` runs up to 8 automatic continuation turns after the main prompt when unread inbox messages remain (`set_auto_drain_inbox(false)` disables); multiple messages are merged with `[queued i/n from=...]` headers. Attached inboxes enable the `inbox` tool and mid-turn steer injection; `inbox()` returns the shared `AgentInbox`.
+
+Outside delivery to a top-level session (no broker task) is off until `enable_inbox_interrupt`; until then, and after `disable_inbox_interrupt` (also done by `park`) or `clear_session_inbox` (which detaches the inbox too), `CallbackHandler::deliver_session_inbox_message` fails. `handler_weak` lets another task call it while a prompt is running. `FleetSteerMode` (`harness_core::fleet::proto`) `Queue` and `Steer` enqueue that kind; `Interrupt` puts a steer at the front and cancels the running turn, or reports `Steer` when no turn can be interrupted.
 
 ## mcp (`crate::mcp`)
 

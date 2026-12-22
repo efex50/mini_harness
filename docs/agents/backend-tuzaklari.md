@@ -9,6 +9,7 @@
   - `session_cap = 5` çoklu oturum ve native `session/load` destekli.
   - `promptCapabilities.audio = false`: inline ACP `type="audio"` bloklarını yoksayar; Telegram sesli mesajları (`audio/ogg`) için `crates/server/src/telegram/media.rs` izole `0700` geçici dizinde `allow_agent_tools = true` + `plan_mode = true` ile `agy`'nin yerel `read_file` aracını kullanır.
   - Argümansız `agy` login sonrası etkileşimli REPL'e düşer (`src/account_cli.rs` `check()` yoklayarak giriş tamamlandığı an REPL'i kapatır).
+- **`opencode` strict mod (`--allow-agent-tools` yokken, 1.19.4'te ölçüldü):** Yerleşik `bash` hiç `session/request_permission` istemeden çalışır; bu yüzden süreç, `mini-harness_*` dışındaki tüm kendi araçlarını reddeden `OPENCODE_CONFIG_CONTENT` ve `OPENCODE_DISABLE_PROJECT_CONFIG=1` ile başlatılır (`acp/mod.rs` `agent_process_env`). Yalnız global, hatta agent düzeyinde `permission` yetmez: depodaki `opencode.json` araçlara yeniden izin verebilir. Sonuç olarak strict modda deponun `opencode.json`'u (sağlayıcılar, MCP sunucuları) okunmaz ve kullanıcının kendi `OPENCODE_CONFIG_CONTENT` değeri ezilir; kullanıcının global opencode yapılandırması yine okunur. `--allow-agent-tools` eski davranışı korur.
 - **`claude` & `opencode` Usage:**
   - `claude auth status` ~62 ms sürer, sıfır LLM token tüketir; 401/403 durumunda token tazelemek ve 4 saatlik arka plan idle refresh için kullanılır.
   - Claude canlı kota: `<account_home>/.credentials.json` (`claudeAiOauth.accessToken`) → `GET https://api.anthropic.com/api/oauth/usage` (`anthropic-beta: oauth-2025-04-20`).

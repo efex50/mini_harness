@@ -1331,12 +1331,14 @@ impl FleetState {
     pub async fn start_prompt_with_origin( self: &Arc<Self>, req: &PromptRequest, owner: TaskOwner, scope: Option<&TokenScope>, start_audit: Option<PromptStartAudit>, project: Option<TaskProject>, origin: Option<harness_core::fleet::proto::OriginRef>, ) -> std::result::Result<TaskHandle, (i64, String)>;
     pub fn cancel_task( &self, task_id: &str, authority: CancelAuthority, scope: Option<&TokenScope>, expected_worker: Option<&str>, caller_token_id: Option<&str>, ) -> std::result::Result<bool, (i64, String)>;
     pub fn cancel_tasks_of_token(&self, token_id: &str) -> usize;
+    pub async fn steer_task( &self, task_id: &str, mode: FleetSteerMode, from: &str, text: &str, authority: CancelAuthority, scope: Option<&TokenScope>, expected_worker: Option<&str>, caller_token_id: Option<&str>, ) -> std::result::Result<SteerTaskResult, (i64, String)>;
     pub fn task_owner(&self, task_id: &str) -> Option<(TaskOwner, String)>;
 }
 ```
 
 - `start_prompt` — Validates and starts a prompt task on exactly one worker matched by `req.selector`.  Returns once the worker acknowledged `fleet/run_task`. `start_audit` (if any) is written as `fleet.prompt.start` once the target is known and within `scope`. A confined project (per its record) needs a worker with the `confined` capability and runs in its recorded `subdir` without Git, Podman, knowledge or outside-workspace access.
 - `cancel_task` — Cancels a running prompt task after checking `scope` and ownership.  `expected_worker` (admin API) additionally requires the task to run on that worker. `caller_token_id` (G12, ctl authority) must match the token that started the task, so one authorized ctl connection cannot cancel another controller's task by guessing the sequential `t-N` ids. Returns `Ok(false)` when the task is unknown or already finished.
+- `steer_task` — Sends a steer, queued message or interrupt to a running prompt task with the same authority, scope and ownership checks as `cancel_task`. Fails on empty text, an unknown or finished task, a disconnected worker, a worker without `task_steer`, or no reply within 5 s.
 - `cancel_tasks_of_token` — G12: cancels every running task started by `token_id` (token freeze/revoke must stop work it already started, not just future connections). Returns the number cancelled.
 
 ```rust

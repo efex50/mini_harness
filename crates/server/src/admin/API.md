@@ -702,11 +702,13 @@ pub const ADMIN_MCP_SERVER_NAME: &str;
 pub const ADMIN_TOOL_NAMES: &[&str]; // re-exported from crate::ops::ADMIN_TOOL_NAMES
 pub const ASK_HUMAN_TOOL_NAME: &str;
 pub const TELEGRAM_TOOL_NAME: &str;
+pub const TG_SEND_TOOL_NAME: &str;
 pub const INBOX_TOOL_NAME: &str;
 pub const ADMIN_MCP_TELEGRAM_ENV: &str;
 pub fn admin_tool_schemas() -> Vec<Value>;
 pub fn admin_tool_schemas_with_opts(opts: AdminMcpOptions) -> Vec<Value>;
 pub fn telegram_tool_schema() -> Value;
+pub fn tg_send_tool_schema() -> Value;
 pub fn is_admin_mcp_tool( title: &str, raw_input: &Value, meta: Option<&Value>, ) -> Option<&'static str>;
 pub fn is_admin_tool_read_only(name: &str, arguments: &Value) -> bool;
 pub async fn run_admin_mcp_stdio(connect_addr: &str) -> anyhow::Result<()>;
@@ -715,7 +717,7 @@ pub async fn run_admin_mcp_stdio_with_opts( connect_addr: &str, opts: AdminMcpOp
 
 Thin wrapper over [`crate::ops`](../../API.md#ops): `ADMIN_TOOL_NAMES`, `admin_tool_schemas_with_opts`, `is_admin_tool_read_only`, and `admin-mcp` schema selection delegate to `ops`, and `is_admin_mcp_tool` resolves canonical names via `ops::canonical_server_op_name` (including `worker_*` proxies, which `admin/agent/bridge.rs` blocks for non-Main ACP permission requests).
 
-- `admin_tool_schemas` — Returns the base Admin MCP schemas (`admin_tokens`, `admin_connections`, `fleet`, `inbox`). Intentionally excludes any server shell or server filesystem read/write tools.
+- `admin_tool_schemas` — Returns the base Admin MCP schemas (`admin_tokens`, `admin_connections`, `fleet`, `inbox`, `tg_send`). Intentionally excludes any server shell or server filesystem read/write tools.
 - `admin_tool_schemas_with_opts` — Delegates to `ops::admin_tool_schemas_with_opts(opts)` (adds `ask_human` when `opts.with_ask_human` is set).
 - `is_admin_tool_read_only` — Delegates to `ops::is_admin_tool_read_only(name, arguments)`; returns `true` iff invoking `name` with `arguments` is strictly read-only.
 - `run_admin_mcp_stdio` — Runs the authenticated admin MCP stdio proxy (`mini_harness admin-mcp --connect <addr>`). Fails fast if `MINI_HARNESS_ADMIN_BRIDGE_SECRET` is missing or empty.

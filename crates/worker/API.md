@@ -237,7 +237,7 @@ routes by method. Param/response types are `harness_core::fleet::proto` unless n
 | `files/list` | `FileListParams` | — | tool allowlist, workspace guard, policy |
 | `files/stat` | `FileStatParams` | — | same |
 | `files/read` | `FileReadParams` | — | same |
-| `files/write` | `FileWriteParams` | chunked upload; optional `subdir` roots `path` and the guard there (but the `--policy-file` gate first resolves `path` against the worker root) | `allow_remote_upload`, `edit`, non-plan, policy |
+| `files/write` | `FileWriteParams` | chunked upload; optional `subdir` roots `path` and the guard there, for the `--policy-file` gate too | `allow_remote_upload`, `edit`, non-plan, policy |
 | `harness/tool_call` | `ToolCallParams` | tool execution | allowlist, permission, policy, ask for shell (unless `pre_approved`; `ask` also refuses `sandbox=false` and a secret or protected `cwd`) |
 | `harness/tool_preflight_v1` (`METHOD_TOOL_PREFLIGHT_V1`) | `ScopedToolCallParams` | empty preflight result | allowlist, permission, `project_root` confinement, non-consuming policy/lease check |
 | `harness/tool_call_v1` (`METHOD_TOOL_CALL_V1`) | `ScopedToolCallParams` | scoped tool execution | allowlist, permission, `project_root` confinement, `ask` approval, lease consume + timeout clamp |

@@ -309,7 +309,7 @@ The following RPC names are used by the worker/server adapters. The typed result
 
 | Direction | Methods and core payloads |
 |---|---|
-| Server → worker | `harness/tool_call` → [ToolCallParams](#toolcallparams), `harness/tool_preflight_v1`, `harness/tool_call_v1` → [ScopedToolCallParams](#scopedtoolcallparams), `fleet/run_task` → [RunTaskParams](#runtaskparams), `fleet/cancel` → [CancelTaskParams](#canceltaskparams). `fleet/run_task` and `sessions/list`, `sessions/history` require the worker's `acp` feature. |
+| Server → worker | `harness/tool_call` → [ToolCallParams](#toolcallparams), `harness/tool_preflight_v1`, `harness/tool_call_v1` → [ScopedToolCallParams](#scopedtoolcallparams), `fleet/run_task` → [RunTaskParams](#runtaskparams), `fleet/cancel` → [CancelTaskParams](#canceltaskparams), `fleet/steer` → [SteerTaskParams](#steertaskparams). `fleet/run_task`, `fleet/steer` and `sessions/list`, `sessions/history` require the worker's `acp` feature. |
 | Server → worker | `fleet/exec_stream` → [ExecStreamParams](#execstreamparams), `fleet/exec_cancel` → [ExecCancelParams](#execcancelparams). Worker emits `fleet/exec_out` notifications. |
 | Server → worker | `files/list`, `files/stat`, `files/read`, `files/write` → [FileListParams](#filelistparams), [FileStatParams](#filestatparams), [FileReadParams](#filereadparams), [FileWriteParams](#filewriteparams). Chunked writes use stable upload IDs and are opt-in via `--allow-remote-upload`. |
 | Server → worker | `shell/open`, `shell/attach`, `shell/close` are requests. `shell/input`, `shell/resize`, `shell/ack`, `shell/detach` are notifications. See [ShellOpenParams](#shellopenparams), [ShellAttachParams](#shellattachparams), [ShellCloseParams](#shellcloseparams), [ShellInputParams](#shellinputparams), [ShellResizeParams](#shellresizeparams), [ShellAckParams](#shellackparams), [ShellDetachParams](#shelldetachparams). The worker sends `shell/output`. PTY support requires Unix and `shell-pty`. |
@@ -349,6 +349,7 @@ pub const ERR_WORKER_DISCONNECTED: i64 = -32005;
 pub const ERR_DENIED: i64 = -32006;
 pub const ERR_TIMEOUT: i64 = -32008;
 pub const ERR_TARGET_EXISTS: i64 = -32009;
+pub const ERR_TASK_NOT_FOUND: i64 = -32010;
 pub const TG_RELAY_MAX_CHARS: usize = 3500;
 pub const TG_SEND: &str = "fleet/tg_send";
 pub const KNOWLEDGE_CALL: &str = "fleet/knowledge_call";
@@ -590,6 +591,10 @@ pub struct WorkerCaps {
     pub confined: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
+    #[serde(default)]
+    pub pre_approved_exec: bool,
+    #[serde(default)]
+    pub task_steer: bool,
 }
 ```
 
@@ -746,6 +751,9 @@ pub struct ToolCallParams {
     /// Optional server-issued per-call exec id used to correlate `fleet/permission_request`
     /// (`exec:<exec_id>`).
     pub exec_id: Option<String>,
+    /// Omitted when false.
+    #[serde(default)]
+    pub pre_approved: bool,
 }
 ```
 
@@ -766,8 +774,13 @@ pub struct ScopedToolCallParams {
     pub project_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::lease::LeaseRef>,
+    /// Omitted when false.
+    #[serde(default)]
+    pub pre_approved: bool,
 }
 ```
+
+`pre_approved` on either call skips only the worker's own approval request for a shell tool. The server sends it for Main Agent calls in `auto-all` or `full-auto` mode, to workers with `WorkerCaps.pre_approved_exec`.
 
 `name` is the canonical inner tool name. The server supplies `exec_id`, the optional trusted relative project root, and the optional exact lease reference. Preflight checks admission without executing the tool or spending a lease use. Older capability frames decode `scoped_tool_call` as `false`.
 
@@ -1396,6 +1409,29 @@ Implements `Debug`, `Clone`, `Serialize`, `Deserialize`.
 ```rust
 pub struct CancelTaskParams {
     pub task_id: String,
+}
+```
+
+### SteerTaskParams
+
+`METHOD_STEER_TASK` is `fleet/steer`; it requires `WorkerCaps.task_steer`. An unknown or finished task answers `ERR_TASK_NOT_FOUND`.
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum FleetSteerMode { Steer, Queue, Interrupt }
+
+#[serde(deny_unknown_fields)]
+pub struct SteerTaskParams {
+    pub task_id: String,
+    pub mode: FleetSteerMode,
+    pub from: String,
+    pub text: String,
+}
+
+pub struct SteerTaskResult {
+    pub message_id: u64,
+    pub queue_len: usize,
+    pub effective_mode: FleetSteerMode,
 }
 ```
 
