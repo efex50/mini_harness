@@ -261,24 +261,15 @@ async fn approval_decisions_are_audited_with_summary() {
         .await
         .unwrap()
     });
-    let req_id = loop {
-        let id = agent
-            .pending_approvals
-            .lock()
-            .unwrap()
-            .keys()
-            .next()
-            .cloned();
-        if let Some(id) = id {
-            break id;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let req_id = wait_pending(&agent).await;
     assert_eq!(
         agent.approve(&req_id, false, &principal(AdminLevel::Operator)),
         ApproveOutcome::Resolved
     );
-    let out = run.await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("tool call must finish once the approval is closed")
+        .unwrap();
     assert_eq!(out["isError"], true);
 
     let recs = records(&state, "admin_agent.approval");
@@ -309,21 +300,12 @@ async fn approval_cancelled_by_reset_is_audited_as_cancelled() {
         .await
         .unwrap()
     });
-    let req_id = loop {
-        let id = agent
-            .pending_approvals
-            .lock()
-            .unwrap()
-            .keys()
-            .next()
-            .cloned();
-        if let Some(id) = id {
-            break id;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let req_id = wait_pending(&agent).await;
     agent.reject_all_pending_approvals(false);
-    let out = run.await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("tool call must finish once the approval is closed")
+        .unwrap();
     assert_eq!(out["isError"], true);
     let recs = records(&state, "admin_agent.approval");
     assert_eq!(recs.len(), 1);

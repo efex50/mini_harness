@@ -1372,12 +1372,13 @@ mod tests {
         }
 
         // Wait until all 3 workers are registered.
-        for _ in 0..50 {
-            if fleet.matching_workers(&Selector::All).len() == 3 {
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while fleet.matching_workers(&Selector::All).len() != 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .expect("all 3 workers must register");
 
         let mgr = BulkExecManager::new(fleet.admin_core());
         let (bulk_id, workers) = mgr
@@ -1401,14 +1402,14 @@ mod tests {
             .unwrap();
         assert_eq!(workers, vec!["w1", "w2", "w3"]);
 
-        // Wait until w1 reaches running status.
-        for _ in 0..100 {
-            let snap = mgr.snapshot(&bulk_id).unwrap();
-            if snap["rows"][0]["status"] == "running" {
-                break;
+        // Precondition: w1 must be running before the bulk is cancelled.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mgr.snapshot(&bulk_id).unwrap()["rows"][0]["status"] != "running" {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .expect("w1 must reach running status");
 
         // Cancel: w2 and w3 are still queued and must transition to cancelled with no exec_id.
         assert!(mgr.cancel(&bulk_id));
@@ -1419,20 +1420,30 @@ mod tests {
         assert_eq!(snap["rows"][2]["status"], "cancelled");
         assert!(snap["rows"][2]["exec_id"].is_null());
 
-        // Release w1 so the bulk finishes.
-        release.notify_waiters();
-        for _ in 0..100 {
-            let snap = mgr.snapshot(&bulk_id).unwrap();
-            if snap["done"] == true {
-                assert_eq!(snap["counts"]["ok"], 1);
-                assert_eq!(snap["counts"]["cancelled"], 2);
-                break;
+        // Release w1 so the bulk finishes. `notify_one` keeps a permit if the mock
+        // worker has not started waiting yet.
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mgr.snapshot(&bulk_id).unwrap()["done"] != true {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .expect("bulk must finish after w1 is released");
         let final_snap = mgr.snapshot(&bulk_id).unwrap();
-        assert_eq!(final_snap["done"], true);
-        assert_eq!(final_snap["counts"]["cancelled"], 2);
+        assert_eq!(
+            final_snap["counts"],
+            json!({
+                "ok": 1,
+                "failed": 0,
+                "timeout": 0,
+                "cancelled": 2,
+                "denied": 0,
+                "busy": 0,
+                "offline": 0,
+            })
+        );
+        assert_eq!(final_snap["rows"][0]["status"], "ok");
         assert!(final_snap["rows"][1]["exec_id"].is_null());
         assert!(final_snap["rows"][2]["exec_id"].is_null());
 
