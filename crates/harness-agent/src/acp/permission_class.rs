@@ -496,6 +496,7 @@ mod tests {
             (json!({ "action": "  " }), true),
             (json!({ "action": "tool", "tool_name": "ls" }), true),
             (json!({ "action": "tool", "tool_name": "read" }), true),
+            (json!({ "action": "tool", "tool_name": "search" }), true),
             (json!({ "action": "TOOL", "tool_name": " search " }), true),
             (json!({ "action": "tool", "tool_name": "edit" }), false),
             (json!({ "action": "tool", "tool_name": "shell" }), false),
@@ -585,21 +586,6 @@ mod tests {
         assert_eq!(r.title, "tool");
         assert_eq!(r.harness, None);
         assert_eq!(r.args, &Value::Null);
-    }
-
-    #[test]
-    fn resolver_prefers_request_fields_over_cache_when_present() {
-        let tool_call = json!({
-            "toolCallId": "c1", "title": "mini-harness/ls", "kind": "read", "rawInput": {}
-        });
-        let stale = cached("mini-harness/shell", json!({ "command": "x" }), Value::Null);
-        // The caller only passes a cache entry for id-only requests; even if it passed one,
-        // an explicit lookup id decides. Model the caller contract here.
-        assert_eq!(cached_lookup_id(&tool_call), None);
-        let r = resolve_permission_request(&tool_call, None);
-        assert_eq!(r.harness, Some("ls"));
-        assert_eq!(r.kind, Some("read"));
-        drop(stale);
     }
 
     #[test]

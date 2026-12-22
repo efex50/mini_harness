@@ -2490,7 +2490,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::acp::permission_class::{is_fleet_call_read_only, is_plan_allowed_harness_call};
 
     #[tokio::test]
     async fn suppress_replay_drops_replayed_chunks_and_resumes() {
@@ -2745,45 +2744,157 @@ mod tests {
         assert!(!out.contains("permission=auto-all"));
     }
 
-    #[test]
-    fn plan_allowed_harness_calls() {
-        assert!(is_plan_allowed_harness_call("ls", &json!({})));
-        assert!(is_plan_allowed_harness_call("subagent", &json!({})));
-        assert!(is_plan_allowed_harness_call("fleet", &json!({})));
-        assert!(is_plan_allowed_harness_call(
-            "fleet",
-            &json!({ "action": "list" })
-        ));
-        assert!(!is_plan_allowed_harness_call(
-            "fleet",
-            &json!({ "action": "exec" })
-        ));
-        assert!(!is_plan_allowed_harness_call("edit", &json!({})));
-        assert!(!is_plan_allowed_harness_call("shell", &json!({})));
+    // Non-interactive auto-read: read-only calls are allowed, everything else is rejected.
+    fn auto_read_handler(
+        dir: &std::path::Path,
+    ) -> (CallbackHandler, mpsc::UnboundedReceiver<HarnessEvent>) {
+        let guard = WorkspaceGuard::new(dir.to_path_buf(), false).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::AutoRead)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        (handler, rx)
     }
 
-    #[test]
-    fn fleet_read_only_classification() {
-        assert!(is_fleet_call_read_only(&json!({})));
-        assert!(is_fleet_call_read_only(&json!({ "action": "list" })));
-        assert!(is_fleet_call_read_only(&json!({ "action": "  " })));
-        assert!(is_fleet_call_read_only(
-            &json!({ "action": "tool", "tool_name": "ls" })
-        ));
-        assert!(is_fleet_call_read_only(
-            &json!({ "action": "tool", "tool_name": "read" })
-        ));
-        assert!(is_fleet_call_read_only(
-            &json!({ "action": "tool", "tool_name": "search" })
-        ));
-        assert!(!is_fleet_call_read_only(
-            &json!({ "action": "tool", "tool_name": "edit" })
-        ));
-        assert!(!is_fleet_call_read_only(
-            &json!({ "action": "tool", "tool_name": "shell" })
-        ));
-        assert!(!is_fleet_call_read_only(&json!({ "action": "exec" })));
-        assert!(!is_fleet_call_read_only(&json!({ "action": "prompt" })));
+    #[tokio::test]
+    async fn plan_allowed_harness_calls_at_callback_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, mut rx) = plan_handler(dir.path());
+        for (name, args, allowed) in [
+            ("ls", json!({}), true),
+            ("subagent", json!({}), true),
+            ("fleet", json!({}), true),
+            ("fleet", json!({ "action": "list" }), true),
+            ("fleet", json!({ "action": "exec" }), false),
+            ("edit", json!({}), false),
+            ("shell", json!({}), false),
+        ] {
+            // An unrecognised title is a built-in: "other" would reject an expected allow,
+            // "read" would allow an expected reject.
+            let (kind, option) = if allowed {
+                ("other", "allow_once")
+            } else {
+                ("read", "reject_once")
+            };
+            let request = permission_request(&format!("mini-harness/{name}"), kind, args.clone());
+            let resp = h.handle_request_permission(&request).await.unwrap();
+            assert_eq!(resp["outcome"]["optionId"], option, "{name} {args}");
+
+            // Only rejected calls go through the local surface: it executes allowed ones.
+            if !allowed {
+                let res = h
+                    .handle_harness_tool_call(&json!({ "name": name, "arguments": args }))
+                    .await
+                    .unwrap();
+                assert_eq!(res["isError"], true, "{name}: {res}");
+                assert_eq!(res["output"], PLAN_MODE_DENIAL, "{name}");
+            }
+        }
+        no_prompt(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn fleet_read_only_classification_at_callback_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, mut rx) = auto_read_handler(dir.path());
+        for (args, read_only) in [
+            (json!({}), true),
+            (json!({ "action": null }), true),
+            (json!({ "action": "list" }), true),
+            (json!({ "action": "  " }), true),
+            (json!({ "action": "tool", "tool_name": "ls" }), true),
+            (json!({ "action": "tool", "tool_name": "read" }), true),
+            (json!({ "action": "tool", "tool_name": "search" }), true),
+            (json!({ "action": "TOOL", "tool_name": " search " }), true),
+            (json!({ "action": "tool", "tool_name": "edit" }), false),
+            (json!({ "action": "tool", "tool_name": "shell" }), false),
+            (json!({ "action": "tool" }), false),
+            (json!({ "action": "exec" }), false),
+            (json!({ "action": "prompt" }), false),
+            (json!({ "action": 3 }), false),
+        ] {
+            let option = if read_only {
+                "allow_once"
+            } else {
+                "reject_once"
+            };
+            let request = permission_request("mini-harness/fleet", "other", args.clone());
+            let resp = h.handle_request_permission(&request).await.unwrap();
+            assert_eq!(resp["outcome"]["optionId"], option, "{args}");
+
+            // Only rejected calls go through the local surface: it executes allowed ones.
+            if !read_only {
+                let res = h
+                    .handle_harness_tool_call(&json!({ "name": "fleet", "arguments": args }))
+                    .await
+                    .unwrap();
+                assert_eq!(res["isError"], true, "{args}: {res}");
+                assert_eq!(
+                    res["output"], "permission denied for fleet in non-interactive mode",
+                    "{args}"
+                );
+            }
+        }
+        assert_no_permission_prompt(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn request_fields_win_over_stale_cached_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, mut rx) = auto_read_handler(dir.path());
+        for (id, title, raw_input) in [
+            ("was-shell", "mini-harness/shell", json!({ "command": "x" })),
+            ("was-ls", "mini-harness/ls", json!({})),
+        ] {
+            h.handle_notification(IncomingNotification {
+                method: "session/update".to_string(),
+                params: json!({ "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": id,
+                    "title": title, "rawInput": raw_input
+                }}),
+            })
+            .await;
+        }
+
+        for (tool_call, option) in [
+            // Controls: id-only requests do use the populated cache.
+            (json!({ "toolCallId": "was-shell" }), "reject_once"),
+            (json!({ "toolCallId": "was-ls" }), "allow_once"),
+            // Conflicting request fields: the stale entry is ignored in both directions.
+            (
+                json!({ "toolCallId": "was-shell", "title": "mini-harness/ls", "rawInput": {} }),
+                "allow_once",
+            ),
+            (
+                json!({ "toolCallId": "was-ls", "title": "mini-harness/shell",
+                        "rawInput": { "command": "x" } }),
+                "reject_once",
+            ),
+            // Either field alone already disables the lookup.
+            (
+                json!({ "toolCallId": "was-shell", "title": "mini-harness/ls" }),
+                "allow_once",
+            ),
+            (
+                json!({ "toolCallId": "was-ls", "rawInput": {} }),
+                "reject_once",
+            ),
+        ] {
+            // Only the options of this request are kept.
+            let mut request = permission_request("", "", Value::Null);
+            request["toolCall"] = tool_call.clone();
+            let resp = h.handle_request_permission(&request).await.unwrap();
+            assert_eq!(resp["outcome"]["optionId"], option, "{tool_call}");
+        }
+        assert_no_permission_prompt(&mut rx);
     }
 
     fn test_handler_with_tools(
