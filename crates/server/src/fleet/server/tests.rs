@@ -5927,6 +5927,14 @@ fn s5_admit_ctl_tool_and_scope_check_action_rules() {
     );
 }
 
+/// Display text of an expected refusal (`allowed` when the call went through).
+fn s5_refusal<T, E: std::fmt::Display>(res: std::result::Result<T, E>) -> String {
+    match res {
+        Ok(_) => "allowed".to_string(),
+        Err(err) => err.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn s5_worker_target_authority_project_pinning_and_recheck() {
     use crate::admin::auth::AdminPrincipal;
@@ -6010,89 +6018,78 @@ async fn s5_worker_target_authority_project_pinning_and_recheck() {
     );
     assert!(recheck_prepared_call(&state, &prepared).is_ok());
 
-    // Narrower `ctl_scope` intersects with live token scope.
+    // Narrower `ctl_scope` intersects with live token scope (same call succeeded above).
     let narrower = auth.clone().with_ctl_scope(Some(TokenScope {
         tools: vec!["ls".into()],
         ..Default::default()
     }));
-    assert!(
-        prepare_worker_call(
+    assert_eq!(
+        s5_refusal(prepare_worker_call(
             &state,
             &narrower,
             spec,
             TargetSelector::Project("proj-a".into()),
             json!({ "path": "src/lib.rs" }),
-        )
-        .is_err()
+        )),
+        "token scope does not permit tool `read`"
     );
 
-    // Out-of-scope worker is rejected.
-    assert!(
-        prepare_worker_call(
-            &state,
-            &auth,
-            spec,
-            TargetSelector::Project("proj-b".into()),
-            json!({ "path": "src/lib.rs" }),
-        )
-        .is_err()
-    );
-
-    // Project-bound authority rejects other projects, bare workers, and selector fanout.
-    let proj_bound = auth.clone().with_bound_project("proj-a");
-    for bad in [
-        TargetSelector::Project("proj-b".into()),
-        TargetSelector::Worker("w-a".into()),
-        TargetSelector::Fanout("all".into()),
-    ] {
-        assert!(
-            prepare_worker_call(&state, &proj_bound, spec, bad, json!({ "path": "a" })).is_err()
-        );
-    }
-
-    // Bare worker requires explicit worker-wide authority and rejects selector syntax.
-    assert!(
-        prepare_worker_call(
-            &state,
-            &auth,
-            spec,
-            TargetSelector::Worker("w-a".into()),
-            json!({ "path": "a" }),
-        )
-        .is_err()
-    );
-    let wide = auth.clone().with_allow_worker_wide(true);
-    assert!(
-        prepare_worker_call(
-            &state,
-            &wide,
-            spec,
-            TargetSelector::Worker("w-a".into()),
-            json!({ "path": "a" }),
-        )
-        .is_ok()
-    );
-    for sel_syntax in ["*", "all", "tag:web", "w-a,w-b"] {
-        assert!(
-            prepare_worker_call(
-                &state,
-                &wide,
-                spec,
-                TargetSelector::Worker(sel_syntax.into()),
-                json!({ "path": "a" }),
-            )
-            .is_err(),
-            "{sel_syntax}"
-        );
-    }
-
-    // The only remaining legacy tool (`subagent`) cannot run with project confinement. An
-    // unrestricted admin isolates the confinement rule from token-scope denials.
+    // An unrestricted worker-wide admin is the control for the rules below.
     let admin_auth = InvocationAuthority::new(AdminPrincipal {
         level: AdminLevel::Admin,
         token_id: "cli:admin".into(),
         token_name: "admin".into(),
     });
+    let admin_wide = admin_auth.clone().with_allow_worker_wide(true);
+    let try_read = |authority: &InvocationAuthority, selector: TargetSelector| {
+        prepare_worker_call(&state, authority, spec, selector, json!({ "path": "a" }))
+    };
+
+    // Out-of-scope worker is rejected.
+    assert_eq!(
+        s5_refusal(try_read(&auth, TargetSelector::Project("proj-b".into()))),
+        "token scope does not cover worker `w-b`"
+    );
+    try_read(&admin_auth, TargetSelector::Project("proj-b".into())).unwrap();
+
+    // Project-bound authority rejects other projects, bare workers, and selector fanout.
+    let proj_bound = admin_wide.clone().with_bound_project("proj-a");
+    try_read(&proj_bound, TargetSelector::Project("proj-a".into())).unwrap();
+    for (bad, reason) in [
+        (
+            TargetSelector::Project("proj-b".into()),
+            "project-bound authority for `proj-a` cannot target project `proj-b`",
+        ),
+        (
+            TargetSelector::Worker("w-a".into()),
+            "project-bound authority cannot select a worker root",
+        ),
+        (
+            TargetSelector::Fanout("all".into()),
+            "project-bound authority cannot select a worker root",
+        ),
+    ] {
+        try_read(&admin_wide, bad.clone()).unwrap();
+        assert_eq!(s5_refusal(try_read(&proj_bound, bad)), reason);
+    }
+
+    // Bare worker requires explicit worker-wide authority and rejects selector syntax.
+    assert_eq!(
+        s5_refusal(try_read(&auth, TargetSelector::Worker("w-a".into()))),
+        "worker-wide authority is required to target a bare worker"
+    );
+    let wide = auth.clone().with_allow_worker_wide(true);
+    try_read(&wide, TargetSelector::Worker("w-a".into())).unwrap();
+    for sel_syntax in ["*", "all", "tag:web", "w-a,w-b"] {
+        let reason = s5_refusal(try_read(&wide, TargetSelector::Worker(sel_syntax.into())));
+        assert!(
+            reason.starts_with("invalid worker_id: "),
+            "{sel_syntax}: {reason}"
+        );
+    }
+
+    // The only remaining legacy tool (`subagent`) cannot run with project confinement. An
+    // unrestricted admin isolates the confinement rule from token-scope denials.
     let legacy_err = prepare_admitted_worker_call(
         &state,
         &admin_auth,
@@ -6182,7 +6179,10 @@ async fn s5_worker_target_authority_project_pinning_and_recheck() {
         .projects
         .set_status("proj-a", ProjectStatus::Paused)
         .unwrap();
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        "project `proj-a` is not active"
+    );
     state
         .projects
         .set_status("proj-a", ProjectStatus::Active)
@@ -6200,7 +6200,10 @@ async fn s5_worker_target_authority_project_pinning_and_recheck() {
             },
         )
         .unwrap();
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        "project `proj-a` configuration changed since preparation"
+    );
     state.projects.set_permission("proj-a", orig_perm).unwrap();
     assert!(recheck_prepared_call(&state, &prepared).is_ok());
 
@@ -6208,20 +6211,29 @@ async fn s5_worker_target_authority_project_pinning_and_recheck() {
         .projects
         .set_net_policy("proj-a", NetPolicy::On)
         .unwrap();
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        "project `proj-a` configuration changed since preparation"
+    );
     state.projects.set_net_policy("proj-a", prev_net).unwrap();
     assert!(recheck_prepared_call(&state, &prepared).is_ok());
 
     // Draining worker and unsupported `scoped_tool_call` invalidate recheck.
     let w_a = state.worker("w-a").unwrap();
     w_a.draining.store(true, Ordering::Relaxed);
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        "worker `w-a` is draining"
+    );
     w_a.draining.store(false, Ordering::Relaxed);
     let orig_caps = w_a.caps();
     let mut old_caps = orig_caps.clone();
     old_caps.scoped_tool_call = false;
     w_a.set_caps(old_caps);
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        format!("worker `w-a` does not support scoped tool calls (`{METHOD_TOOL_CALL_V1}`)")
+    );
     w_a.set_caps(orig_caps);
     assert!(recheck_prepared_call(&state, &prepared).is_ok());
 
@@ -6230,11 +6242,15 @@ async fn s5_worker_target_authority_project_pinning_and_recheck() {
         .tokens
         .set_status(&ctl_tok.view.id, TokenStatus::Frozen)
         .unwrap();
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        "caller authorization rejected: token_frozen"
+    );
     state
         .tokens
         .set_status(&ctl_tok.view.id, TokenStatus::Active)
         .unwrap();
+    assert!(recheck_prepared_call(&state, &prepared).is_ok());
 
     // RMM group binding checks strictly server-owned `extra_tags`.
     state
@@ -6247,7 +6263,10 @@ async fn s5_worker_target_authority_project_pinning_and_recheck() {
             scope_tags: vec!["dept:ops".into()],
         })
         .unwrap();
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        "worker `w-a` is outside caller group scope"
+    );
     state
         .inventory
         .patch("w-a", Some(&["dept:ops".to_string()]), None, None)
@@ -6344,21 +6363,6 @@ async fn s5_lease_ledger_resolution_and_recheck() {
         token_name: "admin".into(),
     };
 
-    // Lease without task_id is rejected.
-    let orphan = InvocationAuthority::new(principal.clone())
-        .with_allow_worker_wide(true)
-        .with_lease_id("ls_ok");
-    assert!(
-        prepare_worker_call(
-            &state,
-            &orphan,
-            spec,
-            TargetSelector::Worker("w-lease".into()),
-            json!({ "path": "a" }),
-        )
-        .is_err()
-    );
-
     // Record wrong-task, scoped-v2, wrong-principal, expired, and valid leases.
     let base_record = |id: &str, task: &str, owner: &str, cap: &str, exp: u64, scoped: bool| {
         state.lease_ledger.record(
@@ -6401,14 +6405,6 @@ async fn s5_lease_ledger_resolution_and_recheck() {
         false,
     );
     base_record(
-        "ls_expired",
-        "t1",
-        "admin:cli:admin",
-        CAP_FILES_READ,
-        now.saturating_sub(1),
-        false,
-    );
-    base_record(
         "ls_write",
         "t1",
         "admin:cli:admin",
@@ -6425,6 +6421,31 @@ async fn s5_lease_ledger_resolution_and_recheck() {
         false,
     );
 
+    // Recorded last: each `record` prunes grants that are already expired.
+    base_record(
+        "ls_expired",
+        "t1",
+        "admin:cli:admin",
+        CAP_FILES_READ,
+        now.saturating_sub(1),
+        false,
+    );
+
+    // Lease without task_id is rejected, even for a known, otherwise valid lease.
+    let orphan = InvocationAuthority::new(principal.clone())
+        .with_allow_worker_wide(true)
+        .with_lease_id("ls_ok");
+    assert_eq!(
+        s5_refusal(prepare_worker_call(
+            &state,
+            &orphan,
+            spec,
+            TargetSelector::Worker("w-lease".into()),
+            json!({ "path": "a" }),
+        )),
+        "lease_id requires a trusted lease_task_id"
+    );
+
     for bad_id in [
         "ls_other_task",
         "ls_scoped",
@@ -6436,15 +6457,16 @@ async fn s5_lease_ledger_resolution_and_recheck() {
             .with_allow_worker_wide(true)
             .with_lease_task("t1")
             .with_lease_id(bad_id);
-        assert!(
-            prepare_worker_call(
+        // Known lease with one mismatched field, not the unknown-ID refusal.
+        assert_eq!(
+            s5_refusal(prepare_worker_call(
                 &state,
                 &auth,
                 spec,
                 TargetSelector::Worker("w-lease".into()),
                 json!({ "path": "a" }),
-            )
-            .is_err(),
+            )),
+            "requested lease is expired, scoped, or does not match target/grant",
             "{bad_id}"
         );
     }
@@ -6467,7 +6489,10 @@ async fn s5_lease_ledger_resolution_and_recheck() {
     assert!(recheck_prepared_call(&state, &prepared).is_ok());
 
     state.lease_ledger.revoke("w-lease", "ls_ok");
-    assert!(recheck_prepared_call(&state, &prepared).is_err());
+    assert_eq!(
+        s5_refusal(recheck_prepared_call(&state, &prepared)),
+        "lease is unknown or revoked"
+    );
 
     hw.abort();
     ws.abort();
@@ -6501,51 +6526,44 @@ async fn s5_bound_dispatch_store_single_use_expiry_and_token_binding() {
         .unwrap()
     };
 
-    assert!(
-        state
-            .dispatch_records
-            .take("bd_missing", INTERNAL_MAIN_AGENT_TOKEN_ID)
-            .is_err()
-    );
-    let id = create_bound_dispatch(&state, make()).unwrap();
-    // Wrong internal agent token cannot redeem a Main-origin dispatch record.
-    assert!(
-        state
-            .dispatch_records
-            .take(&id, INTERNAL_ADMIN_AGENT_TOKEN_ID)
-            .is_err()
-    );
-    // Single-use redemption succeeds once, replay fails.
-    assert!(
-        state
-            .dispatch_records
-            .take(&id, INTERNAL_MAIN_AGENT_TOKEN_ID)
-            .is_ok()
-    );
-    assert!(
-        state
-            .dispatch_records
-            .take(&id, INTERNAL_MAIN_AGENT_TOKEN_ID)
-            .is_err()
-    );
+    // The store gives one opaque message for every cause, so isolate each by state.
+    const REFUSED: &str = "invalid, expired, or already-used dispatch id";
+    let take = |id: &str, owner: &str| state.dispatch_records.take(id, owner);
 
-    // Expired records are rejected and pruned.
+    let id = create_bound_dispatch(&state, make()).unwrap();
+    // Missing id: the live record is untouched.
+    assert_eq!(
+        s5_refusal(take("bd_missing", INTERNAL_MAIN_AGENT_TOKEN_ID)),
+        REFUSED
+    );
+    assert_eq!(state.dispatch_records.len(), 1);
+    // Wrong internal agent token cannot redeem (or consume) a Main-origin dispatch record.
+    assert_eq!(
+        s5_refusal(take(&id, INTERNAL_ADMIN_AGENT_TOKEN_ID)),
+        REFUSED
+    );
+    assert_eq!(state.dispatch_records.len(), 1);
+    // Single-use redemption succeeds once, replay fails.
+    take(&id, INTERNAL_MAIN_AGENT_TOKEN_ID).unwrap();
+    assert_eq!(state.dispatch_records.len(), 0);
+    assert_eq!(s5_refusal(take(&id, INTERNAL_MAIN_AGENT_TOKEN_ID)), REFUSED);
+
+    // Expired records are rejected and pruned (zero TTL: no waiting needed).
     let exp_id = state
         .dispatch_records
-        .create(make(), Duration::from_millis(1))
+        .create(make(), Duration::ZERO)
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(
-        state
-            .dispatch_records
-            .take(&exp_id, INTERNAL_MAIN_AGENT_TOKEN_ID)
-            .is_err()
+    assert_eq!(state.dispatch_records.len(), 1);
+    assert_eq!(
+        s5_refusal(take(&exp_id, INTERNAL_MAIN_AGENT_TOKEN_ID)),
+        REFUSED
     );
     assert_eq!(state.dispatch_records.len(), 0);
 
     // Explicit discard cleans up immediately.
     let drop_id = create_bound_dispatch(&state, make()).unwrap();
     assert!(discard_bound_dispatch(&state, &drop_id));
+    assert_eq!(state.dispatch_records.len(), 0);
     assert!(!discard_bound_dispatch(&state, &drop_id));
 
     hw.abort();
@@ -6560,12 +6578,18 @@ async fn s5_preflight_and_dispatch_over_scoped_v1_protocol_and_redaction() {
     use crate::projects::ProjectSpec;
     use harness_core::tools::remote_workspace_tool;
 
-    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    // File-backed history, so stored task output can be read back.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = FleetServerConfig {
+        token_store_path: Some(dir.path().join("tokens.json")),
+        ..Default::default()
+    };
+    let state = Arc::new(FleetState::new(cfg, None));
     let (hw_ok, ws_ok, rec_ok) =
         s5_spawn_recording_worker(&state, "w-pf-ok", "web", 54501, true, "call_secret").await;
     let (hw_deny, ws_deny, rec_deny) =
         s5_spawn_recording_worker(&state, "w-pf-deny", "web", 54502, true, "preflight_deny").await;
-    let (hw_mal, ws_mal, _) = s5_spawn_recording_worker(
+    let (hw_mal, ws_mal, rec_mal) = s5_spawn_recording_worker(
         &state,
         "w-pf-mal",
         "web",
@@ -6616,6 +6640,10 @@ async fn s5_preflight_and_dispatch_over_scoped_v1_protocol_and_redaction() {
     .unwrap();
     let err = preflight_worker_call(&state, &p_deny).await.unwrap_err();
     assert!(!err.to_string().contains("mht_0123456789abcdef"));
+    assert!(
+        err.to_string()
+            .starts_with("worker `w-pf-deny` denied preflight: ")
+    );
     assert_eq!(rec_deny.lock().unwrap().len(), 1);
     assert_eq!(rec_deny.lock().unwrap()[0].0, METHOD_TOOL_PREFLIGHT_V1);
 
@@ -6627,7 +6655,19 @@ async fn s5_preflight_and_dispatch_over_scoped_v1_protocol_and_redaction() {
         json!({ "path": "a.rs" }),
     )
     .unwrap();
-    assert!(preflight_worker_call(&state, &p_mal).await.is_err());
+    assert_eq!(
+        s5_refusal(preflight_worker_call(&state, &p_mal).await),
+        "worker `w-pf-mal` returned malformed preflight response"
+    );
+    {
+        let calls = rec_mal.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "no execute call after a malformed preflight"
+        );
+        assert_eq!(calls[0].0, METHOD_TOOL_PREFLIGHT_V1);
+    }
 
     // Preflight success sends canonical name + relative project_root; dispatch redacts output.
     let p_ok = prepare_worker_call(
@@ -6665,11 +6705,19 @@ async fn s5_preflight_and_dispatch_over_scoped_v1_protocol_and_redaction() {
     let err_out = dispatch_worker_call(&state, p_err).await.unwrap();
     assert!(err_out.any_failed);
     assert!(!err_out.report.contains("mht_0123456789abcdef"));
-    for rec in state.history.query(&TaskQuery::default()) {
+    let records = state.history.query(&TaskQuery::default());
+    assert_eq!(records.len(), 2, "one record per dispatched call");
+    for (worker, marker) in [("w-pf-ok", "ok "), ("w-call-err", "boom ")] {
+        let rec = records
+            .iter()
+            .find(|r| r.workers.iter().any(|w| w == worker))
+            .expect("dispatched call is recorded");
+        assert!(rec.summary.contains(marker), "{worker}");
         assert!(!rec.summary.contains("mht_0123456789abcdef"));
-        if let Some(raw) = state.history.read_output(&rec.id) {
-            assert!(!String::from_utf8_lossy(&raw).contains("mht_0123456789abcdef"));
-        }
+        let raw = state.history.read_output(&rec.id).expect("stored output");
+        let raw = String::from_utf8_lossy(&raw);
+        assert!(raw.contains(marker), "{worker}");
+        assert!(!raw.contains("mht_0123456789abcdef"));
     }
 
     for h in [
