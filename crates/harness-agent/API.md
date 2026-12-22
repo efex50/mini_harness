@@ -265,6 +265,8 @@ impl CallbackHandler {
     pub fn has_tg_reply(&self) -> bool;
     pub fn with_knowledge(mut self, sink: Option<Arc<dyn KnowledgeSink>>) -> Self;
     pub fn has_knowledge(&self) -> bool;
+    pub fn with_bug_report(mut self, sink: Option<Arc<dyn BugSink>>) -> Self;
+    pub fn has_bug_report(&self) -> bool;
     pub fn set_skill_index(&self, index: Arc<SkillIndex>);
     pub fn skills_read(&self) -> Vec<String>;
     pub fn with_escalation_context(mut self, context: Option<EscalationContext>) -> Self;
@@ -346,6 +348,7 @@ pub fn set_skill_index(&self, index: Arc<SkillIndex>, block: String);
 pub fn has_skill_read(&self) -> bool;
 pub fn has_tg_reply(&self) -> bool;
 pub fn has_knowledge(&self) -> bool;
+pub fn has_bug_report(&self) -> bool;
 pub fn has_inbox(&self) -> bool;
 pub fn inbox(&self) -> Option<Arc<AgentInbox>>;
 pub fn set_auto_drain_inbox(&self, enabled: bool);
@@ -378,7 +381,7 @@ pub async fn shutdown(&mut self);
 Implementation: JSON-RPC 2.0 over NDJSON, protocol `2024-11-05`.
 
 ```rust
-pub struct McpConfig { pub tools: Option<Vec<String>>, pub tg_reply: Option<Arc<dyn TgReplySink>>, pub knowledge: Option<Arc<dyn KnowledgeSink>>, pub inbox: Option<Arc<AgentInbox>> } // Default
+pub struct McpConfig { pub tools: Option<Vec<String>>, pub tg_reply: Option<Arc<dyn TgReplySink>>, pub knowledge: Option<Arc<dyn KnowledgeSink>>, pub bug_report: Option<Arc<dyn BugSink>>, pub inbox: Option<Arc<AgentInbox>> } // Default
 pub async fn handle_mcp_request(guard: &WorkspaceGuard, msg: &Value) -> Option<Value>;
 pub async fn handle_mcp_request_with_config(guard: &WorkspaceGuard, config: &McpConfig, msg: &Value) -> Option<Value>;
 pub fn select_tool_schemas(names: &[String]) -> anyhow::Result<Vec<Value>>;
@@ -1009,14 +1012,14 @@ Skill text is reference only and never grants tools. Parsing refuses BOM, NUL, b
 
 ## tools (`crate::tools`)
 
-`pub use harness_core::tools::*;` (so core tool fns/types are also available here). `pub use descriptor::{AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, agent_tool_descriptor}; pub use inbox::{INBOX_TOOL, current_inbox, with_inbox}; pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink}; pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink}; pub use crate::skills::SKILL_READ_TOOL; pub use subagent::{AdvisorRuntime, RemoteSubagentTarget}; pub use subagent_action::SubagentAction;`
+`pub use harness_core::tools::*;` (so core tool fns/types are also available here). `pub use descriptor::{AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, agent_tool_descriptor}; pub use bug_report::{BUG_REPORT_TOOL, BugFuture, BugReport, BugSink}; pub use inbox::{INBOX_TOOL, current_inbox, with_inbox}; pub use knowledge::{KNOWLEDGE_TOOL, KnowledgeFuture, KnowledgeSink}; pub use tg_reply::{TELEGRAM_REPLY_TOOL, TgReplyFuture, TgReplySink}; pub use crate::skills::SKILL_READ_TOOL; pub use subagent::{AdvisorRuntime, RemoteSubagentTarget}; pub use subagent_action::SubagentAction;`
 
 ### tools (mod & descriptor)
 ```rust
 pub enum AgentAccess { Subagent, Fleet, Extra { plan_allowed: bool } }
 pub enum AgentOffer {
     Default, ScopeRequest, RequestedDesignReview, RequestedDesignEdit, SkillIndex,
-    LocalContainerPolicy, LocalWebPolicy, LocalBrowserPolicy, TelegramSink, KnowledgeSink, SessionInbox,
+    LocalContainerPolicy, LocalWebPolicy, LocalBrowserPolicy, TelegramSink, KnowledgeSink, BugSink, SessionInbox,
 }
 pub struct AgentToolDescriptor {
     pub name: &'static str, pub access: AgentAccess, pub offer: AgentOffer, pub schema: fn() -> Value,
@@ -1039,6 +1042,7 @@ pub const EXTRA_TOOL_NAMES: &[&str] = &[
     SCOPE_REQUEST_TOOL, DESIGN_REVIEW_TOOL, DESIGN_EDIT_TOOL, SKILL_READ_TOOL,
     container::CONTAINER_RUN_TOOL, web::WEB_SEARCH_TOOL, web::WEB_FETCH_TOOL,
     browser::BROWSER_TOOL, tg_reply::TELEGRAM_REPLY_TOOL, knowledge::KNOWLEDGE_TOOL,
+    bug_report::BUG_REPORT_TOOL,
     inbox::INBOX_TOOL,
 ];
 pub fn parse_extra_tools(raw: &str) -> Vec<&'static str>;
@@ -1390,6 +1394,22 @@ pub fn container_run_tool_schema() -> Value;
 pub async fn run_container_tool(guard: &WorkspaceGuard, raw_args: &Value, project_id: &str, approver: (&Broker, &EscalationBinding)) -> anyhow::Result<String>;
 ```
 `PodmanPolicy::Off` denies; `Ask` always routes to a decider; long requests are refused so approvals show whole.
+
+### tools::bug_report
+```rust
+pub const BUG_REPORT_TOOL: &str = "bug_report";
+pub const BUG_TITLE_MAX_CHARS: usize = 200;
+pub const BUG_DETAIL_MAX_CHARS: usize = 6000;
+pub struct BugReport { pub title: String, pub detail: Option<String>, pub role: Option<String> }
+pub type BugFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+pub trait BugSink: Send + Sync { fn report(&self, report: BugReport) -> BugFuture<'_>; }
+pub fn with_role(sink: Arc<dyn BugSink>, role: &str) -> Arc<dyn BugSink>;
+pub async fn with_bug_sink<F: Future>(sink: Option<Arc<dyn BugSink>>, fut: F) -> F::Output;
+pub fn current_bug_sink() -> Option<Arc<dyn BugSink>>;
+pub fn schema() -> Value;
+pub async fn run_bug_report(sink: &dyn BugSink, raw: &Value) -> ToolResult;
+```
+Agent arguments are only `title` and `detail` (unknown fields rejected). Unlike `telegram_reply` and `knowledge`, subagents inherit the sink (spawned jobs, pooled resumes and broker-forwarded runs of a subagent included); advisor, oneshot and fork-base sessions do not get it.
 
 ### tools::knowledge
 ```rust

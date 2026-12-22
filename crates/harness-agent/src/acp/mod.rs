@@ -35,10 +35,10 @@ use crate::tools::roles::{
 use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
 use crate::tools::{
-    AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, DESIGN_EDIT_TOOL,
-    HARNESS_MCP_SERVER_NAME, HARNESS_TOOL_NAMES, INBOX_TOOL, KNOWLEDGE_TOOL, MCP_EXTRA_TOOLS_ENV,
-    RemoteSubagentTarget, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, WorkspaceGuard,
-    agent_tool_descriptor, parse_extra_tools,
+    AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, BUG_REPORT_TOOL,
+    DESIGN_EDIT_TOOL, HARNESS_MCP_SERVER_NAME, HARNESS_TOOL_NAMES, INBOX_TOOL, KNOWLEDGE_TOOL,
+    MCP_EXTRA_TOOLS_ENV, RemoteSubagentTarget, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL,
+    WorkspaceGuard, agent_tool_descriptor, parse_extra_tools,
 };
 use crate::usage::{self, UsageKind};
 use harness_core::inbox::AgentInbox;
@@ -523,18 +523,21 @@ impl AcpSession {
             let process = Arc::clone(lease.proc());
             let base = match primer {
                 Some(p) if config.resume_session.is_none() && process.can_fork() => {
-                    // The base is shared by forks of any role: it carries no skills, tg_reply, knowledge, or inbox.
+                    // The base is shared by forks of any role: it carries no skills, tg_reply, knowledge, bug sink, or inbox.
                     crate::tools::tg_reply::with_tg_reply(
                         None,
                         crate::tools::knowledge::with_knowledge_sink(
                             None,
-                            crate::tools::inbox::with_inbox(
+                            crate::tools::bug_report::with_bug_sink(
                                 None,
-                                crate::skills::with_skill_index(
+                                crate::tools::inbox::with_inbox(
                                     None,
-                                    Box::pin(Self::ensure_fork_base(
-                                        &process, config, &guard, extra_env, p,
-                                    )),
+                                    crate::skills::with_skill_index(
+                                        None,
+                                        Box::pin(Self::ensure_fork_base(
+                                            &process, config, &guard, extra_env, p,
+                                        )),
+                                    ),
                                 ),
                             ),
                         ),
@@ -598,18 +601,21 @@ impl AcpSession {
                 None,
                 crate::tools::knowledge::with_knowledge_sink(
                     None,
-                    crate::tools::inbox::with_inbox(
+                    crate::tools::bug_report::with_bug_sink(
                         None,
-                        Box::pin(Self::open_on(
-                            process,
-                            &base_config,
-                            guard.clone(),
-                            events,
-                            false,
-                            extra_env,
+                        crate::tools::inbox::with_inbox(
                             None,
-                            None,
-                        )),
+                            Box::pin(Self::open_on(
+                                process,
+                                &base_config,
+                                guard.clone(),
+                                events,
+                                false,
+                                extra_env,
+                                None,
+                                None,
+                            )),
+                        ),
                     ),
                 ),
             )
@@ -686,12 +692,14 @@ impl AcpSession {
         let context = subagent_broker::current_escalation_context();
         let tg_reply = crate::tools::tg_reply::current_tg_reply();
         let knowledge = crate::tools::knowledge::current_knowledge_sink();
+        let bug_sink = crate::tools::bug_report::current_bug_sink();
         let inbox = crate::tools::inbox::current_inbox();
         let mut extra_tools = session_extra_tools(config, extra_env, context.is_some());
         offer_container_run(config, &mut extra_tools, &guard);
         offer_web_tools(config, extra_env, &mut extra_tools, &guard);
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         offer_knowledge(config, &mut extra_tools, knowledge.is_some());
+        offer_bug_report(config, &mut extra_tools, bug_sink.is_some());
         offer_inbox(config, &mut extra_tools, inbox.is_some());
         let skills = offer_skill_read(
             config,
@@ -700,6 +708,7 @@ impl AcpSession {
         );
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
+        let effective_bug_sink = bug_sink.filter(|_| extra_tools.contains(&BUG_REPORT_TOOL));
         let inbox_tool = extra_tools.contains(&INBOX_TOOL);
         let effective_inbox = inbox.filter(|_| subagent_depth > 0 || inbox_tool);
         let handler = Arc::new(
@@ -718,6 +727,7 @@ impl AcpSession {
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
             .with_knowledge(effective_knowledge)
+            .with_bug_report(effective_bug_sink)
             .with_session_inbox(effective_inbox, inbox_tool)
             .with_escalation_context(context)
             .with_advisor_policy(advisor)
@@ -1136,10 +1146,12 @@ impl AcpSession {
         let context = subagent_broker::current_escalation_context();
         let tg_reply = crate::tools::tg_reply::current_tg_reply();
         let knowledge = crate::tools::knowledge::current_knowledge_sink();
+        let bug_sink = crate::tools::bug_report::current_bug_sink();
         let inbox = crate::tools::inbox::current_inbox();
         let mut extra_tools = session_extra_tools(config, &[], context.is_some());
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         offer_knowledge(config, &mut extra_tools, knowledge.is_some());
+        offer_bug_report(config, &mut extra_tools, bug_sink.is_some());
         offer_inbox(config, &mut extra_tools, inbox.is_some());
         offer_remote_skill_read(
             config,
@@ -1152,6 +1164,7 @@ impl AcpSession {
         }
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
+        let effective_bug_sink = bug_sink.filter(|_| extra_tools.contains(&BUG_REPORT_TOOL));
         let inbox_tool = extra_tools.contains(&INBOX_TOOL);
         let effective_inbox = inbox.filter(|_| subagent_depth > 0 || inbox_tool);
         let client_cwd = guard.root().to_string_lossy().into_owned();
@@ -1279,6 +1292,7 @@ impl AcpSession {
             .with_extra_tools(&extra_tools)
             .with_tg_reply(effective_tg_reply)
             .with_knowledge(effective_knowledge)
+            .with_bug_report(effective_bug_sink)
             .with_session_inbox(effective_inbox, inbox_tool)
             .with_escalation_context(context)
             .with_remote_target(Some(child_remote_target))
@@ -1528,6 +1542,16 @@ impl AcpSession {
     /// True when this session exposes `knowledge`.
     pub fn has_knowledge(&self) -> bool {
         self.extra_tools.contains(&KNOWLEDGE_TOOL) && self.handler.has_knowledge()
+    }
+
+    /// True when this session exposes `bug_report`.
+    pub fn has_bug_report(&self) -> bool {
+        self.extra_tools.contains(&BUG_REPORT_TOOL) && self.handler.has_bug_report()
+    }
+
+    /// Replaces the bug sink of a parked session, so it never reports with another task's ticket.
+    pub(crate) fn set_bug_sink(&self, sink: Option<Arc<dyn crate::tools::BugSink>>) {
+        self.handler.set_bug_sink(sink);
     }
 
     /// True when this session exposes `inbox` and mid-turn steer injection.
@@ -2251,6 +2275,10 @@ fn offer_tg_reply(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_tg_
 
 fn offer_knowledge(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_knowledge: bool) {
     offer_attached_tool(config, tools, AgentOffer::KnowledgeSink, has_knowledge);
+}
+
+fn offer_bug_report(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_bug_sink: bool) {
+    offer_attached_tool(config, tools, AgentOffer::BugSink, has_bug_sink);
 }
 
 fn offer_inbox(config: &HarnessConfig, tools: &mut Vec<&'static str>, has_inbox: bool) {

@@ -201,8 +201,16 @@ pub struct Bug {
     pub closed_reason: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+    pub origin: BugOrigin,       // main | agent
+    pub triage: Triage,          // pending | done | failed | skipped
+    pub triage_attempts: u32,
+    pub duplicate_of: Option<String>,
+    pub raw_title: String,
+    pub raw_detail: String,
 }
 ```
+
+`raw_title`/`raw_detail` keep the report as first received (sanitized). `origin = agent` records are never synced to GitHub or fixed automatically; only a human `/bugs fix` starts a fix.
 
 #### BugEvent
 
@@ -605,8 +613,14 @@ impl BugStore {
 }
 ```
 
-- `pending_gh_sync` — Returns bugs awaiting GitHub issue creation (`gh_sync = 'pending'`), oldest first.
+- `report_agent(title, detail, reporter, now)` / `report_for_triage(input, reporter, now)` — Like `report`, but queue the new record for triage.
+- `next_triage`, `duplicate_candidates`, `apply_triage`, `fail_triage` — Triage queue (`bugs.db` schema v2).
+- `pending_gh_sync` — Returns main-origin bugs awaiting GitHub issue creation (`gh_sync = 'pending'`), oldest first.
 - `events_for` — Returns all append-only events recorded for `bug_id`, oldest first.
 
 Related server types — [`Bug`](#bug), [`BugEvent`](#bugevent), [`BugKind`](#bugkind), [`BugReportInput`](#bugreportinput), [`BugStatus`](#bugstatus), [`GhSync`](#ghsync).
 
+
+### bugs::judge
+
+Worker agents send raw reports over `fleet/bug_report` (authenticated like `fleet/knowledge_call`; reporter `project:<id>` or `worker:<id>`, plus `/<role>`; the reply is only the bug id). A single background worker classifies `triage = 'pending'` rows with a tool-less, plan-mode session over the `fast` role candidates (`BugJudge` trait; `Verdict` JSON, one retry on invalid output, three attempts on backend failure). A duplicate closes only the new report. New High/Critical bugs and given-up reports are announced to approval Admin chats, at most 5 per hour.

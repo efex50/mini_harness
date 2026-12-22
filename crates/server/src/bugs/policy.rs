@@ -10,7 +10,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use super::{Bug, BugKind, BugStatus, BugsConfig};
+use super::{Bug, BugKind, BugOrigin, BugStatus, BugsConfig};
 
 /// Maximum automatic fix attempts permitted per bug fingerprint before requiring human review.
 pub const MAX_AUTOFIX_ATTEMPTS: u32 = 2;
@@ -125,6 +125,7 @@ pub fn touches_protected_path(paths: &[String]) -> Option<String> {
 /// Enforces:
 /// - `cfg.enabled && cfg.auto_fix`
 /// - `!busy` (at most one active fix at a time)
+/// - `bug.origin != BugOrigin::Agent` (whatever triage says)
 /// - `bug.kind == BugKind::Bug` (`Limitation` is always rejected)
 /// - `bug.status == BugStatus::Open`
 /// - `bug.attempts < MAX_AUTOFIX_ATTEMPTS` (strictly `< 2`)
@@ -144,6 +145,9 @@ pub fn is_eligible_for_autofix(
     }
     if busy {
         return Err("autofix_busy");
+    }
+    if bug.origin == BugOrigin::Agent {
+        return Err("agent_origin");
     }
     if bug.kind != BugKind::Bug {
         return Err("not_a_bug");
@@ -168,7 +172,7 @@ pub fn is_eligible_for_autofix(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bugs::{GhSync, Severity};
+    use crate::bugs::{GhSync, Severity, Triage};
 
     fn sample_bug() -> Bug {
         Bug {
@@ -193,7 +197,24 @@ mod tests {
             closed_reason: None,
             created_at: 1000,
             updated_at: 1000,
+            origin: BugOrigin::Main,
+            triage: Triage::Skipped,
+            triage_attempts: 0,
+            duplicate_of: None,
+            raw_title: String::new(),
+            raw_detail: String::new(),
         }
+    }
+
+    #[test]
+    fn agent_origin_is_never_eligible() {
+        let mut bug = sample_bug();
+        bug.origin = BugOrigin::Agent;
+        bug.triage = Triage::Done;
+        assert_eq!(
+            is_eligible_for_autofix(&bug, &enabled_cfg(), 5000, false),
+            Err("agent_origin")
+        );
     }
 
     fn enabled_cfg() -> BugsConfig {

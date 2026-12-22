@@ -170,6 +170,8 @@ impl MainAgentHub {
     pub fn bugs(&self) -> Option<Arc<crate::bugs::store::BugStore>>;
     pub fn bugs_config(&self) -> &Arc<std::sync::RwLock<crate::bugs::BugsConfig>>;
     pub fn bug_autofix(&self) -> &Arc<crate::bugs::autofix::AutoFixCoordinator>;
+    // `new` also starts the bug triage worker (`bugs::judge`); `bug_report(report)` without
+    // kind, severity or component is queued for it.
     pub fn project_notes(&self) -> &Arc<project_notes::ProjectNoteRing>;
     pub fn approval_mode(&self) -> MainApprovalMode;
     pub fn full_auto_principal_name(&self) -> Option<String>;

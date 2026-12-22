@@ -17,13 +17,14 @@ use std::sync::{Arc, RwLock};
 use serde_json::json;
 
 use crate::bugs::{
-    AutoFixCoordinator, Bug, BugEvent, BugListFilter, BugStatus, BugStore, BugsConfig,
+    AutoFixCoordinator, Bug, BugEvent, BugListFilter, BugStatus, BugStore, BugsConfig, Triage,
 };
 use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::AdminLevel;
 use crate::telegram::TelegramHub;
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::project_route::is_notify_chat;
+use crate::telegram::render::{MAX_CHUNK_CHARS, split_html_preserving_pre};
 
 const USAGE: &str = "<code>/bugs [list [open|fixing|fixed|wontfix|needs_human|all]]</code>\n\
     <code>/bugs show &lt;id&gt;</code>\n\
@@ -200,15 +201,17 @@ fn require_scope(
 }
 
 async fn reply(hub: &TelegramHub, principal: &TgPrincipal, reply_to: i64, html: String) {
-    let _ = hub
-        .send_html(
-            principal.chat_id,
-            principal.thread_id,
-            Some(reply_to),
-            html,
-            None,
-        )
-        .await;
+    for chunk in split_html_preserving_pre(&html, MAX_CHUNK_CHARS) {
+        let _ = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                Some(reply_to),
+                chunk,
+                None,
+            )
+            .await;
+    }
 }
 
 fn status_badge(status: BugStatus) -> &'static str {
@@ -254,8 +257,13 @@ pub fn format_bugs_list_html(
             .gh_issue_number
             .map(|n| format!(" #{n}"))
             .unwrap_or_default();
+        let triage = match bug.triage {
+            Triage::Pending => " [untriaged]",
+            Triage::Failed => " [triage failed]",
+            Triage::Done | Triage::Skipped => "",
+        };
         html.push_str(&format!(
-            "\n{} <code>{}</code> [<code>{}</code>/<code>{}</code>] {} (x{}, att:{}){gh}",
+            "\n{} <code>{}</code> [<code>{}</code>/<code>{}</code>] {} (x{}, att:{}){gh}{triage}",
             status_badge(bug.status),
             escape(&bug.id),
             bug.status.as_str(),
@@ -294,6 +302,17 @@ pub fn format_bug_detail_html(
         bug.gh_sync.as_str(),
     );
 
+    html.push_str(&format!(
+        "\n<b>Origin:</b> <code>{}</code> | <b>Triage:</b> <code>{}</code>",
+        bug.origin.as_str(),
+        bug.triage.as_str(),
+    ));
+    if let Some(target) = bug.duplicate_of.as_deref() {
+        html.push_str(&format!(
+            " | <b>Duplicate of:</b> <code>{}</code>",
+            escape(target)
+        ));
+    }
     if let Some(num) = bug.gh_issue_number {
         match bug.gh_issue_url.as_deref() {
             Some(url) => html.push_str(&format!("\n<b>GitHub:</b> #{num} ({})", escape(url))),
@@ -302,6 +321,16 @@ pub fn format_bug_detail_html(
     }
     if let Some(reason) = bug.closed_reason.as_deref() {
         html.push_str(&format!("\n<b>Reason:</b> {}", escape(reason)));
+    }
+    if bug.triage != Triage::Skipped {
+        let raw = truncate_preview(
+            &format!("{}\n{}", bug.raw_title, bug.raw_detail),
+            DETAIL_FIELD_PREVIEW_BYTES,
+        );
+        html.push_str(&format!(
+            "\n\n<b>Raw report:</b>\n<pre>{}</pre>",
+            escape(&raw)
+        ));
     }
     if !bug.repro.trim().is_empty() {
         let preview = truncate_preview(&bug.repro, DETAIL_FIELD_PREVIEW_BYTES);
@@ -583,7 +612,7 @@ pub(crate) async fn handle_bugs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bugs::{BugKind, GhSync, Severity};
+    use crate::bugs::{BugKind, BugOrigin, GhSync, Severity};
     use crate::telegram::render::safe_html;
 
     #[test]
@@ -690,6 +719,12 @@ mod tests {
             closed_reason: None,
             created_at: 900,
             updated_at: 2000,
+            origin: BugOrigin::Agent,
+            triage: Triage::Failed,
+            triage_attempts: 3,
+            duplicate_of: None,
+            raw_title: "raw <title>".into(),
+            raw_detail: "token=mht_secret999999999".into(),
         };
         let events = vec![BugEvent {
             id: 1,

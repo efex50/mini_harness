@@ -33,6 +33,9 @@ pub(super) struct PreparedRun {
     pub(super) context: Option<EscalationContext>,
     /// Always `None`: subagents must never inherit `telegram_reply`.
     pub(super) tg_reply: Option<Arc<dyn crate::tools::TgReplySink>>,
+    /// The caller's bug sink, tagged with the child's role. Carried here because spawned runs
+    /// do not see the caller's task-locals.
+    pub(super) bug_sink: Option<Arc<dyn crate::tools::BugSink>>,
     /// Parent account inherited by child runs when `CacheRobin` is active.
     pub(super) parent_account: Option<String>,
     /// Parent-account routing policy (`auto`, `parent`, or `spread`).
@@ -429,6 +432,9 @@ pub(super) fn prepare_run_with_allowed(
         selection.model.as_deref(),
     );
 
+    let bug_sink = crate::tools::bug_report::current_bug_sink()
+        .map(|sink| crate::tools::bug_report::with_role(sink, &selection.role));
+
     Ok(PreparedRun {
         config,
         sub_guard,
@@ -454,6 +460,7 @@ pub(super) fn prepare_run_with_allowed(
         context: subagent_broker::current_escalation_context(),
         // Security invariant: subagents never inherit `telegram_reply` from a parent session.
         tg_reply: None,
+        bug_sink,
         parent_account,
         account_policy,
         remote_role,

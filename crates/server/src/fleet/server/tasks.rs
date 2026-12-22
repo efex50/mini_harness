@@ -288,6 +288,7 @@ impl FleetState {
                 && !confined
                 && worker.caps().knowledge_relay
                 && self.main_hub().is_some(),
+            bug_report_enabled: self.main_hub().is_some(),
             allow_outside_workspace: project.as_ref().is_some_and(|p| {
                 self.projects
                     .effective_allow_outside_workspace(&p.project_id)

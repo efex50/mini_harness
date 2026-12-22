@@ -9,7 +9,7 @@ fn extra_env(names: &str) -> [(String, String); 1] {
 #[test]
 fn environment_cannot_supply_a_session_resource_or_override_project_policy() {
     let names = extra_env(
-        "skill_read,container_run,web_search,web_fetch,browser,telegram_reply,knowledge,inbox",
+        "skill_read,container_run,web_search,web_fetch,browser,telegram_reply,knowledge,bug_report,inbox",
     );
     let config = HarnessConfig::default().with_toolset(Toolset::Cli);
     let dir = tempfile::tempdir().unwrap();
@@ -19,6 +19,7 @@ fn environment_cannot_supply_a_session_resource_or_override_project_policy() {
     offer_web_tools(&config, &names, &mut tools, &guard);
     offer_tg_reply(&config, &mut tools, false);
     offer_knowledge(&config, &mut tools, false);
+    offer_bug_report(&config, &mut tools, false);
     offer_inbox(&config, &mut tools, false);
     assert!(offer_skill_read(&config, &mut tools, None).is_none());
     assert!(tools.is_empty());
@@ -37,6 +38,7 @@ fn project_and_session_offers_keep_their_order_and_plan_rules() {
         offer_web_tools(config, &[], &mut tools, &guard);
         offer_tg_reply(config, &mut tools, true);
         offer_knowledge(config, &mut tools, true);
+        offer_bug_report(config, &mut tools, true);
         offer_inbox(config, &mut tools, true);
         tools
     };
@@ -50,6 +52,7 @@ fn project_and_session_offers_keep_their_order_and_plan_rules() {
             "browser",
             "telegram_reply",
             "knowledge",
+            "bug_report",
             "inbox",
         ],
     );
@@ -62,6 +65,7 @@ fn project_and_session_offers_keep_their_order_and_plan_rules() {
             "web_fetch",
             "telegram_reply",
             "knowledge",
+            "bug_report",
             "inbox"
         ],
     );
@@ -76,6 +80,7 @@ fn design_extras_suppress_scope_and_session_resources() {
     let mut tools = session_extra_tools(&config, &names, true);
     offer_tg_reply(&config, &mut tools, true);
     offer_knowledge(&config, &mut tools, true);
+    offer_bug_report(&config, &mut tools, true);
     offer_inbox(&config, &mut tools, true);
     assert_eq!(tools, ["design_review", "design_edit"]);
 }

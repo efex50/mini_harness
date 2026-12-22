@@ -224,6 +224,8 @@ mod tunnel;
 pub use tunnel::default_access_log_path;
 use tunnel::{DesktopHost, TunnelTable};
 
+#[cfg(feature = "acp")]
+mod bug_relay;
 mod connection;
 mod control;
 mod exec;
@@ -332,6 +334,14 @@ struct WorkerRuntime {
     kb_pending: knowledge_relay::KnowledgePendingMap,
     #[cfg(feature = "acp")]
     kb_next_req_id: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(feature = "acp")]
+    bug_tx: mpsc::UnboundedSender<harness_core::fleet::proto::BugReportCallParams>,
+    #[cfg(feature = "acp")]
+    bug_rx: Mutex<Option<mpsc::UnboundedReceiver<harness_core::fleet::proto::BugReportCallParams>>>,
+    #[cfg(feature = "acp")]
+    bug_pending: bug_relay::BugPendingMap,
+    #[cfg(feature = "acp")]
+    bug_next_req_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct ActiveUpload {
@@ -524,6 +534,12 @@ impl WorkerRuntime {
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         #[cfg(feature = "acp")]
         let kb_next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        #[cfg(feature = "acp")]
+        let (bug_tx, bug_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "acp")]
+        let bug_pending: bug_relay::BugPendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        #[cfg(feature = "acp")]
+        let bug_next_req_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let runtime = Arc::new(Self {
             cfg,
             guard,
@@ -570,6 +586,14 @@ impl WorkerRuntime {
             kb_pending,
             #[cfg(feature = "acp")]
             kb_next_req_id,
+            #[cfg(feature = "acp")]
+            bug_tx,
+            #[cfg(feature = "acp")]
+            bug_rx: Mutex::new(Some(bug_rx)),
+            #[cfg(feature = "acp")]
+            bug_pending,
+            #[cfg(feature = "acp")]
+            bug_next_req_id,
         });
         if sweep {
             let weak = Arc::downgrade(&runtime);
@@ -804,6 +828,8 @@ impl WorkerRuntime {
         tg_relay::clear_tg_pending(&self.tg_pending);
         #[cfg(feature = "acp")]
         knowledge_relay::clear_knowledge_pending(&self.kb_pending);
+        #[cfg(feature = "acp")]
+        bug_relay::clear_bug_pending(&self.bug_pending);
         self.drop_all_leases("disconnect_or_drain").await;
         self.tunnels.cancel_all("worker disconnect or drain");
         let mut senders: Vec<watch::Sender<bool>> = {

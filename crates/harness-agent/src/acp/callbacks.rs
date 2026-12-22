@@ -25,6 +25,7 @@ use crate::history::HistoryStore;
 use crate::rpc::{IncomingNotification, IncomingRequest};
 use crate::skills::{SkillIndex, SkillSession};
 use crate::tools::browser::{BROWSER_TOOL, BrowserSlot};
+use crate::tools::bug_report::{BugSink, run_bug_report, with_bug_sink};
 use crate::tools::container::{CONTAINER_RUN_TOOL, run_container_tool, workspace_project_id};
 use crate::tools::design::DesignCapture;
 use crate::tools::edit::{EditArgs, run_edit_skill, write_atomic, write_atomic_skill};
@@ -37,9 +38,9 @@ use crate::tools::subagent_broker::{self, EscalationBinding, EscalationContext};
 use crate::tools::tg_reply::{run_tg_reply, with_tg_reply};
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL, run_web_tool};
 use crate::tools::{
-    AdvisorRuntime, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, INBOX_TOOL, KNOWLEDGE_TOOL,
-    KnowledgeSink, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL,
-    TgReplySink, ToolResult, WorkspaceGuard, execute_tool_with_allowed,
+    AdvisorRuntime, BUG_REPORT_TOOL, EXTRA_TOOL_NAMES, HARNESS_TOOL_NAMES, INBOX_TOOL,
+    KNOWLEDGE_TOOL, KnowledgeSink, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL,
+    TELEGRAM_REPLY_TOOL, TgReplySink, ToolResult, WorkspaceGuard, execute_tool_with_allowed,
 };
 use harness_core::inbox::{
     AgentInbox, InboxKind, format_merged_prompt, format_redacted_preview, format_steer_injection,
@@ -141,6 +142,8 @@ pub struct CallbackHandler {
     design: StdMutex<Option<Arc<DesignCapture>>>,
     tg_reply: Option<Arc<dyn TgReplySink>>,
     knowledge: Option<Arc<dyn KnowledgeSink>>,
+    /// Replaceable: a parked subagent session is rebound to its new run's task.
+    bug_sink: StdMutex<Option<Arc<dyn BugSink>>>,
     inbox: Option<Arc<AgentInbox>>,
     inbox_turn: StdMutex<InboxTurn>,
     turn_assistant_buf: Arc<Mutex<String>>,
@@ -196,6 +199,7 @@ impl CallbackHandler {
             design: StdMutex::new(None),
             tg_reply: None,
             knowledge: None,
+            bug_sink: StdMutex::new(None),
             inbox: None,
             inbox_turn: StdMutex::default(),
             turn_assistant_buf,
@@ -312,6 +316,33 @@ impl CallbackHandler {
 
     pub fn has_knowledge(&self) -> bool {
         self.knowledge.is_some()
+    }
+
+    /// Attaches the task's bug sink (`None` disables `bug_report`).
+    pub fn with_bug_report(mut self, sink: Option<Arc<dyn BugSink>>) -> Self {
+        if sink.is_some() {
+            self.extra_tools.insert(BUG_REPORT_TOOL);
+        } else {
+            self.extra_tools.remove(BUG_REPORT_TOOL);
+        }
+        self.set_bug_sink(sink);
+        self
+    }
+
+    pub fn has_bug_report(&self) -> bool {
+        self.bug_sink().is_some()
+    }
+
+    /// Rebinds the sink without changing which tools the session was offered.
+    pub(crate) fn set_bug_sink(&self, sink: Option<Arc<dyn BugSink>>) {
+        *self.bug_sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    fn bug_sink(&self) -> Option<Arc<dyn BugSink>> {
+        self.bug_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Attaches an explicit session [`AgentInbox`] (`None` disables `inbox` and mid-turn steer
@@ -499,6 +530,9 @@ impl CallbackHandler {
         }
         if name == KNOWLEDGE_TOOL {
             return self.knowledge.is_some() && self.extra_tools.contains(name);
+        }
+        if name == BUG_REPORT_TOOL {
+            return self.has_bug_report() && self.extra_tools.contains(name);
         }
         if name == INBOX_TOOL {
             return self.inbox.is_some() && self.extra_tools.contains(name);
@@ -1373,17 +1407,20 @@ impl CallbackHandler {
                             None,
                             with_knowledge_sink(
                                 None,
-                                with_inbox(
-                                    None,
-                                    Box::pin(execute_tool_with_allowed(
-                                        &self.guard,
-                                        &name,
-                                        arguments.clone(),
-                                        self.subagent_depth,
-                                        remote_target,
-                                        self.advisor_runtime.clone(),
-                                        parent_allowed_tools,
-                                    )),
+                                with_bug_sink(
+                                    self.bug_sink(),
+                                    with_inbox(
+                                        None,
+                                        Box::pin(execute_tool_with_allowed(
+                                            &self.guard,
+                                            &name,
+                                            arguments.clone(),
+                                            self.subagent_depth,
+                                            remote_target,
+                                            self.advisor_runtime.clone(),
+                                            parent_allowed_tools,
+                                        )),
+                                    ),
                                 ),
                             ),
                         ),
@@ -1578,6 +1615,20 @@ impl CallbackHandler {
         json!({ "output": res.output, "isError": res.is_error })
     }
 
+    async fn handle_bug_report(&self, name: String, arguments: &Value) -> Value {
+        let res = match self.bug_sink() {
+            Some(sink) => run_bug_report(sink.as_ref(), arguments).await,
+            None => ToolResult::err("bug_report is not enabled for this session"),
+        };
+        // The report text stays out of events and history.
+        self.emit(HarnessEvent::HarnessToolExecuted {
+            name,
+            summary: truncate_chars(&res.output, 120),
+            is_error: res.is_error,
+        });
+        json!({ "output": res.output, "isError": res.is_error })
+    }
+
     /// Appends pending `steer` inbox messages as a `<queued_messages>` block to any non-`inbox`
     /// tool call result so mid-turn steers are delivered immediately across all ACP backends.
     fn attach_pending_steers(&self, tool_name: &str, payload: &mut Value) {
@@ -1647,7 +1698,7 @@ impl CallbackHandler {
     }
 
     /// The opt-in tools: `scope_request`, `container_run`, the web tools, the design tools,
-    /// `skill_read`, `telegram_reply`, `knowledge`, and `inbox`.
+    /// `skill_read`, `telegram_reply`, `knowledge`, `bug_report`, and `inbox`.
     async fn handle_extra_tool(&self, name: String, arguments: Value, plan_mode: bool) -> Value {
         if name == INBOX_TOOL {
             return self.handle_inbox(name, &arguments);
@@ -1657,6 +1708,9 @@ impl CallbackHandler {
         }
         if name == KNOWLEDGE_TOOL {
             return self.handle_knowledge(name, &arguments).await;
+        }
+        if name == BUG_REPORT_TOOL {
+            return self.handle_bug_report(name, &arguments).await;
         }
         if name == SKILL_READ_TOOL {
             return self.handle_skill_read(name, &arguments);
@@ -3168,6 +3222,36 @@ mod tests {
             err.1
         );
         assert!(!dir.path().join("b.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn bug_report_is_gated_by_the_current_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::Plan)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        );
+        let call = json!({ "name": "bug_report", "arguments": { "title": "t" } });
+        assert!(handler.handle_harness_tool_call(&call).await.is_err());
+
+        let sink: Arc<dyn BugSink> =
+            Arc::new(crate::tools::bug_report::RecordingBugSink::default());
+        let handler = handler.with_bug_report(Some(Arc::clone(&sink)));
+        let ok = handler.handle_harness_tool_call(&call).await.unwrap();
+        assert_eq!(ok["isError"], false, "{ok}");
+
+        // A rebound (parked) session without a sink can no longer report.
+        handler.set_bug_sink(None);
+        assert!(handler.handle_harness_tool_call(&call).await.is_err());
     }
 
     struct CallbackTestSink(std::sync::Mutex<Vec<String>>);

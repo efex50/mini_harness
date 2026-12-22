@@ -126,7 +126,7 @@ Persistent reconnect loop. Returns an exit code (`0` drained shutdown, `75` upda
 without TLS, invalid/failed policy load, I/O and identity errors. Advertises tools, prompt
 (`acp`+`allow_prompt`), limits, remote control, exec stream, shell/resume, introspection, remote
 approval (`ask`), sessions (`acp`+history), files, upload, Ed25519 and configure.
-Both builds advertise `subdir`, `scoped_tool_call` and `probe_subdir`. The `acp` feature enables `scope`, `skills`, `tg_relay`, `knowledge_relay` and `backends` (installed `primary_backends`).
+Both builds advertise `subdir`, `scoped_tool_call` and `probe_subdir`. The `acp` feature enables `scope`, `skills`, `tg_relay`, `knowledge_relay` and `backends` (installed `primary_backends`). When `RunTaskParams.bug_report_enabled` is set, the task session and its subagents get `bug_report`, relayed over `fleet/bug_report` (15 s timeout; report text is not logged).
 
 ### Scoped workspace calls
 

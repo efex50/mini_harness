@@ -24,7 +24,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::store::BugStore;
-use super::{Bug, GhSync, validate_github_repo};
+use super::{Bug, BugOrigin, GhSync, validate_github_repo};
 
 /// Maximum wall-clock duration allowed for a single `gh` subprocess invocation.
 pub const GH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -368,7 +368,7 @@ fn format_issue_title(bug: &Bug) -> String {
 /// Creates a GitHub issue for a pending `bug` and updates `store` with the resulting URL/number
 /// or `GhSync::Failed` on error.
 ///
-/// Returns `Ok(None)` if `bug` already has a linked `gh_issue_number`.
+/// Returns `Ok(None)` for agent-origin bugs and when `bug` already has a linked `gh_issue_number`.
 pub async fn sync_pending_bug(
     store: &BugStore,
     runner: &dyn GhRunner,
@@ -379,7 +379,8 @@ pub async fn sync_pending_bug(
     if !validate_github_repo(repo) {
         bail!("invalid GitHub repo slug: `{repo}`");
     }
-    if bug.gh_issue_number.is_some() {
+    // Agent-written text may be private and never leaves the server on its own.
+    if bug.origin == BugOrigin::Agent || bug.gh_issue_number.is_some() {
         return Ok(None);
     }
 
@@ -600,6 +601,22 @@ mod tests {
             stored.gh_issue_url.as_deref(),
             Some("https://github.com/efe/mini_harness/issues/123")
         );
+    }
+
+    #[tokio::test]
+    async fn agent_origin_is_never_synced() {
+        let store = BugStore::open_in_memory().unwrap();
+        let bug = store
+            .report_agent("Private thing", "user text", "project:a", 1)
+            .unwrap()
+            .bug;
+        let runner = FakeGhRunner::new();
+        let res = sync_pending_bug(&store, &runner, "efe/mini_harness", &bug, 2)
+            .await
+            .unwrap();
+        assert!(res.is_none());
+        assert!(runner.calls().is_empty());
+        assert!(store.pending_gh_sync(10).unwrap().is_empty());
     }
 
     #[tokio::test]

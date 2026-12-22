@@ -22,7 +22,8 @@ use crate::main_agent::tools::{
 pub const WORKER_PROXY_PREFIX: &str = "worker_";
 
 /// Normalized tool names intentionally shared between server ops and agent/workspace descriptors.
-pub const INTENTIONAL_AGENT_TOOL_OVERLAPS: &[&str] = &["fleet", "inbox", "skill_read", "knowledge"];
+pub const INTENTIONAL_AGENT_TOOL_OVERLAPS: &[&str] =
+    &["fleet", "inbox", "skill_read", "knowledge", "bug_report"];
 
 macro_rules! opt_expr {
     ($default:expr $(,)?) => {

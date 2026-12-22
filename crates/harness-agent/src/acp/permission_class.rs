@@ -1025,6 +1025,7 @@ mod tests {
             ("web_fetch", json!({}), false, &extra_any),
             ("inbox", json!({}), false, &extra_any),
             ("knowledge", json!({}), false, &extra_any),
+            ("bug_report", json!({}), false, &extra_any),
             ("telegram_reply", json!({}), false, &extra_any),
             ("design_review", json!({}), false, &extra_any),
             ("design_edit", json!({}), false, &extra_any),

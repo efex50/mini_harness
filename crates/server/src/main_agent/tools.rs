@@ -2306,6 +2306,9 @@ impl MainAgentHub {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("`title` is required"))?
                     .to_string();
+                let needs_triage = a.kind.is_none()
+                    || a.severity.is_none()
+                    || a.component.as_deref().is_none_or(|c| c.trim().is_empty());
                 let kind = match a.kind.as_deref() {
                     Some(raw) => BugKind::from_str(raw)?,
                     None => BugKind::Bug,
@@ -2323,18 +2326,21 @@ impl MainAgentHub {
                     .check_and_take_at("main", now)
                     .map_err(|err| anyhow!("{err}"))?;
 
-                let res = store.report(
-                    BugReportInput {
-                        kind,
-                        severity,
-                        title,
-                        component,
-                        repro,
-                        error_excerpt,
-                    },
-                    "main",
-                    now,
-                )?;
+                let input = BugReportInput {
+                    kind,
+                    severity,
+                    title,
+                    component,
+                    repro,
+                    error_excerpt,
+                };
+                let res = if needs_triage {
+                    let res = store.report_for_triage(input, "main", now)?;
+                    self.bug_wake.notify_one();
+                    res
+                } else {
+                    store.report(input, "main", now)?
+                };
 
                 // Audit redacted metadata only (never title/repro/error_excerpt).
                 self.core.audit.ok(
@@ -2464,6 +2470,10 @@ impl MainAgentHub {
                             "gh_issue_url": b.gh_issue_url.as_deref().map(redact_secrets),
                             "created_at": b.created_at,
                             "updated_at": b.updated_at,
+                            "origin": b.origin,
+                            "triage": b.triage,
+                            "duplicate_of": b.duplicate_of,
+                            "raw_title": redact_secrets(&b.raw_title),
                         })
                     })
                     .collect();
@@ -2498,6 +2508,11 @@ impl MainAgentHub {
                     "gh_issue_number": bug.gh_issue_number,
                     "gh_issue_url": bug.gh_issue_url.as_deref().map(redact_secrets),
                     "fix_handoff_id": bug.fix_handoff_id,
+                    "origin": bug.origin,
+                    "triage": bug.triage,
+                    "duplicate_of": bug.duplicate_of,
+                    "raw_title": redact_secrets(&bug.raw_title),
+                    "raw_detail": redact_secrets(&bug.raw_detail),
                     "closed_reason": bug.closed_reason.as_deref().map(redact_secrets),
                     "created_at": bug.created_at,
                     "updated_at": bug.updated_at,

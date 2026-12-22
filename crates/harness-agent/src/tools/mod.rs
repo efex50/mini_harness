@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod bug_report;
 pub mod container;
 mod descriptor;
 pub mod design;
@@ -16,6 +17,7 @@ pub mod tg_reply;
 pub mod web;
 
 // The explicit agent catalog and the local `browser` and `web` modules shadow the core glob.
+pub use bug_report::{BUG_REPORT_TOOL, BugFuture, BugReport, BugSink};
 pub use descriptor::{
     AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, EXTRA_TOOL_NAMES,
     HARNESS_TOOL_NAMES, agent_tool_descriptor,
@@ -185,6 +187,7 @@ mod tests {
             "browser",
             "telegram_reply",
             "knowledge",
+            "bug_report",
             "inbox",
         ];
         assert_eq!(HARNESS_TOOL_NAMES, default_names);
@@ -254,6 +257,7 @@ mod tests {
             (DESIGN_REVIEW_TOOL, design::review_schema()),
             (DESIGN_EDIT_TOOL, design::edit_schema()),
             (KNOWLEDGE_TOOL, knowledge::schema()),
+            (BUG_REPORT_TOOL, bug_report::schema()),
             (INBOX_TOOL, inbox::schema()),
         ] {
             assert_eq!(extra_tool_schema(name), Some(schema), "schema for {name}");

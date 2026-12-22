@@ -1991,3 +1991,7 @@ pub struct YoloCommand {
 
 Related server types — [`Project`](../projects/API.md#project).
 
+
+### `/bugs` and triage notices
+
+`/bugs list` marks untriaged records; `/bugs show` adds origin, triage state, `duplicate_of` and the raw report. `TelegramHub::notify_admins_html` (crate-private) sends triage notices to approval Admin chats only, never Notify chats.

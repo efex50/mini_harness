@@ -37,7 +37,7 @@ Without `acp`: re-exports `harness_core::tools`, no `subagent`/fleet tools, and 
 | `.../scope.rs` / `policy_gate.rs` | Subdir/per-task/L2 grants; G14 policy + G15 leases + audit |
 | `.../tunnel.rs` / `pty_shell.rs` | Port forwarding + consent/access log; shell open/attach/close |
 | `.../managed.rs` / `state.rs` | Managed settings; log ring, running-task journal, path helpers |
-| `.../tg_relay.rs` / `knowledge_relay.rs` / `escalation.rs` | acp-only relays and `FleetEscalator` |
+| `.../tg_relay.rs` / `knowledge_relay.rs` / `bug_relay.rs` / `escalation.rs` | acp-only relays and `FleetEscalator` |
 | `desktop_consent.rs` / `install.rs` / `inventory.rs` | Consent hook; install + systemd unit; blocking inventory |
 | `policy_cli.rs` / `update.rs` / `platform/*` | Offline keygen/sign; self/OS update; cross-platform builders |
 

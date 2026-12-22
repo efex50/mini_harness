@@ -847,6 +847,10 @@ pub(super) async fn run_worker_connection(
     let mut kb_rx = runtime.kb_rx.lock().await.take();
     #[cfg(not(feature = "acp"))]
     let mut kb_rx = ();
+    #[cfg(feature = "acp")]
+    let mut bug_rx = runtime.bug_rx.lock().await.take();
+    #[cfg(not(feature = "acp"))]
+    let mut bug_rx = ();
 
     let disconnect_reason = loop {
         let elapsed = runtime.last_ping.lock().await.elapsed();
@@ -896,6 +900,19 @@ pub(super) async fn run_worker_connection(
                 }
                 #[cfg(not(feature = "acp"))]
                 match kb_params {}
+            }
+            bug_params = recv_bug_report(&mut bug_rx) => {
+                #[cfg(feature = "acp")]
+                {
+                    let rpc_c = rpc.clone();
+                    let pending_c = Arc::clone(&runtime.bug_pending);
+                    let log_c = log.clone();
+                    tokio::spawn(async move {
+                        bug_relay::dispatch_bug_report(&rpc_c, &pending_c, &log_c, bug_params).await;
+                    });
+                }
+                #[cfg(not(feature = "acp"))]
+                match bug_params {}
             }
             _ = tokio::time::sleep(remaining) => {
                 if runtime.last_ping.lock().await.elapsed() >= watchdog_timeout {
@@ -977,5 +994,26 @@ async fn recv_knowledge_call(
 
 #[cfg(not(feature = "acp"))]
 async fn recv_knowledge_call(_rx: &mut ()) -> std::convert::Infallible {
+    std::future::pending().await
+}
+
+#[cfg(feature = "acp")]
+async fn recv_bug_report(
+    rx: &mut Option<mpsc::UnboundedReceiver<harness_core::fleet::proto::BugReportCallParams>>,
+) -> harness_core::fleet::proto::BugReportCallParams {
+    match rx {
+        Some(r) => match r.recv().await {
+            Some(p) => p,
+            None => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(feature = "acp"))]
+async fn recv_bug_report(_rx: &mut ()) -> std::convert::Infallible {
     std::future::pending().await
 }

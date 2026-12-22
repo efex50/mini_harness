@@ -2,9 +2,9 @@ use harness_core::tools::workspace_with_defaults;
 use serde_json::Value;
 
 use super::{
-    CORE_WORKSPACE_TOOLS, DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, INBOX_TOOL, KNOWLEDGE_TOOL,
-    SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, browser, container, design, inbox,
-    knowledge, schemas, scope, tg_reply, web,
+    BUG_REPORT_TOOL, CORE_WORKSPACE_TOOLS, DESIGN_EDIT_TOOL, DESIGN_REVIEW_TOOL, INBOX_TOOL,
+    KNOWLEDGE_TOOL, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL, TELEGRAM_REPLY_TOOL, browser, bug_report,
+    container, design, inbox, knowledge, schemas, scope, tg_reply, web,
 };
 
 /// Agent-side access class. Subagent and fleet permissions depend on the action.
@@ -31,6 +31,8 @@ pub enum AgentOffer {
     LocalBrowserPolicy,
     TelegramSink,
     KnowledgeSink,
+    /// Unlike the other attached sinks, inherited by subagents.
+    BugSink,
     SessionInbox,
 }
 
@@ -98,6 +100,7 @@ agent_tools! {
         browser::BROWSER_TOOL => (LocalBrowserPolicy, false, browser::schema),
         TELEGRAM_REPLY_TOOL => (TelegramSink, true, tg_reply::schema),
         KNOWLEDGE_TOOL => (KnowledgeSink, true, knowledge::schema),
+        BUG_REPORT_TOOL => (BugSink, true, bug_report::schema),
         INBOX_TOOL => (SessionInbox, true, inbox::schema),
     }
 }

@@ -412,6 +412,7 @@ async fn handle(
                 parent_guard: None,
                 parent: None,
                 context,
+                bug_sink: None,
                 ledger,
             }
         });

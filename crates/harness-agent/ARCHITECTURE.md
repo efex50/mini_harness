@@ -23,7 +23,7 @@ Does **not** implement filesystem tools, shell sandboxing, RPC framing or TLS; t
 |---|---|
 | Config/registries | `config`, `backends::{catalog, selection, preferences, claude, codex, gemini, opencode}`, `settings` (+ `account_isolation`, `role_candidates`, `schema`), `capabilities` |
 | ACP/MCP | `acp::{mod, process, callbacks, types}`, `mcp` (+ per-session bridge) |
-| Tool plane | `tools::{mod, descriptor, roles, role_catalog, schemas, subagent, subagent_pool, subagent_broker, inbox, scope, design, fleet, browser, container, knowledge, tg_reply, web}` |
+| Tool plane | `tools::{mod, descriptor, roles, role_catalog, schemas, subagent, subagent_pool, subagent_broker, inbox, scope, design, fleet, browser, container, knowledge, bug_report, tg_reply, web}` |
 | Accounts/agents | `accounts::{mod, family, families, router, weight, usage, launch, isolation, chatgpt}`, `agy_store`, `skills`, `oneshot`, `primer` |
 | Fleet/telemetry | `fleet::{ctl, profiles}`, `usage`, `history` |
 

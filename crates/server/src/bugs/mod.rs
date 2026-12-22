@@ -10,6 +10,7 @@
 
 pub mod autofix;
 pub mod github;
+pub mod judge;
 pub mod policy;
 pub mod store;
 
@@ -212,6 +213,72 @@ impl FromStr for GhSync {
     }
 }
 
+/// Who wrote the text of a bug record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BugOrigin {
+    Main,
+    /// Raw text from a worker agent: may hold private user data, so it is never synced to GitHub
+    /// or fixed automatically.
+    Agent,
+}
+
+impl BugOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+impl FromStr for BugOrigin {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "main" => Ok(Self::Main),
+            "agent" => Ok(Self::Agent),
+            other => bail!("invalid bug origin: {other}"),
+        }
+    }
+}
+
+/// State of the background classification of a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Triage {
+    Pending,
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl Triage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+impl FromStr for Triage {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "done" => Ok(Self::Done),
+            "failed" => Ok(Self::Failed),
+            "skipped" => Ok(Self::Skipped),
+            other => bail!("invalid triage state: {other}"),
+        }
+    }
+}
+
 /// Untrusted input payload supplied when reporting a bug or limitation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BugReportInput {
@@ -250,6 +317,14 @@ pub struct Bug {
     pub closed_reason: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+    pub origin: BugOrigin,
+    pub triage: Triage,
+    pub triage_attempts: u32,
+    pub duplicate_of: Option<String>,
+    /// Title as first reported (sanitized); never rewritten by triage.
+    pub raw_title: String,
+    /// Detail as first reported (sanitized); never rewritten by triage.
+    pub raw_detail: String,
 }
 
 /// Append-only audit trail entry associated with a [`Bug`].

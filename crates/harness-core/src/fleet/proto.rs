@@ -555,6 +555,9 @@ pub struct RunTaskParams {
     /// True when the worker should expose the `knowledge` MCP tool backed by [`KNOWLEDGE_CALL`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub knowledge_enabled: bool,
+    /// True when the worker should offer the `bug_report` tool backed by [`BUG_REPORT_CALL`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bug_report_enabled: bool,
     /// Human-authored project escape flag; only effective when the worker also opted in with `--allow-outside-workspace`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_outside_workspace: bool,
@@ -570,6 +573,8 @@ pub const TG_RELAY_MAX_CHARS: usize = 3500;
 pub const TG_SEND: &str = "fleet/tg_send";
 /// Worker -> server request method carrying [`KnowledgeCallParams`].
 pub const KNOWLEDGE_CALL: &str = "fleet/knowledge_call";
+/// Worker -> server request method carrying [`BugReportCallParams`].
+pub const BUG_REPORT_CALL: &str = "fleet/bug_report";
 /// Server -> worker request method carrying [`ProbeSubdirParams`].
 pub const PROBE_SUBDIR: &str = "worker/probe_subdir";
 
@@ -705,6 +710,50 @@ pub struct KnowledgeCallResult {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum KnowledgeCallOutcome {
     Ok { text: String },
+    Err { message: String },
+}
+
+/// Worker -> server [`BUG_REPORT_CALL`] request: a raw report. Classification, severity and
+/// deduplication happen on the server, so this shape stays stable when they change.
+///
+/// The server derives the project strictly from its active task entry, as for
+/// [`KnowledgeCallParams`]. `role` is the worker's word and informational only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BugReportCallParams {
+    pub req_id: u64,
+    pub task_id: String,
+    pub ticket: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+impl std::fmt::Debug for BugReportCallParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BugReportCallParams")
+            .field("req_id", &self.req_id)
+            .field("task_id", &self.task_id)
+            .field("ticket", &"…")
+            .field("title", &self.title)
+            .field("detail", &self.detail)
+            .field("role", &self.role)
+            .finish()
+    }
+}
+
+/// Server -> worker reply to [`BUG_REPORT_CALL`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BugReportCallResult {
+    pub req_id: u64,
+    pub outcome: BugReportCallOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BugReportCallOutcome {
+    Ok { id: String },
     Err { message: String },
 }
 

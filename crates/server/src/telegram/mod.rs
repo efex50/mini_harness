@@ -1400,6 +1400,26 @@ impl TelegramHub {
         Ok(out)
     }
 
+    /// Sends already escaped and redacted HTML to every approval Admin chat (never Notify chats).
+    pub(crate) async fn notify_admins_html(&self, html: &str) {
+        let cfg = self.config();
+        if !cfg.enabled || self.client.is_none() {
+            return;
+        }
+        for chat in select_target_chats(&cfg, &Target::ApprovalAdmins, None) {
+            if let Err(err) = self
+                .send_html_no_preview(chat.id, chat.thread_id, None, html.to_string())
+                .await
+            {
+                eprintln!(
+                    "[telegram] admin notice to {} failed: {}",
+                    chat.id,
+                    render::redact_for_telegram(&err.to_string(), self.token_str())
+                );
+            }
+        }
+    }
+
     /// Sends redacted free-form text to one configured chat, or to every approval Admin chat.
     /// With `admin_only`, a chat without the Admin role is refused.
     pub async fn notify_text(

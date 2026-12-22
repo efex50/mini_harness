@@ -82,6 +82,11 @@ impl AutoFixPrompt {
         payload.push_str(&format!("attempt: {}\n", bug.attempts));
         payload.push_str(&format!("gh_issue: {gh_line}\n"));
         payload.push_str(&format!("title: {}\n", scrub(&bug.title)));
+        if bug.repro.trim().is_empty() && !bug.raw_detail.trim().is_empty() {
+            payload.push_str("reported_detail:\n");
+            payload.push_str(&scrub(bug.raw_detail.trim()));
+            payload.push('\n');
+        }
         if !bug.repro.trim().is_empty() {
             payload.push_str("repro:\n");
             payload.push_str(&scrub(bug.repro.trim()));
@@ -571,5 +576,26 @@ mod tests {
             autofix_prompt_prefix()
         ));
         assert_eq!(AutoFixPrompt::build(&bug), AutoFixPrompt::build(&bug));
+    }
+
+    #[test]
+    fn agent_bug_needs_a_forced_human_fix() {
+        let store = BugStore::open_in_memory().unwrap();
+        let id = store
+            .report_agent("Crash", "steps from agent", "project:a", 1)
+            .unwrap()
+            .bug
+            .id;
+        let coordinator = AutoFixCoordinator::new();
+        let cfg = enabled_cfg();
+        assert!(
+            coordinator
+                .start_fix_attempt(&store, &id, &cfg, None, "autofix", false, 2)
+                .is_err()
+        );
+        let (_, prompt) = coordinator
+            .start_fix_attempt(&store, &id, &cfg, None, "tg:1", true, 3)
+            .unwrap();
+        assert!(prompt.text.contains("steps from agent"));
     }
 }

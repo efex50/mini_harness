@@ -439,6 +439,8 @@ pub struct MainAgentHub {
     pub(crate) bugs_config: Arc<std::sync::RwLock<crate::bugs::BugsConfig>>,
     pub(crate) bug_limiter: Arc<crate::bugs::BugRateLimiter>,
     pub(crate) bug_autofix: Arc<crate::bugs::autofix::AutoFixCoordinator>,
+    /// Wakes the triage worker after a new report.
+    pub(crate) bug_wake: Arc<tokio::sync::Notify>,
     persistent: bool,
     pub(crate) design: DesignConfig,
     pub(crate) default_target: String,
@@ -666,6 +668,7 @@ impl MainAgentHub {
             bugs_config,
             bug_limiter,
             bug_autofix,
+            bug_wake: Arc::new(tokio::sync::Notify::new()),
             persistent,
             design: options.design,
             default_target,
@@ -702,6 +705,11 @@ impl MainAgentHub {
         hub.spawn_forwarders();
         hub.resume_handoffs();
         schedule::spawn_ticker(Arc::downgrade(&hub));
+        // Tests drive triage with a fake judge; no real CLI may start there.
+        if !cfg!(test) {
+            let judge = crate::bugs::judge::RealBugJudge::for_hub(&hub);
+            crate::bugs::judge::spawn_worker(&hub, Arc::new(judge));
+        }
         Ok(hub)
     }
 

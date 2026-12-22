@@ -20,7 +20,10 @@ use harness_core::fleet::proto::random_hex;
 use harness_core::fleet::redact::redact_secrets;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
-use super::{Bug, BugEvent, BugKind, BugReportInput, BugStatus, GhSync, Severity};
+use super::judge::Verdict;
+use super::{
+    Bug, BugEvent, BugKind, BugOrigin, BugReportInput, BugStatus, GhSync, Severity, Triage,
+};
 use crate::db::{
     ensure_private_dir, i64_to_u64, refuse_symlink, refuse_symlink_parent, sqlite_sidecar_path,
     tighten_sqlite_files, u64_to_i64, verify_and_tighten_regular_0600,
@@ -30,7 +33,7 @@ use crate::db::{
 pub const BUGS_DB_FILE_NAME: &str = "bugs.db";
 
 /// Current `PRAGMA user_version` schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Maximum UTF-8 byte length of a stored bug title.
 pub const MAX_TITLE_BYTES: usize = 200;
@@ -46,6 +49,8 @@ pub const MAX_REPORTER_BYTES: usize = 128;
 const MAX_DETAIL_BYTES: usize = 1024;
 /// Default list query row cap.
 const DEFAULT_LIST_LIMIT: usize = 50;
+/// Classification attempts before a report is left as `failed`.
+pub const MAX_TRIAGE_ATTEMPTS: u32 = 3;
 /// Maximum list query row cap.
 const MAX_LIST_LIMIT: usize = 500;
 
@@ -89,9 +94,22 @@ CREATE TABLE IF NOT EXISTS bug_events (
 CREATE INDEX IF NOT EXISTS idx_bug_events_bug_id ON bug_events(bug_id, id);
 "#;
 
+const V2_SQL: &str = r#"
+ALTER TABLE bugs ADD COLUMN raw_title TEXT NOT NULL DEFAULT '';
+ALTER TABLE bugs ADD COLUMN raw_detail TEXT NOT NULL DEFAULT '';
+ALTER TABLE bugs ADD COLUMN origin TEXT NOT NULL DEFAULT 'main';
+ALTER TABLE bugs ADD COLUMN triage TEXT NOT NULL DEFAULT 'skipped';
+ALTER TABLE bugs ADD COLUMN triage_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bugs ADD COLUMN triage_next_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bugs ADD COLUMN duplicate_of TEXT;
+UPDATE bugs SET raw_title = title, raw_detail = repro;
+CREATE INDEX IF NOT EXISTS idx_bugs_triage ON bugs(triage, triage_next_at);
+"#;
+
 const SELECT_BUG_COLS: &str = "id, fingerprint, kind, severity, status, title, component, repro, \
     error_excerpt, reporter, occurrences, attempts, last_attempt_at, last_seen_at, gh_sync, \
-    gh_issue_number, gh_issue_url, fix_handoff_id, closed_reason, created_at, updated_at";
+    gh_issue_number, gh_issue_url, fix_handoff_id, closed_reason, created_at, updated_at, \
+    origin, triage, triage_attempts, duplicate_of, raw_title, raw_detail";
 
 /// Filter arguments for [`BugStore::list`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,7 +249,7 @@ impl BugStore {
         Ok(out)
     }
 
-    /// Sanitizes and records a bug report, deduplicating by fingerprint.
+    /// Sanitizes and records a fully classified Main Agent report, deduplicating by fingerprint.
     ///
     /// Pipeline: `redact_secrets` -> control-char strip -> UTF-8 byte cap -> `ON CONFLICT(fingerprint)`
     /// upsert incrementing `occurrences` and reopening `fixed` bugs as regressions while preserving
@@ -242,12 +260,60 @@ impl BugStore {
         reporter: &str,
         now: u64,
     ) -> anyhow::Result<ReportResult> {
+        self.upsert(input, reporter, now, BugOrigin::Main, Triage::Skipped, None)
+    }
+
+    /// Like [`Self::report`], but queues a new record for classification.
+    pub fn report_for_triage(
+        &self,
+        input: BugReportInput,
+        reporter: &str,
+        now: u64,
+    ) -> anyhow::Result<ReportResult> {
+        self.upsert(input, reporter, now, BugOrigin::Main, Triage::Pending, None)
+    }
+
+    /// Records a raw worker-agent report with placeholder classification, queued for triage.
+    pub fn report_agent(
+        &self,
+        title: &str,
+        detail: &str,
+        reporter: &str,
+        now: u64,
+    ) -> anyhow::Result<ReportResult> {
+        let input = BugReportInput {
+            kind: BugKind::Bug,
+            severity: Severity::Medium,
+            title: title.to_string(),
+            component: String::new(),
+            repro: String::new(),
+            error_excerpt: String::new(),
+        };
+        self.upsert(
+            input,
+            reporter,
+            now,
+            BugOrigin::Agent,
+            Triage::Pending,
+            Some(detail),
+        )
+    }
+
+    fn upsert(
+        &self,
+        input: BugReportInput,
+        reporter: &str,
+        now: u64,
+        origin: BugOrigin,
+        triage: Triage,
+        detail: Option<&str>,
+    ) -> anyhow::Result<ReportResult> {
         let title = sanitize_single_line(&input.title, MAX_TITLE_BYTES);
         if title.is_empty() {
             bail!("bug report title must not be empty");
         }
         let component_raw = sanitize_single_line(&input.component, MAX_COMPONENT_BYTES);
-        let component = if component_raw.is_empty() {
+        let component = if component_raw.is_empty() && origin == BugOrigin::Main {
             "unknown".to_string()
         } else {
             component_raw
@@ -261,10 +327,19 @@ impl BugStore {
             reporter_raw
         };
 
-        let fingerprint = compute_fingerprint(&component, input.kind, &title);
+        let raw_detail = sanitize_multiline(detail.unwrap_or(&input.repro), MAX_EXCERPT_BYTES);
+        let fingerprint_component = if component.is_empty() {
+            "unknown"
+        } else {
+            &component
+        };
+        let fingerprint = compute_fingerprint(fingerprint_component, input.kind, &title);
         let new_id = format!("bug_{}", random_hex(6));
         let now_i64 = u64_to_i64(now)?;
-        let default_gh_sync = self.inner.default_gh_sync;
+        let gh_sync = match origin {
+            BugOrigin::Main => self.inner.default_gh_sync,
+            BugOrigin::Agent => GhSync::Disabled,
+        };
 
         self.with_conn_mut(|conn| {
             let tx = conn
@@ -290,12 +365,12 @@ impl BugStore {
                     id, fingerprint, kind, severity, status, title, component, repro,
                     error_excerpt, reporter, occurrences, attempts, last_attempt_at,
                     last_seen_at, gh_sync, gh_issue_number, gh_issue_url, fix_handoff_id,
-                    closed_reason, created_at, updated_at
+                    closed_reason, created_at, updated_at, origin, triage, raw_title, raw_detail
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, 1, 0, NULL,
                     ?11, ?12, NULL, NULL, NULL,
-                    NULL, ?11, ?11
+                    NULL, ?11, ?11, ?13, ?14, ?6, ?15
                  )
                  ON CONFLICT(fingerprint) DO UPDATE SET
                     occurrences = bugs.occurrences + 1,
@@ -321,12 +396,24 @@ impl BugStore {
                     &error_excerpt,
                     &reporter,
                     now_i64,
-                    default_gh_sync.as_str(),
+                    gh_sync.as_str(),
+                    origin.as_str(),
+                    triage.as_str(),
+                    &raw_detail,
                 ],
             )
             .context("failed to upsert bug report")?;
 
             let bug_id = existing.map(|(id, _)| id).unwrap_or(new_id);
+            // A repeat of a known duplicate also counts for the bug it duplicates.
+            if !is_new {
+                tx.execute(
+                    "UPDATE bugs SET occurrences = occurrences + 1, last_seen_at = ?1
+                     WHERE id = (SELECT duplicate_of FROM bugs WHERE id = ?2)",
+                    params![now_i64, &bug_id],
+                )
+                .context("failed to count duplicate occurrence")?;
+            }
             let (event_type, detail) = if is_new {
                 (
                     "reported",
@@ -351,6 +438,170 @@ impl BugStore {
                 is_new,
                 reopened,
             })
+        })
+    }
+
+    /// Oldest report that is due for classification.
+    pub fn next_triage(&self, now: u64) -> anyhow::Result<Option<Bug>> {
+        let now_i64 = u64_to_i64(now)?;
+        let sql = format!(
+            "SELECT {SELECT_BUG_COLS} FROM bugs \
+             WHERE triage = 'pending' AND triage_next_at <= ?1 \
+             ORDER BY created_at ASC, id ASC LIMIT 1"
+        );
+        self.with_conn(|conn| {
+            conn.query_row(&sql, params![now_i64], row_to_bug)
+                .optional()
+                .context("failed to query pending triage")
+        })
+    }
+
+    /// `(id, title, component)` of unresolved bugs a new report may duplicate.
+    pub fn duplicate_candidates(
+        &self,
+        exclude_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
+        let limit_i64 = u64_to_i64(limit.clamp(1, MAX_LIST_LIMIT) as u64)?;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, component FROM bugs
+                     WHERE status IN ('open', 'fixing', 'needs_human')
+                       AND duplicate_of IS NULL AND id != ?1
+                     ORDER BY updated_at DESC, id ASC LIMIT ?2",
+                )
+                .context("failed to prepare duplicate candidates")?;
+            let rows = stmt
+                .query_map(params![exclude_id, limit_i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .context("failed to query duplicate candidates")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("failed to decode duplicate candidates")
+        })
+    }
+
+    /// Stores the judge's classification of a pending report. A duplicate of an existing bug
+    /// closes this (still open) report and counts its occurrences on the target; no other bug is
+    /// touched. Returns `None` when the report is no longer pending.
+    pub fn apply_triage(
+        &self,
+        id: &str,
+        verdict: &Verdict,
+        now: u64,
+    ) -> anyhow::Result<Option<Bug>> {
+        let title = sanitize_single_line(&verdict.title, MAX_TITLE_BYTES);
+        let component = sanitize_single_line(&verdict.component, MAX_COMPONENT_BYTES);
+        let summary = sanitize_multiline(&verdict.summary, MAX_REPRO_BYTES);
+        let now_i64 = u64_to_i64(now)?;
+
+        self.with_conn_mut(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .context("failed to start apply_triage tx")?;
+            let changed = tx
+                .execute(
+                    "UPDATE bugs SET kind = ?1, severity = ?2, component = ?3, title = ?4,
+                         repro = ?5, triage = 'done', updated_at = ?6
+                     WHERE id = ?7 AND triage = 'pending'",
+                    params![
+                        verdict.kind.as_str(),
+                        verdict.severity.as_str(),
+                        &component,
+                        &title,
+                        &summary,
+                        now_i64,
+                        id,
+                    ],
+                )
+                .context("failed to store triage")?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            insert_event_tx(
+                &tx,
+                id,
+                "triaged",
+                "judge",
+                &format!("kind={} severity={}", verdict.kind, verdict.severity),
+                now_i64,
+            )?;
+            if let Some(target) = verdict.duplicate_of.as_deref()
+                && target != id
+                && query_bug_by_id(&tx, target)?.is_some_and(|t| t.duplicate_of.is_none())
+            {
+                let reason = format!("duplicate of {target}");
+                let closed = tx
+                    .execute(
+                        "UPDATE bugs SET status = 'wontfix', duplicate_of = ?1, closed_reason = ?2
+                         WHERE id = ?3 AND status = 'open'",
+                        params![target, &reason, id],
+                    )
+                    .context("failed to close duplicate")?;
+                if closed > 0 {
+                    tx.execute(
+                        "UPDATE bugs SET
+                             occurrences = occurrences
+                                 + (SELECT occurrences FROM bugs WHERE id = ?1),
+                             last_seen_at = ?2
+                         WHERE id = ?3",
+                        params![id, now_i64, target],
+                    )
+                    .context("failed to count duplicate occurrences")?;
+                    insert_event_tx(&tx, id, "status_changed", "judge", &reason, now_i64)?;
+                }
+            }
+            let bug = query_bug_by_id(&tx, id)?;
+            tx.commit().context("failed to commit apply_triage")?;
+            Ok(bug)
+        })
+    }
+
+    /// Records a failed classification attempt, delaying the next one. Returns the bug once it
+    /// is given up on (`permanent`, or [`MAX_TRIAGE_ATTEMPTS`] reached).
+    pub fn fail_triage(&self, id: &str, permanent: bool, now: u64) -> anyhow::Result<Option<Bug>> {
+        let now_i64 = u64_to_i64(now)?;
+        self.with_conn_mut(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .context("failed to start fail_triage tx")?;
+            let Some(bug) = query_bug_by_id(&tx, id)?.filter(|b| b.triage == Triage::Pending)
+            else {
+                return Ok(None);
+            };
+            let attempts = bug.triage_attempts.saturating_add(1);
+            let give_up = permanent || attempts >= MAX_TRIAGE_ATTEMPTS;
+            let state = if give_up {
+                Triage::Failed
+            } else {
+                Triage::Pending
+            };
+            // 1 min, then 30 min: a used-up quota needs time.
+            let delay = if attempts <= 1 { 60 } else { 1800 };
+            tx.execute(
+                "UPDATE bugs SET triage = ?1, triage_attempts = ?2, triage_next_at = ?3,
+                     updated_at = ?4 WHERE id = ?5",
+                params![
+                    state.as_str(),
+                    i64::from(attempts),
+                    now_i64.saturating_add(delay),
+                    now_i64,
+                    id
+                ],
+            )
+            .context("failed to record triage failure")?;
+            insert_event_tx(
+                &tx,
+                id,
+                "triage_failed",
+                "judge",
+                &format!("attempt={attempts} state={}", state.as_str()),
+                now_i64,
+            )?;
+            let bug = query_bug_by_id(&tx, id)?;
+            tx.commit().context("failed to commit fail_triage")?;
+            Ok(bug.filter(|_| give_up))
         })
     }
 
@@ -584,7 +835,7 @@ impl BugStore {
         let limit_i64 = u64_to_i64(limit.clamp(1, MAX_LIST_LIMIT) as u64)?;
         let sql = format!(
             "SELECT {SELECT_BUG_COLS} FROM bugs \
-             WHERE gh_sync = ?1 \
+             WHERE gh_sync = ?1 AND origin = 'main' \
              ORDER BY created_at ASC, id ASC \
              LIMIT ?2"
         );
@@ -983,9 +1234,17 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to start bugs.db migration transaction")?;
+    // Re-read under the write lock: the column additions must not run twice.
+    let current: i64 = tx
+        .query_row("PRAGMA user_version", params![], |row| row.get(0))
+        .context("failed to re-read bugs.db user_version")?;
     if current < 1 {
         tx.execute_batch(V1_SQL)
             .context("failed to apply bugs.db v1 schema")?;
+    }
+    if current < 2 {
+        tx.execute_batch(V2_SQL)
+            .context("failed to apply bugs.db v2 schema")?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .context("failed to update bugs.db user_version")?;
@@ -1051,6 +1310,13 @@ fn row_to_bug(row: &Row<'_>) -> rusqlite::Result<Bug> {
     let created_at = i64_to_u64(row.get(19)?)?;
     let updated_at = i64_to_u64(row.get(20)?)?;
 
+    let origin_raw: String = row.get(21)?;
+    let origin = BugOrigin::from_str(&origin_raw).map_err(|e| invalid_col(21, e.to_string()))?;
+    let triage_raw: String = row.get(22)?;
+    let triage = Triage::from_str(&triage_raw).map_err(|e| invalid_col(22, e.to_string()))?;
+    let triage_attempts = u32::try_from(i64_to_u64(row.get(23)?)?)
+        .map_err(|_| invalid_col(23, "triage_attempts out of range".to_string()))?;
+
     Ok(Bug {
         id: row.get(0)?,
         fingerprint: row.get(1)?,
@@ -1073,6 +1339,12 @@ fn row_to_bug(row: &Row<'_>) -> rusqlite::Result<Bug> {
         closed_reason: row.get(18)?,
         created_at,
         updated_at,
+        origin,
+        triage,
+        triage_attempts,
+        duplicate_of: row.get(24)?,
+        raw_title: row.get(25)?,
+        raw_detail: row.get(26)?,
     })
 }
 
@@ -1300,6 +1572,66 @@ mod tests {
             evs.iter()
                 .any(|e| e.event_type == "fix_handoff_linked" && e.detail.contains("h-fix-99"))
         );
+    }
+
+    #[test]
+    fn migrates_v1_database_keeping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BUGS_DB_FILE_NAME);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V1_SQL).unwrap();
+            conn.execute_batch(
+                "INSERT INTO bugs (id, fingerprint, kind, severity, status, title, component,
+                     repro, error_excerpt, reporter, occurrences, attempts, last_seen_at,
+                     created_at, updated_at)
+                 VALUES ('bug_old', 'fp', 'bug', 'high', 'open', 'Old title', 'server', 'steps',
+                     '', 'main', 3, 1, 5, 5, 5);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = BugStore::open(&path).unwrap();
+        let bug = store.get("bug_old").unwrap().unwrap();
+        assert_eq!((bug.occurrences, bug.attempts), (3, 1));
+        assert_eq!(bug.origin, BugOrigin::Main);
+        assert_eq!(bug.triage, Triage::Skipped);
+        assert_eq!(bug.raw_title, "Old title");
+        assert_eq!(bug.raw_detail, "steps");
+        assert!(bug.duplicate_of.is_none());
+        drop(store);
+        assert!(BugStore::open(&path).is_ok());
+    }
+
+    #[test]
+    fn agent_reports_are_local_only_and_not_retriaged() {
+        let store = BugStore::open_in_memory().unwrap();
+        let first = store
+            .report_agent(
+                "Tool hangs",
+                "token=mht_supersecret1234567890",
+                "project:a",
+                10,
+            )
+            .unwrap()
+            .bug;
+        assert_eq!(first.origin, BugOrigin::Agent);
+        assert_eq!(first.triage, Triage::Pending);
+        assert_eq!(first.component, "");
+        assert_eq!(first.gh_sync, GhSync::Disabled);
+        assert!(!first.raw_detail.contains("mht_supersecret"));
+        assert!(store.pending_gh_sync(10).unwrap().is_empty());
+
+        store.fail_triage(&first.id, true, 11).unwrap().unwrap();
+        let again = store
+            .report_agent("Tool hangs", "other project's text", "project:b", 12)
+            .unwrap()
+            .bug;
+        assert_eq!(again.id, first.id);
+        assert_eq!(again.occurrences, 2);
+        assert_eq!(again.triage, Triage::Failed);
+        assert_eq!(again.raw_detail, first.raw_detail);
+        assert!(store.next_triage(u64::from(u32::MAX)).unwrap().is_none());
     }
 
     #[cfg(unix)]

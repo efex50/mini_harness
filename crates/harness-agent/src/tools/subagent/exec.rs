@@ -165,6 +165,10 @@ pub async fn run_subagent_with_allowed(
     }
 }
 
+/// Erased: the nested scopes around a session open otherwise exceed the compiler's type depth.
+type SessionOpen<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<AcpSession>> + Send + 'a>>;
+
 /// Runs a request received by the root broker, which has already admitted it.
 pub(crate) async fn run_forwarded(
     run: ForwardedRun,
@@ -188,12 +192,17 @@ pub(crate) async fn run_forwarded(
         ),
         None => WorkspaceGuard::new(run.workspace_root.clone(), run.allow_outside),
     };
+    // The broker task that spawned the nested harness lends its bug sink; an unknown caller
+    // gets none rather than another task's ticket.
+    let bug_sink = parent.as_ref().and_then(|b| b.bug_sink.clone());
     let prepared = guard.and_then(|guard| {
         prepare_run_with_allowed(&guard, &run.spec, run.depth, None, run.allowed_tools)
     });
     let result = match prepared {
         Ok(mut prepared) => {
             prepared.parent_task = None;
+            prepared.bug_sink = bug_sink
+                .map(|sink| crate::tools::bug_report::with_role(sink, &prepared.selection.role));
             if let Some(context) = parent.and_then(|b| b.context) {
                 prepared.context = Some(context);
             }
@@ -411,6 +420,7 @@ pub(super) async fn execute_admitted(
         };
         next.parent_task = prepared.parent_task;
         next.context = prepared.context.clone();
+        next.bug_sink = prepared.bug_sink.clone();
         // Never bias a quota-failover retry back onto the parent/exhausted account.
         next.parent_account = None;
         next.account_policy = crate::accounts::ParentAccountPolicy::Spread;
@@ -546,6 +556,8 @@ async fn execute_admitted_once(
                     .await;
                 bail!("session is bound to account `{bound}`, not the requested account");
             }
+            // The parked session still holds the sink of the run that parked it.
+            p.session.set_bug_sink(prepared.bug_sink.clone());
             if p.session.unpark() {
                 Some(p)
             } else {
@@ -592,17 +604,20 @@ async fn execute_admitted_once(
                     prepared.tg_reply.clone(),
                     crate::tools::knowledge::with_knowledge_sink(
                         None,
-                        crate::tools::inbox::with_inbox(
-                            Some(Arc::clone(job_inbox)),
-                            Box::pin(AcpSession::connect_remote_target(
-                                &target,
-                                prepared.remote_backend_override,
-                                &prepared.config,
-                                prepared.sub_guard.clone(),
-                                sub_events_tx.clone(),
-                                false,
-                                prepared.next_depth,
-                            )),
+                        crate::tools::bug_report::with_bug_sink(
+                            prepared.bug_sink.clone(),
+                            crate::tools::inbox::with_inbox(
+                                Some(Arc::clone(job_inbox)),
+                                Box::pin(AcpSession::connect_remote_target(
+                                    &target,
+                                    prepared.remote_backend_override,
+                                    &prepared.config,
+                                    prepared.sub_guard.clone(),
+                                    sub_events_tx.clone(),
+                                    false,
+                                    prepared.next_depth,
+                                )) as SessionOpen<'_>,
+                            ),
                         ),
                     ),
                 )
@@ -661,20 +676,24 @@ async fn execute_admitted_once(
                         prepared.tg_reply.clone(),
                         crate::tools::knowledge::with_knowledge_sink(
                             None,
-                            crate::tools::inbox::with_inbox(
-                                Some(Arc::clone(job_inbox)),
-                                subagent_broker::with_escalation_context(
-                                    prepared.context.clone(),
-                                    crate::skills::with_skill_index(
-                                        prepared.skills.clone(),
-                                        Box::pin(AcpSession::connect_pooled(
-                                            &prepared.config,
-                                            prepared.sub_guard.clone(),
-                                            sub_events_tx,
-                                            &extra_env,
-                                            prepared.advisor.clone(),
-                                            prepared.primer.as_ref(),
-                                        )),
+                            crate::tools::bug_report::with_bug_sink(
+                                prepared.bug_sink.clone(),
+                                crate::tools::inbox::with_inbox(
+                                    Some(Arc::clone(job_inbox)),
+                                    subagent_broker::with_escalation_context(
+                                        prepared.context.clone(),
+                                        crate::skills::with_skill_index(
+                                            prepared.skills.clone(),
+                                            Box::pin(AcpSession::connect_pooled(
+                                                &prepared.config,
+                                                prepared.sub_guard.clone(),
+                                                sub_events_tx,
+                                                &extra_env,
+                                                prepared.advisor.clone(),
+                                                prepared.primer.as_ref(),
+                                            ))
+                                                as SessionOpen<'_>,
+                                        ),
                                     ),
                                 ),
                             ),
@@ -755,6 +774,7 @@ async fn execute_admitted_once(
             local(note);
         });
     }
+    binding.bug_sink = prepared.bug_sink.clone();
     session.set_escalation(binding.clone());
     subagent_broker::broker().bind_task(task_id, binding.clone());
     let _task_grants = TaskGrants {

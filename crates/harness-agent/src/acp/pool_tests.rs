@@ -442,3 +442,35 @@ async fn tg_reply_session_exposes_tool_only_when_sink_is_scoped() {
     assert!(echoed_some.contains(TELEGRAM_REPLY_TOOL), "{echoed_some}");
     sess_some.shutdown().await;
 }
+
+#[tokio::test]
+async fn bug_report_session_exposes_tool_only_when_sink_is_scoped() {
+    use crate::tools::bug_report::{RecordingBugSink, with_bug_sink};
+    use crate::tools::{BUG_REPORT_TOOL, BugSink, Toolset};
+
+    let fx = Fixture::new("plain");
+    let config = HarnessConfig {
+        backend: BackendPreset::Custom,
+        custom_cmd: Some(fx.cmd.clone()),
+        cwd: fx.dir.path().to_path_buf(),
+        permission: PermissionMode::Plan,
+        allowed_tools: Some(Toolset::Cli.harness_tools()),
+        persist_history: false,
+        ..HarnessConfig::default()
+    };
+    let sink: Arc<dyn BugSink> = Arc::new(RecordingBugSink::default());
+    for sink in [None, Some(sink)] {
+        let expected = sink.is_some();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut session = with_bug_sink(
+            sink,
+            AcpSession::connect_local(&config, fx.guard(), tx, false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.has_bug_report(), expected);
+        let echoed = echo(&session, &mut rx).await;
+        assert_eq!(echoed.contains(BUG_REPORT_TOOL), expected, "{echoed}");
+        session.shutdown().await;
+    }
+}

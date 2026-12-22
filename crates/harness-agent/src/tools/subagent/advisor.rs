@@ -205,15 +205,18 @@ pub(super) async fn open_advisor_session(
             None,
             crate::tools::knowledge::with_knowledge_sink(
                 None,
-                Box::pin(AcpSession::connect_remote_target(
-                    &advisor_target,
-                    backend_override,
-                    &adv_cfg,
-                    sub_guard,
-                    ev_tx,
-                    false,
-                    current_depth + 1,
-                )),
+                crate::tools::bug_report::with_bug_sink(
+                    None,
+                    Box::pin(AcpSession::connect_remote_target(
+                        &advisor_target,
+                        backend_override,
+                        &adv_cfg,
+                        sub_guard,
+                        ev_tx,
+                        false,
+                        current_depth + 1,
+                    )),
+                ),
             ),
         )
         .await
@@ -229,9 +232,12 @@ pub(super) async fn open_advisor_session(
             None,
             crate::tools::knowledge::with_knowledge_sink(
                 None,
-                Box::pin(AcpSession::connect_local_with_env(
-                    &adv_cfg, sub_guard, ev_tx, false, &extra_env,
-                )),
+                crate::tools::bug_report::with_bug_sink(
+                    None,
+                    Box::pin(AcpSession::connect_local_with_env(
+                        &adv_cfg, sub_guard, ev_tx, false, &extra_env,
+                    )),
+                ),
             ),
         )
         .await

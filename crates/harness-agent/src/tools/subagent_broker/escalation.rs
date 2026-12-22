@@ -283,6 +283,8 @@ pub struct EscalationBinding {
     /// Set only when the parent can actually answer, i.e. it is not blocked on this run.
     pub parent: Option<ParentDecider>,
     pub context: Option<EscalationContext>,
+    /// Bug sink of a subagent task, lent to runs forwarded by its nested harness.
+    pub bug_sink: Option<Arc<dyn crate::tools::BugSink>>,
     pub(super) ledger: Arc<Mutex<EscalationLedger>>,
 }
 
@@ -300,6 +302,7 @@ impl EscalationBinding {
             parent_guard: None,
             parent: None,
             context,
+            bug_sink: None,
             ledger,
         }
     }
@@ -320,6 +323,7 @@ impl EscalationBinding {
             parent_guard: Some(parent_guard),
             parent,
             context,
+            bug_sink: None,
             ledger: Arc::default(),
         }
     }

@@ -448,7 +448,10 @@ async fn attempt(
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let connect = crate::tools::tg_reply::with_tg_reply(
         None,
-        AcpSession::connect_local_with_env(&config, guard.clone(), events_tx, false, &env),
+        crate::tools::bug_report::with_bug_sink(
+            None,
+            AcpSession::connect_local_with_env(&config, guard.clone(), events_tx, false, &env),
+        ),
     );
     let connected = match deadline {
         Some(at) => tokio::time::timeout_at(at, connect)

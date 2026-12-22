@@ -1263,6 +1263,92 @@ for line in sys.stdin:
     assert!(!out.contains(TELEGRAM_REPLY_TOOL), "{out}");
 }
 
+#[tokio::test]
+async fn bug_sink_reaches_subagents_from_the_handler_and_in_spawned_runs() {
+    use crate::tools::bug_report::{RecordingBugSink, with_bug_sink};
+    use crate::tools::{BUG_REPORT_TOOL, BugSink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("echo_prompt.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
+    if rid is None:
+        continue
+    def ok(result):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}) + "\n")
+        sys.stdout.flush()
+    if method == "initialize":
+        ok({"protocolVersion": 1})
+    elif method == "session/new":
+        ok({"sessionId": "child-tg-check"})
+    elif method == "session/prompt":
+        prompt_text = params["prompt"][0]["text"]
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "child-tg-check",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CHILD_OK:" + prompt_text}},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        ok({"stopReason": "end_turn"})
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "nope"}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    let sink: Arc<dyn BugSink> = Arc::new(RecordingBugSink::default());
+    let cmd = format!("python3 -I {}", script.display());
+    let args = SubagentArgs {
+        cmd: Some(cmd.clone()),
+        prompt: "do work".to_string(),
+        ..Default::default()
+    };
+
+    // Task-locals do not cross spawn: the prepared run carries the sink itself.
+    let mut prepared = with_bug_sink(Some(Arc::clone(&sink)), async {
+        prepare_run(&guard, &args, 0, None).unwrap()
+    })
+    .await;
+    assert!(prepared.bug_sink.is_some());
+    prepared.forward = None;
+    let out = tokio::spawn(execute_prepared_run(prepared, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.contains(BUG_REPORT_TOOL), "{out}");
+
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let handler = crate::acp::callbacks::CallbackHandler::new(
+        guard.clone(),
+        Arc::new(RwLock::new(PermissionMode::AutoAll)),
+        Arc::new(RwLock::new(crate::acp::types::SessionModels::default())),
+        false,
+        ev_tx,
+        false,
+        Arc::new(Mutex::new(String::new())),
+        None,
+        0,
+    )
+    .with_bug_report(Some(sink));
+    let res = Box::pin(handler.handle_harness_tool_call(&serde_json::json!({
+        "name": "subagent",
+        "arguments": { "cmd": cmd, "prompt": "child task" }
+    })))
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false, "{res}");
+    let out = res["output"].as_str().unwrap();
+    assert!(out.contains(BUG_REPORT_TOOL), "{out}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn tg_reply_stripped_across_subagent_broker_forwarded_runs() {

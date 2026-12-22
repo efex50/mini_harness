@@ -1579,6 +1579,7 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         podman_limits: Default::default(),
         origin: None,
         knowledge_enabled: false,
+        bug_report_enabled: false,
         allow_outside_workspace: false,
         confined: false,
     };
@@ -1609,6 +1610,7 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         podman_limits: Default::default(),
         origin: None,
         knowledge_enabled: false,
+        bug_report_enabled: false,
         allow_outside_workspace: false,
         confined: false,
     };
@@ -3669,6 +3671,7 @@ fn advertised_tools_from_enforces_compiled_surface_for_lite_and_full() {
         "browser",
         "telegram_reply",
         "knowledge",
+        "bug_report",
         "inbox",
     ];
     let ask_all: Vec<_> = agent
@@ -4440,6 +4443,7 @@ async fn execute_fleet_task_retries_on_in_band_quota_and_succeeds_on_next_accoun
         podman_limits: Default::default(),
         origin: None,
         knowledge_enabled: false,
+        bug_report_enabled: false,
         allow_outside_workspace: false,
         confined: false,
     };
@@ -4667,6 +4671,7 @@ async fn execute_fleet_task_failover_closes_old_conn_and_retries_transient_busy(
         podman_limits: Default::default(),
         origin: None,
         knowledge_enabled: false,
+        bug_report_enabled: false,
         allow_outside_workspace: false,
         confined: false,
     };
