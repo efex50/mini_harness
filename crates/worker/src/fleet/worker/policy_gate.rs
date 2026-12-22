@@ -243,9 +243,11 @@ impl WorkerRuntime {
         }
     }
 
-    /// Resolves `params.path`, applies the policy and rewrites it to the canonical path.
+    /// Resolves `params.path` against `guard`, applies the policy and rewrites it to the
+    /// canonical path.
     fn gate_path(
         &self,
+        guard: &WorkspaceGuard,
         host: &PolicyHost,
         policy: &WorkerPolicy,
         params: &mut Value,
@@ -258,13 +260,13 @@ impl WorkerRuntime {
             .unwrap_or(".")
             .to_string();
         let resolved = if accesses.contains(&PathAccess::Write) {
-            let full = self.guard.root().join(&raw);
+            let full = guard.root().join(&raw);
             if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(invalid("target is a symlink"));
             }
-            self.guard.resolve_for_write(&raw)
+            guard.resolve_for_write(&raw)
         } else {
-            self.guard.resolve_existing(&raw)
+            guard.resolve_existing(&raw)
         }
         .map_err(|e| (ERR_INVALID_PARAMS, format!("{e:#}")))?;
         let allowed = !host.is_protected(&resolved)
@@ -311,13 +313,14 @@ impl WorkerRuntime {
         match worker_rule_for(name.as_str()) {
             Some(WorkerRule::ReadPath) => {
                 str_param(args, "path")?;
-                self.gate_path(host, policy, args, &[PathAccess::Read])?;
+                self.gate_path(&self.guard, host, policy, args, &[PathAccess::Read])?;
                 self.use_lease(policy, CAP_FILES_READ, reference.as_ref())?;
             }
             Some(WorkerRule::EditPath) => {
                 str_param(args, "path")?;
                 // The edit result echoes file content, so read access is needed too.
-                self.gate_path(host, policy, args, &[PathAccess::Read, PathAccess::Write])?;
+                let accesses = [PathAccess::Read, PathAccess::Write];
+                self.gate_path(&self.guard, host, policy, args, &accesses)?;
                 self.use_lease(policy, CAP_FILES_WRITE, reference.as_ref())?;
             }
             Some(WorkerRule::Shell) => {
@@ -496,7 +499,17 @@ impl WorkerRuntime {
                 if req.params.is_null() {
                     req.params = json!({});
                 }
-                self.gate_path(&host, &policy, &mut req.params, &[access])?;
+                // Only `files/write` has a `subdir`: resolve `path` with the guard its handler
+                // uses, so the checked path is the written one.
+                let subdir = match req.params.get("subdir") {
+                    Some(v) if method == "files/write" && !v.is_null() => Some(
+                        v.as_str()
+                            .ok_or_else(|| invalid("`subdir` must be a string"))?,
+                    ),
+                    _ => None,
+                };
+                let guard = files::files_write_guard(&self.guard, subdir)?;
+                self.gate_path(&guard, &host, &policy, &mut req.params, &[access])?;
                 self.use_lease(&policy, capability, reference.as_ref())?;
                 Ok(())
             }

@@ -3536,6 +3536,68 @@ async fn policy_denies_free_access_and_gates_paths_with_leases() {
 }
 
 #[tokio::test]
+async fn policy_gates_files_write_below_its_subdir() {
+    let (_work, _state, cfg, root) = policy_config(BASE_POLICY);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    peer.request("worker/lease_grant", test_lease("w1", "t1", "files.write"))
+        .await
+        .unwrap();
+    let write = |subdir: &str, path: &str| {
+        json!({
+            "upload_id": "u1",
+            "path": path,
+            "offset": 0,
+            "b64": "aGk=",
+            "final_chunk": true,
+            "mkdir": true,
+            // sha256("hi")
+            "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+            "subdir": subdir,
+        })
+    };
+
+    // Allowed: the path is relative to the subdir.
+    let result = peer
+        .request("files/write", write("pub", "in/f.txt"))
+        .await
+        .unwrap();
+    assert_eq!(result["path"], "in/f.txt");
+    assert_eq!(
+        std::fs::read_to_string(root.join("pub/in/f.txt")).unwrap(),
+        "hi"
+    );
+    assert!(!root.join("in").exists());
+
+    // [paths] applies to the final path: deny rules and the write list.
+    let err = rpc_err(&peer, "files/write", write("pub", "new/secret.txt")).await;
+    assert!(err.contains("not allowed by [paths]"), "{err}");
+    assert!(!root.join("pub/new").exists());
+    std::fs::create_dir(root.join("private")).unwrap();
+    let err = rpc_err(&peer, "files/write", write("private", "f.txt")).await;
+    assert!(err.contains("not allowed by [paths]"), "{err}");
+    assert!(!root.join("private/f.txt").exists());
+
+    // Neither the subdir nor the path below it can leave.
+    for subdir in ["..", "pub/..", "missing", root.to_str().unwrap()] {
+        let err = rpc_err(&peer, "files/write", write(subdir, "f.txt")).await;
+        assert!(err.contains("invalid subdir"), "{subdir}: {err}");
+    }
+    let err = rpc_err(&peer, "files/write", write("pub", "../escape.txt")).await;
+    assert!(err.contains("escapes workspace root"), "{err}");
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+        let err = rpc_err(&peer, "files/write", write("link", "f.txt")).await;
+        assert!(err.contains("invalid subdir"), "{err}");
+        assert!(!outside.path().join("f.txt").exists());
+    }
+    assert!(!root.join("f.txt").exists());
+    assert!(!root.join("escape.txt").exists());
+    task.abort();
+}
+
+#[tokio::test]
 async fn named_actions_leases_revocation_and_disconnect() {
     let policy = BASE_POLICY.replace(
         "serial = 1",
