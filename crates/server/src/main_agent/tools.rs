@@ -3573,6 +3573,10 @@ mod tests {
         }
         assert_eq!(required_approval("tg_send", &json!({})), None);
         assert_eq!(
+            required_approval("tg_send", &json!({ "chat_id": 999 })),
+            Some(AdminLevel::Admin)
+        );
+        assert_eq!(
             required_approval("main_memory", &json!({ "action": "write" })),
             None
         );

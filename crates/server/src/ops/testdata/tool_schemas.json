@@ -135,7 +135,7 @@
       "name": "inbox"
     },
     {
-      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending.",
+      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending. A recipient that is not registered in `tg-send` needs human approval.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -373,7 +373,7 @@
       "name": "inbox"
     },
     {
-      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending.",
+      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending. A recipient that is not registered in `tg-send` needs human approval.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1170,7 +1170,7 @@
       "name": "diagnostics"
     },
     {
-      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending.",
+      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending. A recipient that is not registered in `tg-send` needs human approval.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

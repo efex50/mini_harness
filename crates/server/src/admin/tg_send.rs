@@ -44,7 +44,7 @@ pub fn tg_send_tool_schema() -> Value {
         .get_or_init(|| {
             json!({
                 "name": TG_SEND_TOOL_NAME,
-                "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending.",
+                "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending. A recipient that is not registered in `tg-send` needs human approval.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -304,6 +304,63 @@ pub(crate) fn validate_telegram_send_document_args(args: &Value) -> anyhow::Resu
         Some(_) => bail!("`chat_id` must be an integer"),
     }
     Ok(())
+}
+
+/// Address book of the `tg-send` CLI, resolved the way the CLI does.
+fn tg_send_config_path() -> Option<PathBuf> {
+    let var = |key| std::env::var_os(key).filter(|v| !v.is_empty());
+    if let Some(path) = var("TG_SEND_CONFIG") {
+        return Some(path.into());
+    }
+    let data = match var("XDG_DATA_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(var("HOME")?).join(".local/share"),
+    };
+    Some(data.join("tg-send/config.json"))
+}
+
+/// True when a call can only reach recipients a human registered in `tg-send`.
+pub(crate) fn recipients_are_registered(args: &Value) -> bool {
+    let load = || {
+        // Tests must not depend on the developer's own address book.
+        if cfg!(test) {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(tg_send_config_path()?).ok()?).ok()
+    };
+    recipients_registered_in(args, load)
+}
+
+fn recipients_registered_in(args: &Value, load: impl FnOnce() -> Option<Value>) -> bool {
+    let present = |key: &str| args.get(key).filter(|v| !v.is_null());
+    let targets: Vec<String> = match (present("chat_id"), present("to")) {
+        // No recipient: the CLI uses its configured default user.
+        (None, None) => return true,
+        (Some(id), None) => vec![id.to_string()],
+        (None, Some(Value::String(to))) => to
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        _ => return false,
+    };
+    let Some(config) = load() else {
+        return false;
+    };
+    let Some(users) = config.get("users").and_then(Value::as_object) else {
+        return false;
+    };
+    let is_registered_id = |id: &str| {
+        users.values().any(|user| match user.get("chat_id") {
+            Some(Value::String(s)) => s == id,
+            Some(Value::Number(n)) => n.to_string() == id,
+            _ => false,
+        })
+    };
+    !targets.is_empty()
+        && targets
+            .iter()
+            .all(|t| t.to_lowercase() == "all" || users.contains_key(t) || is_registered_id(t))
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -2112,6 +2169,41 @@ printf '%s' "$stage_root"
             "{argv}"
         );
         hub.shutdown().await;
+    }
+
+    #[test]
+    fn only_registered_recipients_skip_approval() {
+        let book = json!({ "users": {
+            "ayse": { "chat_id": "1001" },
+            "grup": { "chat_id": -1002 },
+        }});
+        let ok = |args: Value| recipients_registered_in(&args, || Some(book.clone()));
+        for args in [
+            json!({ "message": "m" }),
+            json!({ "to": null, "chat_id": null }),
+            json!({ "to": "ayse" }),
+            json!({ "to": " ayse , grup" }),
+            json!({ "to": "ALL" }),
+            json!({ "to": "1001" }),
+            json!({ "chat_id": 1001 }),
+            json!({ "chat_id": -1002 }),
+        ] {
+            assert!(ok(args.clone()), "{args}");
+        }
+        for args in [
+            json!({ "to": "mallory" }),
+            json!({ "to": "@ayse" }),
+            json!({ "to": "ayse,999" }),
+            json!({ "to": "," }),
+            json!({ "to": 1001 }),
+            json!({ "chat_id": 999 }),
+            json!({ "to": "ayse", "chat_id": 1001 }),
+        ] {
+            assert!(!ok(args.clone()), "{args}");
+        }
+        // Without a readable address book only the default recipient is trusted.
+        assert!(!recipients_registered_in(&json!({ "to": "ayse" }), || None));
+        assert!(recipients_registered_in(&json!({}), || None));
     }
 
     #[tokio::test]

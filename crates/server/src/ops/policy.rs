@@ -211,10 +211,12 @@ pub(crate) fn telegram_approval(surface: ServerSurface, args: &Value) -> Option<
     }
 }
 
-pub(crate) fn tg_send_approval(surface: ServerSurface, _args: &Value) -> Option<AdminLevel> {
+pub(crate) fn tg_send_approval(surface: ServerSurface, args: &Value) -> Option<AdminLevel> {
     match surface {
-        ServerSurface::Main => None,
-        ServerSurface::AdminMcp | ServerSurface::TelegramAdmin => Some(AdminLevel::Admin),
+        ServerSurface::Main if tg_send_auto_safe(args) => None,
+        ServerSurface::Main | ServerSurface::AdminMcp | ServerSurface::TelegramAdmin => {
+            Some(AdminLevel::Admin)
+        }
     }
 }
 
@@ -222,6 +224,11 @@ pub(crate) fn tg_send_approval(surface: ServerSurface, _args: &Value) -> Option<
 
 pub(crate) fn always_auto_safe(_args: &Value) -> bool {
     true
+}
+
+/// Only recipients a human registered in the `tg-send` address book.
+pub(crate) fn tg_send_auto_safe(args: &Value) -> bool {
+    crate::admin::tg_send::recipients_are_registered(args)
 }
 
 pub(crate) fn never_auto_safe(_args: &Value) -> bool {

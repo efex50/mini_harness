@@ -946,6 +946,7 @@ fn main_approval_mode_parity_and_default_auto_all_coverage() {
         ),
         ("tg_send", json!({}), true, true, true),
         ("tg_send", json!({ "dry_run": true }), true, true, true),
+        ("tg_send", json!({ "chat_id": 999 }), false, true, true),
         (
             "telegram",
             json!({ "action": "set_commands" }),

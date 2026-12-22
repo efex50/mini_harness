@@ -6,6 +6,7 @@ use super::policy::{
     handoff_auto_safe, is_fleet_read_only, is_inbox_read_only, is_list_action,
     is_telegram_read_only, never_auto_safe, never_read_only, no_approval, project_approval,
     project_auto_safe, schedule_auto_safe, telegram_approval, telegram_auto_safe, tg_send_approval,
+    tg_send_auto_safe,
 };
 use super::registry::ServerOpDescriptor;
 use crate::admin::tools::{
@@ -339,7 +340,7 @@ server_ops! {
         is_main_orchestration: true,
         read_only: never_read_only,
         approval: tg_send_approval,
-        auto_safe: always_auto_safe,
+        auto_safe: tg_send_auto_safe,
     },
     {
         id: "server.telegram",
