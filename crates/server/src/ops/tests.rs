@@ -291,6 +291,32 @@ fn profile_names_parity() {
     }
 }
 
+/// Schemas as advertised today, keyed by surface, for the frozen fixture.
+fn schema_snapshot() -> Value {
+    let ask_opts = AdminMcpOptions {
+        with_ask_human: true,
+        ..AdminMcpOptions::default()
+    };
+    json!({
+        "main": main_tool_schemas(),
+        "admin": admin_tool_schemas_with_opts(AdminMcpOptions::default()),
+        "admin_ask_telegram": admin_mcp_schemas(false, ask_opts, true),
+    })
+}
+
+/// Rewrites the frozen fixture. Review the diff before committing it.
+#[test]
+#[ignore = "regenerates testdata/tool_schemas.json"]
+fn regenerate_tool_schema_fixture() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/ops/testdata/tool_schemas.json"
+    );
+    let mut text = serde_json::to_string_pretty(&schema_snapshot()).unwrap();
+    text.push('\n');
+    std::fs::write(path, text).unwrap();
+}
+
 #[test]
 fn schemas_json_parity() {
     let default_opts = AdminMcpOptions::default();
@@ -299,14 +325,24 @@ fn schemas_json_parity() {
         ..AdminMcpOptions::default()
     };
 
-    assert_eq!(
-        admin_tool_schemas_with_opts(default_opts),
-        crate::admin::tools::admin_tool_schemas()
-    );
-    assert_eq!(
-        admin_tool_schemas_with_opts(ask_opts),
-        crate::admin::tools::admin_tool_schemas_with_opts(ask_opts)
-    );
+    // Independent expectation: a checked-in fixture, not another path to the registry.
+    let frozen: Value = serde_json::from_str(include_str!("testdata/tool_schemas.json")).unwrap();
+    let actual = schema_snapshot();
+    for surface in ["main", "admin", "admin_ask_telegram"] {
+        let expected = frozen[surface]
+            .as_array()
+            .unwrap_or_else(|| panic!("fixture has no `{surface}` schemas; regenerate it"));
+        let got = actual[surface].as_array().unwrap();
+        let names = |list: &[Value]| list.iter().map(|s| s["name"].clone()).collect::<Vec<_>>();
+        assert_eq!(names(got), names(expected), "`{surface}` tool list changed");
+        for (got, expected) in got.iter().zip(expected) {
+            assert_eq!(
+                got, expected,
+                "`{surface}` schema changed for {}",
+                expected["name"]
+            );
+        }
+    }
 
     for opts in [default_opts, ask_opts] {
         assert_eq!(
@@ -320,19 +356,7 @@ fn schemas_json_parity() {
     }
 
     let actual_main = schema_map(main_tool_schemas());
-    let legacy_main = schema_map(crate::main_agent::tools::main_tool_schemas());
     assert_eq!(actual_main.len(), 20);
-    assert_eq!(actual_main.len(), legacy_main.len());
-    for (name, legacy_schema) in &legacy_main {
-        let actual_schema = actual_main
-            .get(name)
-            .unwrap_or_else(|| panic!("missing main schema `{name}`"));
-        assert_eq!(
-            serde_json::to_string(actual_schema).unwrap(),
-            serde_json::to_string(legacy_schema).unwrap(),
-            "byte-for-byte JSON mismatch for main tool `{name}`"
-        );
-    }
 
     let admin_map = schema_map(admin_tool_schemas_with_opts(ask_opts));
     assert_eq!(
