@@ -238,6 +238,8 @@ mod sessions;
 mod state;
 #[cfg(feature = "acp")]
 mod tg_relay;
+#[cfg(all(feature = "acp", target_os = "linux"))]
+mod user_memory;
 
 pub use connection::run_worker;
 pub use managed::{

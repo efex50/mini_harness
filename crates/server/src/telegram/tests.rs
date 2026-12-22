@@ -110,6 +110,7 @@ fn make_message(chat_id: i64, chat_kind: &str, from: Option<User>, text: &str) -
         date: Some(1_700_000_000),
         text: Some(text.to_string()),
         caption: None,
+        media_group_id: None,
         entities: Vec::new(),
         caption_entities: Vec::new(),
         forum_topic_created: None,
@@ -1020,6 +1021,16 @@ async fn read_bot_request(stream: &mut TcpStream) -> Option<(String, Value)> {
     }
 }
 
+fn mock_file_content(file_id: &str) -> String {
+    if file_id.starts_with("dl-pdf") {
+        format!("%PDF-1.4 {file_id}")
+    } else if file_id.starts_with("dl-big") {
+        format!("{file_id} {}", "x".repeat(20_000))
+    } else {
+        format!("content of {file_id}")
+    }
+}
+
 /// Localhost Bot API stand-in: records every `(method, body)` and answers `{"ok":true,"result":true}`.
 async fn start_recording_mock() -> (String, RecordedCalls) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1037,9 +1048,28 @@ async fn start_recording_mock() -> (String, RecordedCalls) {
                     "message_id": 1,
                     "chat": { "id": chat_id, "type": if chat_id > 0 { "private" } else { "supergroup" } }
                 })
+            } else if method == "getFile" {
+                let id = body.get("file_id").and_then(Value::as_str).unwrap_or("");
+                json!({ "file_id": id, "file_unique_id": id, "file_path": format!("files/{id}") })
             } else {
                 json!(true)
             };
+            // File downloads: test file ids start with `dl-`; `dl-fail` ones are missing.
+            if method.starts_with("dl-") {
+                let (status, content) = if method.starts_with("dl-fail") {
+                    ("404 Not Found", String::new())
+                } else {
+                    ("200 OK", mock_file_content(&method))
+                };
+                recorded.lock().unwrap().push((method, body));
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}",
+                    content.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                continue;
+            }
             recorded.lock().unwrap().push((method, body));
             let payload = json!({ "ok": true, "result": reply_result }).to_string();
             let response = format!(
@@ -2294,7 +2324,7 @@ async fn bugs_command_acl_dispatch_and_autofix_handoff_impl() {
         )
         .unwrap();
 
-    // 1. Dynamic Operator in DM can run `/bugs list` and `/bugs show`, but `/bugs fix` is silently denied.
+    // 1. A dynamic Operator is a personal user: no bug command reaches the shared store.
     let before = calls.lock().unwrap().len();
     for (idx, text) in ["/bugs list".to_string(), format!("/bugs show {bug_id}")]
         .into_iter()
@@ -2313,14 +2343,7 @@ async fn bugs_command_acl_dispatch_and_autofix_handoff_impl() {
         hub.process_inbound_update(upd).await;
     }
     let after_op_reads = calls.lock().unwrap().len();
-    assert!(after_op_reads >= before + 2);
-    assert!(calls.lock().unwrap()[before..].iter().any(|(m, b)| {
-        m == "sendMessage"
-            && b["chat_id"] == json!(7010)
-            && b["text"]
-                .as_str()
-                .is_some_and(|t| t.contains(&bug_id) && !t.contains("mht_secret"))
-    }));
+    assert_eq!(after_op_reads, before);
 
     let fix_as_op: Update = serde_json::from_value(json!({
         "update_id": 205,
@@ -4550,4 +4573,945 @@ async fn telegram_interrupt_from_notify_chat_is_denied() {
 
     main.agent().set_busy_for_test(false);
     hub.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// BUG-012: albums and documents sent together become one turn.
+// ---------------------------------------------------------------------------
+
+const ALBUM_GROUP: i64 = -100_500;
+
+struct AlbumFixture {
+    _dir: tempfile::TempDir,
+    calls: RecordedCalls,
+    main: Arc<MainAgentHub>,
+    hub: Arc<TelegramHub>,
+}
+
+/// Main-routed hub whose batches only flush on demand. A `busy` main queues every turn, so the
+/// queue item is exactly the prompt the agent would get.
+async fn album_fixture(busy: bool) -> AlbumFixture {
+    let (base, calls) = start_recording_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        },
+        MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+    main.agent().set_busy_for_test(busy);
+
+    let mut cfg = sample_config();
+    cfg.chats.push(TelegramChatRule {
+        id: ALBUM_GROUP,
+        thread_id: None,
+        role: ChatRole::Admin,
+        users: vec![1111, 2222],
+        events: vec![],
+        approvals: true,
+    });
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+    cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+    cfg.api_base = base;
+    cfg.data_dir = Some(dir.path().to_path_buf());
+    cfg.route = crate::telegram::config::TelegramRoute::Main;
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+    hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
+    hub.albums
+        .set_timing_for_test(Duration::from_secs(600), Duration::from_secs(600));
+    AlbumFixture {
+        _dir: dir,
+        calls,
+        main,
+        hub,
+    }
+}
+
+/// A message update from `user` in `chat` (`chat == user` is a private chat).
+fn album_update(id: i64, chat: i64, user: i64, extra: Value) -> Update {
+    let kind = if chat > 0 { "private" } else { "supergroup" };
+    let mut message = json!({
+        "message_id": id,
+        "chat": { "id": chat, "type": kind },
+        "from": { "id": user, "is_bot": false, "first_name": "U" },
+    });
+    message
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(json!({ "update_id": id, "message": message })).unwrap()
+}
+
+fn doc(file_id: &str, name: &str, group: Option<&str>, caption: Option<&str>) -> Value {
+    let mut extra = json!({
+        "document": { "file_id": file_id, "file_unique_id": file_id, "file_name": name },
+    });
+    if let Some(group) = group {
+        extra["media_group_id"] = json!(group);
+    }
+    if let Some(caption) = caption {
+        extra["caption"] = json!(caption);
+    }
+    extra
+}
+
+async fn album_send(fx: &AlbumFixture, id: i64, chat: i64, user: i64, extra: Value) {
+    fx.hub
+        .process_inbound_update(album_update(id, chat, user, extra))
+        .await;
+}
+
+fn album_flush(fx: &AlbumFixture) -> usize {
+    crate::telegram::album::flush_all_for_test(&fx.hub)
+}
+
+async fn album_wait_queue(
+    main: &MainAgentHub,
+    count: usize,
+) -> Vec<harness_core::inbox::InboxMessage> {
+    tokio::time::timeout(BUG005_TIMEOUT, async {
+        loop {
+            let items = main.queue_list();
+            if items.len() >= count {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the batch must be queued")
+}
+
+async fn album_done(fx: AlbumFixture) {
+    fx.main.agent().set_busy_for_test(false);
+    fx.hub.shutdown().await;
+}
+
+fn album_sent(calls: &RecordedCalls, needle: &str) -> usize {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, b)| {
+            m == "sendMessage" && b["text"].as_str().is_some_and(|t| t.contains(needle))
+        })
+        .count()
+}
+
+fn assert_contains_all(text: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(text.contains(needle), "missing `{needle}` in: {text}");
+    }
+}
+
+async fn album_of_three(fx: &AlbumFixture) {
+    for (id, file, name, caption) in [
+        (11, "dl-a", "a.txt", None),
+        (12, "dl-b", "b.txt", None),
+        (13, "dl-c", "c.txt", Some("how many files do you see?")),
+    ] {
+        album_send(fx, id, 1111, 1111, doc(file, name, Some("g1"), caption)).await;
+    }
+}
+
+const ALBUM_OF_THREE: &[&str] = &[
+    "how many files do you see?",
+    "3 files were sent together",
+    "a.txt",
+    "b.txt",
+    "c.txt",
+    "content of dl-a",
+    "content of dl-b",
+    "content of dl-c",
+];
+
+#[tokio::test]
+async fn album_with_caption_on_last_part_is_one_prompt() {
+    let fx = album_fixture(false).await;
+    album_of_three(&fx).await;
+    assert_eq!(album_flush(&fx), 1);
+    let prompts = tokio::time::timeout(BUG005_TIMEOUT, async {
+        loop {
+            let prompts: Vec<String> = fx
+                .main
+                .history(20)
+                .into_iter()
+                .filter_map(|e| match e {
+                    harness_agent::history::HistoryEntry::Turn { role, text, .. }
+                        if role == "user" =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !prompts.is_empty() {
+                return prompts;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the batch must start a turn");
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert_contains_all(&prompts[0], ALBUM_OF_THREE);
+    let _ = fx.main.cancel().await;
+    fx.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn album_while_busy_is_one_queue_item() {
+    let fx = album_fixture(true).await;
+    album_of_three(&fx).await;
+    assert_eq!(album_flush(&fx), 1);
+    let items = album_wait_queue(&fx.main, 1).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_contains_all(&items[0].text, ALBUM_OF_THREE);
+    album_done(fx).await;
+}
+
+#[tokio::test]
+async fn separate_documents_and_following_text_merge() {
+    let fx = album_fixture(true).await;
+    album_send(&fx, 21, 1111, 1111, doc("dl-a", "a.txt", None, None)).await;
+    album_send(&fx, 22, 1111, 1111, doc("dl-b", "b.txt", None, None)).await;
+    album_send(&fx, 23, 1111, 1111, json!({ "text": "compare them" })).await;
+    assert_eq!(album_flush(&fx), 1);
+    let items = album_wait_queue(&fx.main, 1).await;
+    assert_contains_all(
+        &items[0].text,
+        &["compare them", "content of dl-a", "content of dl-b"],
+    );
+    album_done(fx).await;
+}
+
+#[tokio::test]
+async fn command_runs_while_a_batch_is_pending() {
+    let fx = album_fixture(true).await;
+    album_send(&fx, 31, 1111, 1111, doc("dl-a", "a.txt", None, None)).await;
+    album_send(&fx, 32, 1111, 1111, json!({ "text": "/status" })).await;
+    assert_eq!(album_sent(&fx.calls, "Fleet Status"), 1);
+    assert!(fx.main.queue_list().is_empty());
+    assert_eq!(album_flush(&fx), 1);
+    let items = album_wait_queue(&fx.main, 1).await;
+    assert!(!items[0].text.contains("/status"), "{}", items[0].text);
+    assert_contains_all(&items[0].text, &["content of dl-a"]);
+    album_done(fx).await;
+}
+
+#[tokio::test]
+async fn albums_of_two_users_never_merge() {
+    let fx = album_fixture(true).await;
+    for (id, user, file) in [(41, 1111, "dl-alice"), (42, 2222, "dl-bob")] {
+        let extra = doc(file, "f.txt", None, Some("@mh_bot read"));
+        album_send(&fx, id, ALBUM_GROUP, user, extra).await;
+    }
+    assert_eq!(album_flush(&fx), 2);
+    let items = album_wait_queue(&fx.main, 2).await;
+    assert_eq!(items.len(), 2, "{items:?}");
+    for item in &items {
+        assert_ne!(
+            item.text.contains("content of dl-alice"),
+            item.text.contains("content of dl-bob"),
+            "{}",
+            item.text
+        );
+    }
+    album_done(fx).await;
+}
+
+#[tokio::test]
+async fn group_album_with_one_addressed_part_admits_siblings_in_either_order() {
+    for addressed_first in [true, false] {
+        let fx = album_fixture(true).await;
+        let mut parts = vec![
+            (51, doc("dl-a", "a.txt", Some("g2"), None)),
+            (
+                52,
+                doc("dl-b", "b.txt", Some("g2"), Some("@mh_bot summarize")),
+            ),
+        ];
+        if addressed_first {
+            parts.reverse();
+        }
+        for (id, extra) in parts {
+            album_send(&fx, id, ALBUM_GROUP, 1111, extra).await;
+        }
+        assert_eq!(album_flush(&fx), 1);
+        let items = album_wait_queue(&fx.main, 1).await;
+        assert_contains_all(
+            &items[0].text,
+            &["summarize", "content of dl-a", "content of dl-b"],
+        );
+        album_done(fx).await;
+    }
+}
+
+#[tokio::test]
+async fn unaddressed_group_album_is_dropped_silently() {
+    let fx = album_fixture(true).await;
+    for (id, file) in [(61, "dl-a"), (62, "dl-b")] {
+        let extra = doc(file, "f.txt", Some("g3"), None);
+        album_send(&fx, id, ALBUM_GROUP, 1111, extra).await;
+    }
+    assert_eq!(album_flush(&fx), 0);
+    assert!(fx.main.queue_list().is_empty());
+    assert!(
+        !fx.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "getFile" || m == "sendMessage")
+    );
+    assert_eq!(fx.hub.metrics_snapshot().updates_denied, 0);
+    album_done(fx).await;
+}
+
+#[test]
+fn ten_part_album_costs_one_rate_slot() {
+    let limiter = InboundRateLimiter::new(2, Duration::from_secs(60));
+    let now = Instant::now();
+    for part in 0..10 {
+        assert!(
+            limiter.check_and_record_album_at(1, "g", now),
+            "part {part}"
+        );
+    }
+    assert!(limiter.check_and_record_at(1, now), "second slot is free");
+    // The eleventh part needs a slot of its own.
+    assert!(!limiter.check_and_record_album_at(1, "g", now));
+    assert!(!limiter.check_and_record_at(1, now));
+}
+
+#[tokio::test]
+async fn failing_album_part_does_not_lose_the_others() {
+    let fx = album_fixture(true).await;
+    album_send(&fx, 71, 1111, 1111, doc("dl-a", "a.txt", Some("g4"), None)).await;
+    let broken = doc("dl-fail", "broken.txt", Some("g4"), None);
+    album_send(&fx, 72, 1111, 1111, broken).await;
+    assert_eq!(album_flush(&fx), 1);
+    let items = album_wait_queue(&fx.main, 1).await;
+    assert_contains_all(
+        &items[0].text,
+        &["content of dl-a", "broken.txt: could not be downloaded"],
+    );
+    assert_eq!(album_sent(&fx.calls, "Could not read the attachment"), 1);
+    album_done(fx).await;
+}
+
+#[tokio::test]
+async fn large_text_documents_are_referenced_by_path() {
+    let fx = album_fixture(true).await;
+    album_send(
+        &fx,
+        81,
+        1111,
+        1111,
+        doc("dl-big1", "one.txt", Some("g5"), None),
+    )
+    .await;
+    album_send(
+        &fx,
+        82,
+        1111,
+        1111,
+        doc("dl-big2", "two.txt", Some("g5"), None),
+    )
+    .await;
+    assert_eq!(album_flush(&fx), 1);
+    let items = album_wait_queue(&fx.main, 1).await;
+    let text = &items[0].text;
+    assert!(
+        text.len() <= harness_core::inbox::DEFAULT_MAX_ITEM_BYTES,
+        "{}",
+        text.len()
+    );
+    assert_contains_all(text, &["one.txt", "two.txt", "telegram_media"]);
+    album_done(fx).await;
+}
+
+#[tokio::test]
+async fn channel_token_in_one_part_is_refused() {
+    let fx = album_fixture(true).await;
+    let token = format!("{}secretvalue", crate::telegram::acl::CHANNEL_TOKEN_PREFIX);
+    album_send(&fx, 91, 1111, 1111, doc("dl-a", "a.txt", Some("g6"), None)).await;
+    let tainted = doc("dl-b", "b.txt", Some("g6"), Some(token.as_str()));
+    album_send(&fx, 92, 1111, 1111, tainted).await;
+    assert_eq!(album_sent(&fx.calls, "Channel tokens are only used"), 1);
+    assert_eq!(album_flush(&fx), 1);
+    let items = album_wait_queue(&fx.main, 1).await;
+    assert!(!items[0].text.contains("secretvalue"), "{}", items[0].text);
+    assert!(!items[0].text.contains("content of dl-b"));
+    album_done(fx).await;
+}
+
+#[tokio::test]
+async fn pending_batch_flushes_on_its_own_timer() {
+    let fx = album_fixture(true).await;
+    fx.hub
+        .albums
+        .set_timing_for_test(Duration::from_millis(20), Duration::from_millis(200));
+    let extra = doc("dl-a", "a.txt", None, Some("read it"));
+    album_send(&fx, 95, 1111, 1111, extra).await;
+    let items = album_wait_queue(&fx.main, 1).await;
+    assert_contains_all(&items[0].text, &["read it", "content of dl-a"]);
+    album_done(fx).await;
+}
+
+// ---------------------------------------------------------------------------
+// Personal workspaces: users below Admin reach only their own confined project.
+// ---------------------------------------------------------------------------
+
+mod personal {
+    use super::*;
+    use harness_core::fleet::proto::{
+        ERR_TARGET_EXISTS, FLEET_PROTO_VERSION, FileWriteParams, PROBE_SUBDIR, ProbeOutcome,
+        ProbeSubdirParams, ProbeSubdirResult, RunTaskParams, WorkerCaps, WorkerHello, b64_decode,
+        digest_hex,
+    };
+
+    use crate::fleet::store_util::now_unix;
+    use crate::projects::ProjectSpec;
+    use crate::telegram::acl::{ChatCap, UserRole, UserTarget};
+    use crate::telegram::auth::TgPrincipal;
+    use crate::telegram::targets::ChatTarget;
+
+    const VIEWER: i64 = 7001;
+    const OPERATOR: i64 = 7002;
+    const ADMIN: i64 = 1111;
+    const GROUP: i64 = -100_600;
+
+    #[derive(Default)]
+    struct Seen {
+        runs: Mutex<Vec<RunTaskParams>>,
+        writes: Mutex<Vec<FileWriteParams>>,
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        calls: RecordedCalls,
+        state: Arc<FleetState>,
+        main: Arc<MainAgentHub>,
+        hub: Arc<TelegramHub>,
+        seen: Arc<Seen>,
+    }
+
+    impl Fixture {
+        async fn send(&self, id: i64, chat: i64, user: i64, extra: Value) {
+            self.hub
+                .process_inbound_update(album_update(id, chat, user, extra))
+                .await;
+        }
+
+        async fn text(&self, id: i64, chat: i64, user: i64, text: &str) {
+            self.send(id, chat, user, json!({ "text": text })).await;
+        }
+
+        fn flush(&self) -> usize {
+            crate::telegram::album::flush_all_for_test(&self.hub)
+        }
+
+        fn sent(&self, needle: &str) -> usize {
+            album_sent(&self.calls, needle)
+        }
+
+        fn assert_main_untouched(&self) {
+            assert!(self.main.queue_list().is_empty());
+            assert!(self.main.history(20).is_empty());
+        }
+
+        async fn done(self) {
+            self.main.agent().set_busy_for_test(false);
+            self.hub.shutdown().await;
+        }
+    }
+
+    async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(BUG005_TIMEOUT, async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    /// A worker that records prompts and uploads and finishes every task at once.
+    async fn connect_worker(state: &Arc<FleetState>, seen: Arc<Seen>) {
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let (cr, cw) = tokio::io::split(client_io);
+        let hello = WorkerHello {
+            msg_type: "worker_hello".into(),
+            proto: FLEET_PROTO_VERSION,
+            token: None,
+            id: "w-p".into(),
+            nonce: "nonce-w-p".into(),
+            version: "0.1.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "host".into(),
+            cwd: "/srv/work".into(),
+            tags: vec![],
+            permission: "ask".into(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps {
+                prompt: true,
+                max_tasks: 4,
+                subdir: true,
+                tg_relay: true,
+                probe_subdir: true,
+                confined: true,
+                upload: true,
+                ..WorkerCaps::default()
+            },
+            auth_mode: None,
+            pubkey: None,
+            new_pubkey: None,
+            worker_name: None,
+        };
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let peer = "127.0.0.1:40002".parse().unwrap();
+            let _ = crate::fleet::server::handle_worker(sr, sw, peer, st, hello).await;
+        });
+        let mut br = tokio::io::BufReader::new(cr);
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut br, &mut line)
+            .await
+            .unwrap();
+        let (rpc, mut requests, notifications) = crate::rpc::RpcClient::spawn(br, cw);
+        tokio::spawn(async move {
+            let _notifications = notifications;
+            let mut published = std::collections::HashSet::new();
+            while let Some(req) = requests.recv().await {
+                if req.method == PROBE_SUBDIR {
+                    let p: ProbeSubdirParams = serde_json::from_value(req.params).unwrap();
+                    let result = ProbeSubdirResult {
+                        req_id: p.req_id,
+                        outcome: ProbeOutcome::Ok { is_dir: true },
+                    };
+                    let _ = req
+                        .responder
+                        .ok(serde_json::to_value(result).unwrap())
+                        .await;
+                } else if req.method == "files/write" {
+                    let p: FileWriteParams = serde_json::from_value(req.params).unwrap();
+                    if !published.insert((p.subdir.clone(), p.path.clone())) {
+                        let _ = req.responder.err(ERR_TARGET_EXISTS, "target exists").await;
+                        continue;
+                    }
+                    seen.writes.lock().unwrap().push(p);
+                    let _ = req.responder.ok(json!({})).await;
+                } else if req.method == "fleet/run_task" {
+                    let p: RunTaskParams = serde_json::from_value(req.params).unwrap();
+                    let task_id = p.task_id.clone();
+                    seen.runs.lock().unwrap().push(p);
+                    let _ = req.responder.ok(json!({})).await;
+                    let _ = rpc
+                        .notify(
+                            "fleet/task_done",
+                            json!({ "task_id": task_id, "stop_reason": "end_turn" }),
+                        )
+                        .await;
+                } else {
+                    let _ = req.responder.ok(json!({})).await;
+                }
+            }
+        });
+        wait_for("the worker", || state.worker("w-p").is_some()).await;
+    }
+
+    /// Main-routed hub with a busy Main Agent: anything that reaches it shows up in its queue.
+    async fn fixture(with_worker: bool) -> Fixture {
+        let (base, calls) = start_recording_mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let main = MainAgentHub::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("false".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                ..Default::default()
+            },
+            MainAgentOptions {
+                root: Some(dir.path().join("main_agent")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state.set_main_hub(Arc::clone(&main));
+        main.agent().set_busy_for_test(true);
+        let seen = Arc::new(Seen::default());
+        if with_worker {
+            connect_worker(&state, Arc::clone(&seen)).await;
+        }
+        let mut cfg = sample_config();
+        cfg.enabled = true;
+        cfg.mode = TelegramMode::Webhook;
+        cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+        cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+        cfg.api_base = base;
+        cfg.data_dir = Some(dir.path().to_path_buf());
+        cfg.route = crate::telegram::config::TelegramRoute::Main;
+        let hub =
+            TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+        hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
+        hub.albums
+            .set_timing_for_test(Duration::from_secs(600), Duration::from_secs(600));
+        for (id, role) in [(VIEWER, UserRole::Viewer), (OPERATOR, UserRole::Operator)] {
+            hub.acl
+                .allow_user(&hub.config(), &UserTarget::Id(id), role, ADMIN, now_unix())
+                .unwrap();
+        }
+        hub.acl
+            .register_chat(
+                &hub.config(),
+                GROUP,
+                "ops",
+                ChatCap::Operator,
+                ADMIN,
+                now_unix(),
+            )
+            .unwrap();
+        Fixture {
+            _dir: dir,
+            calls,
+            state,
+            main,
+            hub,
+            seen,
+        }
+    }
+
+    fn personal(user_id: i64) -> TgPrincipal {
+        TgPrincipal {
+            user_id,
+            user_name: "u".into(),
+            chat_id: user_id,
+            thread_id: None,
+            level: AdminLevel::Viewer,
+            toolset: harness_core::tools::Toolset::ReadOnly,
+            static_admin: false,
+        }
+    }
+
+    fn shared_project(fx: &Fixture, id: &str, subdir: &str) {
+        fx.state
+            .projects
+            .create(
+                ProjectSpec {
+                    id: id.into(),
+                    name: id.into(),
+                    worker_id: "w-p".into(),
+                    subdir: subdir.into(),
+                    ..ProjectSpec::default()
+                },
+                "test",
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn viewer_and_operator_reach_only_their_own_project() {
+        let fx = fixture(true).await;
+        fx.text(1, VIEWER, VIEWER, "viewer-dm").await;
+        wait_for("the viewer turn", || {
+            fx.seen.runs.lock().unwrap().len() == 1
+        })
+        .await;
+        fx.text(2, OPERATOR, OPERATOR, "operator-dm").await;
+        wait_for("the operator turn", || {
+            fx.seen.runs.lock().unwrap().len() == 2
+        })
+        .await;
+        fx.text(3, GROUP, VIEWER, "@mh_bot viewer-group").await;
+        wait_for("the group turn", || fx.seen.runs.lock().unwrap().len() == 3).await;
+
+        let runs = fx.seen.runs.lock().unwrap().clone();
+        for (run, (user, text)) in runs.iter().zip([
+            (VIEWER, "viewer-dm"),
+            (OPERATOR, "operator-dm"),
+            (VIEWER, "viewer-group"),
+        ]) {
+            assert!(run.confined);
+            assert_eq!(
+                run.subdir.as_deref(),
+                Some(format!("mini_harness/users/{user}").as_str())
+            );
+            assert_contains_all(&run.prompt, &[text, "INDEX.md", "memory/refs", "locked"]);
+            assert!(!run.prompt.contains("ALWAYS delegate"), "{}", run.prompt);
+        }
+        for user in [VIEWER, OPERATOR] {
+            let project = fx.state.projects.get(&format!("u{user}")).unwrap();
+            assert!(project.confined);
+            assert_eq!(project.manager.backend.as_deref(), Some("claude"));
+        }
+        fx.assert_main_untouched();
+        assert_eq!(fx.hub.targets.resolve(VIEWER, None), ChatTarget::Main);
+        assert_eq!(fx.hub.targets.resolve(GROUP, None), ChatTarget::Main);
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn viewer_files_land_in_artifacts_renamed_and_without_server_paths() {
+        let fx = fixture(true).await;
+        let name = "Öğrenci raporu.txt";
+        fx.send(1, VIEWER, VIEWER, doc("dl-a", name, Some("g"), None))
+            .await;
+        fx.send(2, VIEWER, VIEWER, doc("dl-b", name, Some("g"), None))
+            .await;
+        fx.send(
+            3,
+            VIEWER,
+            VIEWER,
+            doc("dl-pdf", "../../.bash\u{202e}rc", Some("g"), None),
+        )
+        .await;
+        assert_eq!(fx.flush(), 1);
+        wait_for("the upload turn", || {
+            fx.seen.runs.lock().unwrap().len() == 1
+        })
+        .await;
+
+        let writes = fx.seen.writes.lock().unwrap().clone();
+        let year = crate::telegram::user_workspace::year_of(now_unix());
+        let paths: Vec<&str> = writes.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                format!("artifacts/{year}/Öğrenci_raporu.txt"),
+                format!("artifacts/{year}/Öğrenci_raporu-2.txt"),
+                format!("artifacts/{year}/_.._.bashrc"),
+            ]
+        );
+        for write in &writes {
+            assert_eq!(write.subdir.as_deref(), Some("mini_harness/users/7001"));
+            assert!(write.final_chunk && write.mkdir && !write.overwrite);
+        }
+        assert_eq!(b64_decode(&writes[0].b64).unwrap(), b"content of dl-a");
+        let sha = digest_hex(&ring::digest::digest(
+            &ring::digest::SHA256,
+            b"content of dl-a",
+        ));
+        assert_eq!(writes[0].sha256.as_deref(), Some(sha.as_str()));
+
+        let prompt = fx.seen.runs.lock().unwrap()[0].prompt.clone();
+        assert_contains_all(&prompt, &["Öğrenci_raporu-2.txt", "15 bytes", "text/plain"]);
+        assert!(!prompt.contains("telegram_media"), "{prompt}");
+        fx.assert_main_untouched();
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn admin_reaches_main_and_shared_project_uploads_go_to_uploads() {
+        let fx = fixture(true).await;
+        fx.text(1, ADMIN, ADMIN, "for main").await;
+        wait_for("the main queue", || fx.main.queue_list().len() == 1).await;
+
+        shared_project(&fx, "shared", "shared");
+        fx.hub
+            .targets
+            .set(
+                ADMIN,
+                None,
+                ChatTarget::Project {
+                    project_id: "shared".into(),
+                },
+                ADMIN,
+            )
+            .unwrap();
+        fx.send(2, ADMIN, ADMIN, doc("dl-a", "a.txt", None, None))
+            .await;
+        assert_eq!(fx.flush(), 1);
+        wait_for("the project turn", || {
+            fx.seen.runs.lock().unwrap().len() == 1
+        })
+        .await;
+        let write = fx.seen.writes.lock().unwrap()[0].clone();
+        assert_eq!(write.path, "uploads/a.txt");
+        assert_eq!(write.subdir.as_deref(), Some("shared"));
+        let prompt = fx.seen.runs.lock().unwrap()[0].prompt.clone();
+        assert!(!prompt.contains("telegram_media"), "{prompt}");
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn personal_failure_never_falls_back_to_main_or_changes_targets() {
+        let fx = fixture(false).await;
+        let target = ChatTarget::Project {
+            project_id: "shared".into(),
+        };
+        fx.hub
+            .targets
+            .set(VIEWER, None, target.clone(), ADMIN)
+            .unwrap();
+        fx.text(1, VIEWER, VIEWER, "hello").await;
+        wait_for("the error", || fx.sent("Kişisel çalışma alanın") == 1).await;
+        fx.assert_main_untouched();
+        assert_eq!(fx.hub.targets.resolve(VIEWER, None), target);
+        assert!(fx.state.projects.get("u7001").is_none());
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn a_pre_existing_unconfined_user_project_is_refused() {
+        let fx = fixture(true).await;
+        shared_project(&fx, "u7001", "mini_harness/users/7001");
+        fx.text(1, VIEWER, VIEWER, "hello").await;
+        wait_for("the refusal", || fx.sent("Kişisel çalışma alanın") == 1).await;
+        assert!(fx.seen.runs.lock().unwrap().is_empty());
+        assert!(!fx.state.projects.get("u7001").unwrap().confined);
+        fx.assert_main_untouched();
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn a_personal_user_cannot_route_to_another_users_project() {
+        let fx = fixture(true).await;
+        fx.text(1, VIEWER, VIEWER, "mine").await;
+        wait_for("the first turn", || fx.seen.runs.lock().unwrap().len() == 1).await;
+        let msg: Message = serde_json::from_value(json!({
+            "message_id": 2,
+            "chat": { "id": OPERATOR, "type": "private" },
+            "from": { "id": OPERATOR, "is_bot": false, "first_name": "U" },
+            "text": "theirs"
+        }))
+        .unwrap();
+        crate::telegram::project_route::route(
+            &fx.hub,
+            personal(OPERATOR),
+            vec![msg],
+            "theirs".to_string(),
+            "u7001".to_string(),
+        )
+        .await;
+        assert_eq!(fx.seen.runs.lock().unwrap().len(), 1);
+        assert_eq!(fx.sent("sana ait değil"), 1);
+        fx.assert_main_untouched();
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn personal_commands_and_buttons_cannot_touch_anything_shared() {
+        let fx = fixture(true).await;
+        for (id, text) in [
+            (1, "/run w-p do it"),
+            (2, "/exec w-p ls"),
+            (3, "/tasks"),
+            (4, "/status"),
+        ] {
+            fx.text(id, OPERATOR, OPERATOR, text).await;
+        }
+        assert_eq!(fx.sent(""), 0);
+        let denied = fx.state.audit.recent(&AuditQuery {
+            action_prefix: Some("tg.denied".into()),
+            limit: 100,
+            ..Default::default()
+        });
+        assert!(denied.len() >= 4, "{denied:?}");
+        assert!(fx.hub.interactions.is_empty());
+
+        let nonce = InteractionStore::generate_nonce();
+        fx.hub.interactions.insert(PendingInteraction {
+            nonce: nonce.clone(),
+            kind: InteractionKind::MainCancel,
+            chat_id: OPERATOR,
+            message_id: 5,
+            allowed_users: vec![OPERATOR],
+            min_level: AdminLevel::Operator,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            base_html: "x".into(),
+        });
+        let callback: Update = serde_json::from_value(json!({
+            "update_id": 900,
+            "callback_query": {
+                "id": "c1",
+                "from": { "id": OPERATOR, "is_bot": false, "first_name": "U" },
+                "message": { "message_id": 5, "chat": { "id": OPERATOR, "type": "private" } },
+                "data": InteractionStore::callback_data(&nonce, 0)
+            }
+        }))
+        .unwrap();
+        fx.hub.process_inbound_update(callback).await;
+        assert_eq!(fx.hub.interactions.len(), 1, "the button must survive");
+
+        fx.text(6, OPERATOR, OPERATOR, "/cancel").await;
+        assert!(fx.main.status().busy);
+        assert_eq!(fx.sent("İptal edilecek bir görevin yok"), 1);
+        fx.assert_main_untouched();
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn a_message_for_a_busy_project_is_queued_and_runs_as_one_turn() {
+        let fx = fixture(true).await;
+        let guard = fx
+            .state
+            .project_gate
+            .acquire(
+                "u7001",
+                crate::project_gate::GateHolder::Telegram {
+                    chat_id: VIEWER,
+                    thread_id: None,
+                },
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        fx.text(1, VIEWER, VIEWER, "ilk-istek").await;
+        wait_for("the first queue notice", || fx.sent("sıraya alındı") == 1).await;
+        fx.text(2, VIEWER, VIEWER, "ikinci-istek").await;
+        wait_for("the second queue notice", || fx.sent("sıraya alındı") == 2).await;
+        assert!(fx.seen.runs.lock().unwrap().is_empty());
+        drop(guard);
+        wait_for("the merged turn", || {
+            !fx.seen.runs.lock().unwrap().is_empty()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let runs = fx.seen.runs.lock().unwrap().clone();
+        assert_eq!(runs.len(), 1);
+        assert_contains_all(&runs[0].prompt, &["ilk-istek", "ikinci-istek"]);
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_drops_the_pending_batch() {
+        let fx = fixture(false).await;
+        fx.main.agent().set_busy_for_test(false);
+        fx.send(1, ADMIN, ADMIN, doc("dl-a", "a.txt", None, None))
+            .await;
+        fx.text(2, ADMIN, ADMIN, "/cancel").await;
+        assert_eq!(fx.flush(), 0);
+        fx.assert_main_untouched();
+        fx.done().await;
+    }
+
+    #[test]
+    fn upload_names_keep_letters_and_extension_only() {
+        use crate::telegram::media::upload_file_name;
+        assert_eq!(upload_file_name("Çağrı İş.pdf"), "Çağrı_İş.pdf");
+        assert_eq!(upload_file_name("a/b\\c\n.md"), "a_b_c.md");
+        assert_eq!(upload_file_name("..."), "file");
+        assert_eq!(upload_file_name("\u{202e}x.zip"), "x.zip");
+        let long = upload_file_name(&format!("{}.docx", "ş".repeat(400)));
+        assert!(long.len() <= 105 && long.ends_with(".docx"), "{long}");
+    }
 }

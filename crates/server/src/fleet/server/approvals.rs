@@ -911,6 +911,9 @@ impl FleetState {
             return Err(deny(reason));
         }
         let project = project_id.as_deref().and_then(|id| self.projects.get(id));
+        if project.as_ref().is_some_and(|p| p.confined) {
+            return Err(deny("the project is confined to its own directory"));
+        }
         if project
             .as_ref()
             .is_some_and(|p| path.starts_with(root.join(&p.subdir)))

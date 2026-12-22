@@ -20,6 +20,7 @@ use crate::telegram::accounts;
 use crate::telegram::acl::CHANNEL_TOKEN_PREFIX;
 use crate::telegram::acl_cmd;
 use crate::telegram::agent_approvals::{parse_required_level, post_agent_approval_card};
+use crate::telegram::album;
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::bugs_cmd::{self, BugsCmdOutcome, BugsCommand};
 use crate::telegram::commands::{self, CommandKind, CommandSpec, TelegramCommand};
@@ -41,6 +42,7 @@ use crate::telegram::settings_cmd;
 use crate::telegram::targets::ChatTarget;
 use crate::telegram::types::{BotCommand, CallbackQuery, InlineKeyboardMarkup, Message, Update};
 use crate::telegram::update_cmd;
+use crate::telegram::user_workspace;
 use crate::telegram::yolo_cmd;
 
 const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
@@ -108,6 +110,9 @@ pub enum ParsedCommand {
         args: String,
     },
     Users,
+    UserToken {
+        args: String,
+    },
     Run {
         worker_id: String,
         task: String,
@@ -160,6 +165,7 @@ impl TelegramCommand for ParsedCommand {
             ParsedCommand::AllowUser { .. } => CommandKind::AllowUser,
             ParsedCommand::RevokeUser { .. } => CommandKind::RevokeUser,
             ParsedCommand::Users => CommandKind::Users,
+            ParsedCommand::UserToken { .. } => CommandKind::UserToken,
             ParsedCommand::Run { .. } => CommandKind::Run,
             ParsedCommand::Exec { .. } => CommandKind::Exec,
             ParsedCommand::Ask { .. } => CommandKind::Ask,
@@ -270,8 +276,6 @@ fn required_level(cmd: &ParsedCommand) -> AdminLevel {
         | ParsedCommand::Projects { .. } => AdminLevel::Viewer,
         ParsedCommand::Mode { args } if args.is_empty() => AdminLevel::Viewer,
         ParsedCommand::Ask { .. }
-        | ParsedCommand::Run { .. }
-        | ParsedCommand::Exec { .. }
         | ParsedCommand::Cancel
         | ParsedCommand::Steer { .. }
         | ParsedCommand::Interrupt { .. }
@@ -454,6 +458,9 @@ pub fn parse_message_command(
                 args: rest.to_string(),
             },
             Some(CommandKind::Users) => ParsedCommand::Users,
+            Some(CommandKind::UserToken) => ParsedCommand::UserToken {
+                args: rest.to_string(),
+            },
             Some(CommandKind::Run) => {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let worker_id = parts.next().unwrap_or("").trim().to_string();
@@ -475,9 +482,10 @@ pub fn parse_message_command(
                     }
                 }
             }
-            Some(CommandKind::Auth | CommandKind::Help | CommandKind::Start) | None => {
-                ParsedCommand::Ignore
-            }
+            Some(
+                CommandKind::Auth | CommandKind::Help | CommandKind::Start | CommandKind::Activate,
+            )
+            | None => ParsedCommand::Ignore,
         };
     }
 
@@ -516,6 +524,13 @@ pub async fn handle_authorized_update(
     }
 }
 
+/// Heap-allocates a command future. It is built in this frame, not in the caller's: inlined into
+/// `handle_message`, the command futures overflow 2 MiB task stacks in debug builds.
+#[inline(never)]
+fn boxed<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrincipal) {
     // A pending `/accounts add` login consumes the next plain-text message as its code, so
     // the code never reaches the agent. Runs after authorization and before command parsing.
@@ -524,9 +539,22 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
     }
     let bot_username = hub.bot_username();
     let bot_id = hub.bot_id();
-    let cmd = parse_message_command(&msg, bot_username.as_deref(), bot_id);
+    let mut cmd = parse_message_command(&msg, bot_username.as_deref(), bot_id);
+    // A group album sibling admitted by the gate carries no mention of its own.
+    if cmd == ParsedCommand::Ignore && msg.chat.id < 0 && album::album_key(&msg).is_some() {
+        let caption = msg.caption.as_deref().unwrap_or("").trim();
+        if !caption.starts_with('/') {
+            cmd = ParsedCommand::Ask {
+                prompt: caption.to_string(),
+            };
+        }
+    }
     let reply_to = Some(msg.message_id);
 
+    if user_workspace::is_personal(&principal) {
+        boxed(|| handle_personal(hub, msg, principal, cmd)).await;
+        return;
+    }
     if !command_allowed(&cmd, &principal) {
         hub.core.audit.denied(
             "tg.denied",
@@ -541,90 +569,49 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
     match cmd {
         ParsedCommand::Ignore => {}
         ParsedCommand::Accounts { args } => {
-            Box::pin(accounts::handle_accounts(
-                hub,
-                &principal,
-                msg.message_id,
-                &args,
-            ))
-            .await;
+            boxed(|| accounts::handle_accounts(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Role { args } => {
-            Box::pin(role_cmd::handle_role(
-                hub,
-                &principal,
-                msg.message_id,
-                &args,
-            ))
-            .await;
+            boxed(|| role_cmd::handle_role(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Settings { args } => {
-            Box::pin(settings_cmd::handle_settings(
-                hub,
-                &principal,
-                msg.message_id,
-                &args,
-            ))
-            .await;
+            boxed(|| settings_cmd::handle_settings(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Update { args } => {
-            Box::pin(update_cmd::handle_update(
-                hub,
-                &principal,
-                msg.message_id,
-                &args,
-            ))
-            .await;
+            boxed(|| update_cmd::handle_update(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Bugs { args } => {
-            Box::pin(handle_bugs_command(hub, &principal, msg.message_id, &args)).await;
+            boxed(|| handle_bugs_command(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Project { args } => {
-            // Boxed: command futures are large and would otherwise be inlined into
-            // `handle_message`, overflowing 2 MiB task/test stacks in debug builds.
-            Box::pin(project_cmd::handle_project(
-                hub,
-                &principal,
-                msg.message_id,
-                &args,
-            ))
-            .await;
+            boxed(|| project_cmd::handle_project(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Projects { args } => {
-            Box::pin(projects_cmd::handle_projects(
-                hub,
-                &principal,
-                msg.message_id,
-                &args,
-            ))
-            .await;
+            boxed(|| projects_cmd::handle_projects(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Yolo { args } => {
-            Box::pin(yolo_cmd::handle_yolo(
-                hub,
-                &principal,
-                msg.message_id,
-                &args,
-            ))
-            .await;
+            boxed(|| yolo_cmd::handle_yolo(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::ChannelToken { args } => {
-            acl_cmd::handle_channel_token(hub, &principal, msg.message_id, &args).await;
+            boxed(|| acl_cmd::handle_channel_token(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Chats => {
-            acl_cmd::handle_chats(hub, &principal, msg.message_id).await;
+            boxed(|| acl_cmd::handle_chats(hub, &principal, msg.message_id)).await;
         }
         ParsedCommand::RevokeChat { args } => {
-            acl_cmd::handle_revoke_chat(hub, &principal, msg.message_id, &args).await;
+            boxed(|| acl_cmd::handle_revoke_chat(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::AllowUser { args } => {
-            acl_cmd::handle_allow_user(hub, &principal, &msg, &args).await;
+            boxed(|| acl_cmd::handle_allow_user(hub, &principal, &msg, &args)).await;
         }
         ParsedCommand::RevokeUser { args } => {
-            acl_cmd::handle_revoke_user(hub, &principal, &msg, &args).await;
+            boxed(|| acl_cmd::handle_revoke_user(hub, &principal, &msg, &args)).await;
         }
         ParsedCommand::Users => {
-            acl_cmd::handle_users(hub, &principal, msg.message_id).await;
+            boxed(|| acl_cmd::handle_users(hub, &principal, msg.message_id)).await;
+        }
+        ParsedCommand::UserToken { args } => {
+            boxed(|| acl_cmd::handle_user_token(hub, &principal, msg.message_id, &args)).await;
         }
         ParsedCommand::Status => {
             let overview = hub.core.overview();
@@ -811,7 +798,7 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
             }
         }
         ParsedCommand::Approvals => {
-            handle_list_approvals(hub, &principal, reply_to).await;
+            boxed(|| handle_list_approvals(hub, &principal, reply_to)).await;
         }
         ParsedCommand::Token => {
             let _ = hub
@@ -830,6 +817,7 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                 .cancel((principal.chat_id, principal.thread_id))
                 .await;
             cancelled |= hub.cancel_project_task((principal.chat_id, principal.thread_id));
+            cancelled |= drop_pending(hub, &principal);
             if let Some(main) = routed_main(hub)
                 && main.status().busy
             {
@@ -848,16 +836,16 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                 .await;
         }
         ParsedCommand::Steer { text } => {
-            handle_steer(hub, &principal, &msg, reply_to, text).await;
+            boxed(|| handle_steer(hub, &principal, &msg, reply_to, text)).await;
         }
         ParsedCommand::Interrupt { text } => {
-            handle_interrupt(hub, &principal, &msg, reply_to, text).await;
+            boxed(|| handle_interrupt(hub, &principal, &msg, reply_to, text)).await;
         }
         ParsedCommand::Queue { args } => {
-            handle_queue(hub, &principal, reply_to, &args).await;
+            boxed(|| handle_queue(hub, &principal, reply_to, &args)).await;
         }
         ParsedCommand::Mode { args } => {
-            handle_mode(hub, &principal, reply_to, &args).await;
+            boxed(|| handle_mode(hub, &principal, reply_to, &args)).await;
         }
         ParsedCommand::Run { worker_id, task } => {
             if worker_id.is_empty() || task.is_empty() {
@@ -878,14 +866,16 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                 hub.safe_html(&worker_id),
                 hub.safe_html(&task),
             );
-            post_step_up_confirm(
-                hub,
-                &principal,
-                reply_to,
-                PendingAction::RunTask { worker_id, task },
-                summary,
-                html,
-            )
+            boxed(|| {
+                post_step_up_confirm(
+                    hub,
+                    &principal,
+                    reply_to,
+                    PendingAction::RunTask { worker_id, task },
+                    summary,
+                    html,
+                )
+            })
             .await;
         }
         ParsedCommand::Exec { worker_id, command } => {
@@ -907,56 +897,172 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                 hub.safe_html(&worker_id),
                 hub.safe_html(&command),
             );
-            post_step_up_confirm(
-                hub,
-                &principal,
-                reply_to,
-                PendingAction::ExecCmd { worker_id, command },
-                summary,
-                html,
-            )
+            boxed(|| {
+                post_step_up_confirm(
+                    hub,
+                    &principal,
+                    reply_to,
+                    PendingAction::ExecCmd { worker_id, command },
+                    summary,
+                    html,
+                )
+            })
             .await;
         }
-        ParsedCommand::Ask { prompt } => {
-            // A pasted channel token must not end up in an agent transcript.
-            if prompt.contains(CHANNEL_TOKEN_PREFIX) {
-                let _ = hub
-                    .send_html(
-                        principal.chat_id,
-                        principal.thread_id,
-                        reply_to,
-                        "Channel tokens are only used with <code>/auth</code> in a group."
-                            .to_string(),
-                        None,
-                    )
-                    .await;
+        ParsedCommand::Ask { prompt } => boxed(|| submit_ask(hub, principal, msg, prompt)).await,
+    }
+}
+
+async fn submit_ask(hub: &Arc<TelegramHub>, principal: TgPrincipal, msg: Message, prompt: String) {
+    // A pasted channel token must not end up in an agent transcript.
+    if prompt.contains(CHANNEL_TOKEN_PREFIX) {
+        let _ = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                Some(msg.message_id),
+                "Channel tokens are only used with <code>/auth</code> in a group.".to_string(),
+                None,
+            )
+            .await;
+        return;
+    }
+    album::submit(hub, principal, msg, prompt);
+}
+
+/// Drops the sender's pending album batch and queued project messages.
+fn drop_pending(hub: &Arc<TelegramHub>, principal: &TgPrincipal) -> bool {
+    let batch = hub
+        .albums
+        .drop_batch((principal.chat_id, principal.thread_id, principal.user_id));
+    let queued = project_route::drop_queued(hub, principal);
+    batch || queued
+}
+
+const PERSONAL_HELP: &str = "👋 Kişisel asistanın hazır. Mesaj yaz veya dosya gönder; kendi çalışma alanında işlenir.\n\
+/ask &lt;mesaj&gt; — soru sor (grupta)\n\
+/cancel — çalışan görevini veya bekleyen mesajlarını iptal et\n\
+/help — bu yardım";
+
+/// `/start` or `/help` addressed to this bot; both parse as [`ParsedCommand::Ignore`].
+fn is_help_command(msg: &Message, bot_username: Option<&str>) -> bool {
+    let Some(head) = msg
+        .text
+        .as_deref()
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|t| t.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let (name, target) = match head.split_once('@') {
+        Some((name, target)) => (name, Some(target)),
+        None => (head, None),
+    };
+    let mine = target.is_none_or(|t| bot_username.is_some_and(|b| t.eq_ignore_ascii_case(b)));
+    mine && (name.eq_ignore_ascii_case("help") || name.eq_ignore_ascii_case("start"))
+}
+
+/// The whole command surface of a user below Admin: nothing here can reach the Main Agent, the
+/// admin agent, the fleet or another user's project.
+async fn handle_personal(
+    hub: &Arc<TelegramHub>,
+    msg: Message,
+    principal: TgPrincipal,
+    cmd: ParsedCommand,
+) {
+    let reply_to = Some(msg.message_id);
+    let text = match cmd {
+        ParsedCommand::Ignore => {
+            if !is_help_command(&msg, hub.bot_username().as_deref()) {
                 return;
             }
-            let target = hub.targets.resolve(principal.chat_id, principal.thread_id);
-            let hub_clone = Arc::clone(hub);
-            tokio::spawn(async move {
-                match target {
-                    ChatTarget::Project { project_id } => {
-                        project_route::route(&hub_clone, principal, msg, prompt, project_id).await;
-                    }
-                    ChatTarget::Main => match routed_main(&hub_clone) {
-                        Some(main) => {
-                            run_main_prompt(&hub_clone, main, principal, msg, prompt).await
-                        }
-                        None => {
-                            let Some(input) =
-                                collect_media(&hub_clone, &principal, &msg, &Value::Null, None)
-                                    .await
-                            else {
-                                return;
-                            };
-                            let prompt = assemble_prompt(&prompt, &msg, &input.text);
-                            run_agent_prompt(&hub_clone, principal, msg.message_id, prompt).await;
-                        }
-                    },
-                }
-            });
+            PERSONAL_HELP.to_string()
         }
+        ParsedCommand::Ask { prompt } => {
+            submit_ask(hub, principal, msg, prompt).await;
+            return;
+        }
+        ParsedCommand::Cancel => {
+            let mut cancelled = hub.cancel_project_task(user_workspace::task_key(&principal));
+            cancelled |= drop_pending(hub, &principal);
+            if cancelled {
+                "🛑 İptal edildi.".to_string()
+            } else {
+                "İptal edilecek bir görevin yok.".to_string()
+            }
+        }
+        ParsedCommand::Steer { .. }
+        | ParsedCommand::Interrupt { .. }
+        | ParsedCommand::Queue { .. } => "Bu komut kişisel çalışma alanında kullanılamıyor. \
+             Mesajını normal gönder; çalışan bir iş varsa sıraya alınır."
+            .to_string(),
+        _ => {
+            hub.core.audit.denied(
+                "tg.denied",
+                principal.audit_actor(),
+                None,
+                json!({ "chat_id": principal.chat_id, "message_id": msg.message_id }),
+                "command not available in a personal workspace",
+            );
+            return;
+        }
+    };
+    let _ = hub
+        .send_html(principal.chat_id, principal.thread_id, reply_to, text, None)
+        .await;
+}
+
+/// Runs one agent turn for a batch of authorized messages (usually one). The chat target is
+/// resolved here, when the turn actually starts.
+pub(crate) async fn run_turn(
+    hub: Arc<TelegramHub>,
+    principal: TgPrincipal,
+    msgs: Vec<Message>,
+    prompt: String,
+) {
+    // Before the chat target, which never applies to a personal principal.
+    if user_workspace::is_personal(&principal) {
+        match user_workspace::ensure_user_project(&hub, &principal).await {
+            Ok(project) => {
+                project_route::route(&hub, principal, msgs, prompt, project.id).await;
+            }
+            Err(reason) => {
+                let reply_id = album::reply_id(&msgs);
+                project_route::report_personal_unavailable(&hub, &principal, reply_id, &reason)
+                    .await;
+            }
+        }
+        return;
+    }
+    match hub.targets.resolve(principal.chat_id, principal.thread_id) {
+        ChatTarget::Project { project_id } => {
+            project_route::route(&hub, principal, msgs, prompt, project_id).await;
+        }
+        ChatTarget::Main => match routed_main(&hub) {
+            Some(main) => run_main_prompt(&hub, main, principal, msgs, prompt).await,
+            None => {
+                let busy = hub
+                    .sessions
+                    .get((principal.chat_id, principal.thread_id))
+                    .is_some_and(|a| a.status().busy);
+                let compact = msgs.len() > 1 || busy;
+                let Some((text, _blocks)) = album::collect_all(
+                    &hub,
+                    &principal,
+                    &msgs,
+                    &prompt,
+                    &Value::Null,
+                    None,
+                    compact,
+                    None,
+                )
+                .await
+                else {
+                    return;
+                };
+                run_agent_prompt(&hub, principal, album::reply_id(&msgs), text).await;
+            }
+        },
     }
 }
 
@@ -1682,13 +1788,14 @@ pub(crate) async fn collect_media(
     msg: &Message,
     capabilities: &Value,
     agent: Option<(&str, Option<&str>)>,
+    original: &mut Option<media::Original>,
 ) -> Option<media::MediaInput> {
     let agent = agent.and_then(|(backend, model)| {
         crate::config::parse_backend_name(backend)
             .ok()
             .map(|preset| (preset, model))
     });
-    match media::collect(hub, msg, capabilities, agent).await {
+    match media::collect(hub, msg, capabilities, agent, original).await {
         Ok(input) => Some(input),
         Err(err) => {
             let _ = hub
@@ -1709,13 +1816,14 @@ async fn run_main_prompt(
     hub: &Arc<TelegramHub>,
     main: Arc<MainAgentHub>,
     principal: TgPrincipal,
-    msg: Message,
+    msgs: Vec<Message>,
     prompt: String,
 ) {
+    let reply_id = album::reply_id(&msgs);
     let _ = hub
         .send_typing(principal.chat_id, principal.thread_id)
         .await;
-    let capabilities = if media::has_media(&msg) {
+    let capabilities = if msgs.iter().any(media::has_media) {
         main.agent()
             .prompt_capabilities()
             .await
@@ -1724,29 +1832,31 @@ async fn run_main_prompt(
         Value::Null
     };
     let status = main.status();
-    let Some(input) = collect_media(
+    let Some((text, blocks)) = album::collect_all(
         hub,
         &principal,
-        &msg,
+        &msgs,
+        &prompt,
         &capabilities,
         Some((status.backend.as_str(), status.model.as_deref())),
+        msgs.len() > 1 || status.busy,
+        None,
     )
     .await
     else {
         return;
     };
-    let text = assemble_prompt(&prompt, &msg, &input.text);
 
     // Subscribe before prompting so the start of the turn is not missed.
     let (_backlog, events_rx) = main.subscribe(None);
     // Tell the approval forwarder where this turn lives (topic + reply target) BEFORE the turn
     // can raise an approval; restored below if the turn never starts.
     let prev_origin =
-        hub.set_main_turn_origin(principal.chat_id, principal.thread_id, Some(msg.message_id));
+        hub.set_main_turn_origin(principal.chat_id, principal.thread_id, Some(reply_id));
     match main
         .prompt_from_telegram(
             &text,
-            input.blocks,
+            blocks,
             principal.admin_principal(),
             principal.chat_id,
         )
@@ -1771,7 +1881,7 @@ async fn run_main_prompt(
                 .send_html(
                     principal.chat_id,
                     principal.thread_id,
-                    Some(msg.message_id),
+                    Some(reply_id),
                     format!(
                         "📥 Sıraya alındı (#{position}, id=<code>{id}</code>). Tur bitince otomatik işlenecek. Anında iletmek için <code>/steer</code>, kuyruk için <code>/queue</code>."
                     ),
@@ -1786,7 +1896,7 @@ async fn run_main_prompt(
                 .send_html(
                     principal.chat_id,
                     principal.thread_id,
-                    Some(msg.message_id),
+                    Some(reply_id),
                     format!("❌ {}", hub.safe_html(&err.to_string())),
                     None,
                 )
@@ -1801,8 +1911,7 @@ async fn run_main_prompt(
         json!({ "chat_id": principal.chat_id, "prompt_len": text.len(), "route": "main" }),
     );
     // Posted only once the turn is ours, so `[Cancel]` cannot hit another frontend's turn.
-    let Some(turn) =
-        post_placeholder(hub, &principal, msg.message_id, InteractionKind::MainCancel).await
+    let Some(turn) = post_placeholder(hub, &principal, reply_id, InteractionKind::MainCancel).await
     else {
         return;
     };
@@ -1810,13 +1919,7 @@ async fn run_main_prompt(
     // Main Agent cards are owned by the always-on forwarder (`agent_approvals`): this turn
     // neither posts them nor sweeps them at the end, so a pending approval keeps live buttons.
     Box::pin(stream_turn(
-        hub,
-        &principal,
-        msg.message_id,
-        agent,
-        events_rx,
-        turn,
-        false,
+        hub, &principal, reply_id, agent, events_rx, turn, false,
     ))
     .await;
 }
@@ -2178,13 +2281,20 @@ pub(crate) async fn post_placeholder(
     {
         Ok(sent) => {
             let send_seq = hub.current_send_seq(principal.chat_id, principal.thread_id);
+            let mut allowed_users =
+                hub.allowed_users_for_chat(principal.chat_id, principal.thread_id);
+            if user_workspace::is_personal(principal) && !allowed_users.contains(&principal.user_id)
+            {
+                allowed_users.push(principal.user_id);
+            }
             hub.interactions.insert(PendingInteraction {
                 nonce: cancel_nonce.clone(),
                 kind,
                 chat_id: principal.chat_id,
                 message_id: sent.message_id,
-                allowed_users: hub.allowed_users_for_chat(principal.chat_id, principal.thread_id),
-                min_level: AdminLevel::Operator,
+                allowed_users,
+                // A Viewer may cancel their own personal turn.
+                min_level: principal.level.min(AdminLevel::Operator),
                 expires_at: Instant::now() + Duration::from_secs(1800),
                 base_html: html,
             });
@@ -2613,6 +2723,27 @@ async fn handle_callback_query(hub: &Arc<TelegramHub>, cb: CallbackQuery, princi
             entry,
             choice_index,
         } => {
+            if user_workspace::is_personal(&principal)
+                && !user_workspace::owns_button(&principal, &entry.kind)
+            {
+                // Someone else's button: put it back untouched.
+                hub.interactions.insert(entry);
+                hub.core.audit.denied(
+                    "tg.callback.denied",
+                    principal.audit_actor(),
+                    Some(format!("msg:{}", msg.message_id)),
+                    json!({ "chat_id": msg.chat.id, "message_id": msg.message_id }),
+                    "not available in a personal workspace",
+                );
+                let _ = hub
+                    .answer_callback(
+                        &cb.id,
+                        Some("Not authorized for this button".to_string()),
+                        true,
+                    )
+                    .await;
+                return;
+            }
             resolve_taken_interaction(hub, &cb.id, entry, choice_index, principal).await;
         }
     }
@@ -3012,14 +3143,16 @@ async fn resolve_taken_interaction(
                 .await;
             let hub_clone = Arc::clone(hub);
             tokio::spawn(async move {
-                execute_confirmed_action(
-                    &hub_clone,
-                    action,
-                    summary,
-                    principal,
-                    entry.chat_id,
-                    entry.message_id,
-                )
+                boxed(|| {
+                    execute_confirmed_action(
+                        &hub_clone,
+                        action,
+                        summary,
+                        principal,
+                        entry.chat_id,
+                        entry.message_id,
+                    )
+                })
                 .await;
             });
         }
@@ -3542,7 +3675,8 @@ mod tests {
             required_level(&parse_message_command(&msg, None, None))
         };
         assert_eq!(level("/status"), AdminLevel::Viewer);
-        assert_eq!(level("/exec w ls"), AdminLevel::Operator);
+        assert_eq!(level("/exec w ls"), AdminLevel::Admin);
+        assert_eq!(level("/run w task"), AdminLevel::Admin);
         assert_eq!(level("hello"), AdminLevel::Operator);
         for admin in [
             "/mode main auto-all",
@@ -3552,6 +3686,7 @@ mod tests {
             "/approvals",
             "/channel-token",
             "/allow-user 5",
+            "/user_token",
         ] {
             assert_eq!(level(admin), AdminLevel::Admin, "{admin}");
         }

@@ -194,12 +194,44 @@ pub(super) fn effective_task_timeout_secs(
 #[cfg(feature = "acp")]
 pub(super) fn build_task_scope(params: &RunTaskParams) -> ScopeSet {
     let scope = ScopeSet::new();
+    if params.confined {
+        scope.set_confined();
+    }
     scope.set_net_policy(params.net_policy);
     scope.set_podman_policy(params.podman_policy);
     scope.set_git_policy(params.git_policy);
     scope.set_podman_limits(&params.podman_limits.clamped());
     scope.bind_net_session(&params.task_id);
     scope
+}
+
+/// Preconditions of a confined task: a project directory and a working sandbox.
+#[cfg(feature = "acp")]
+pub(super) fn check_confined_task(params: &RunTaskParams, bwrap: bool) -> Result<(), String> {
+    if !params.confined {
+        return Ok(());
+    }
+    if params.subdir.is_none() {
+        return Err("confined task refused: a project subdir is required".to_string());
+    }
+    if !bwrap {
+        return Err(
+            "confined task refused: it requires bubblewrap (bwrap), which is not available on this worker"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Narrows the advertised tools for one task. A confined task keeps only the workspace tools:
+/// the children of `subagent` and the `fleet` tool are not covered by the confinement.
+#[cfg(feature = "acp")]
+pub(super) fn restrict_task_tools(tools: &mut Vec<String>, confined: bool, subagents: bool) {
+    if confined {
+        tools.retain(|t| harness_core::tools::CORE_WORKSPACE_TOOLS.contains(&t.as_str()));
+    } else if !subagents {
+        tools.retain(|t| t != "subagent");
+    }
 }
 
 #[cfg(feature = "acp")]
@@ -439,19 +471,63 @@ pub(super) fn plan_resume(
     ResumeAction::Resume
 }
 
+#[cfg(all(feature = "acp", target_os = "linux"))]
+type TurnSlot = Option<user_memory::MemoryTurn>;
+#[cfg(all(feature = "acp", not(target_os = "linux")))]
+type TurnSlot = ();
+
+/// Runs the task; a confined task's memory turn is closed on every outcome (success, error,
+/// cancel, timeout) before `task_done`.
 #[cfg(feature = "acp")]
 pub(super) async fn execute_fleet_task(
+    rt: &Arc<WorkerRuntime>,
+    params: RunTaskParams,
+    cancel_rx: watch::Receiver<bool>,
+    active_session_id: Arc<std::sync::Mutex<Option<String>>>,
+    usage_out: &mut Option<Value>,
+) -> (Option<String>, Option<String>) {
+    #[cfg(target_os = "linux")]
+    let task_id = params.task_id.clone();
+    let mut memory = TurnSlot::default();
+    let result = execute_fleet_task_inner(
+        rt,
+        params,
+        cancel_rx,
+        active_session_id,
+        usage_out,
+        &mut memory,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    if let Some(turn) = memory
+        && let Some(log) = turn.finish_turn().await
+    {
+        wlog!(rt, warn: "task {task_id}: {log}");
+    }
+    result
+}
+
+#[cfg(feature = "acp")]
+async fn execute_fleet_task_inner(
     rt: &Arc<WorkerRuntime>,
     params: RunTaskParams,
     mut cancel_rx: watch::Receiver<bool>,
     active_session_id: Arc<std::sync::Mutex<Option<String>>>,
     usage_out: &mut Option<Value>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] memory: &mut TurnSlot,
 ) -> (Option<String>, Option<String>) {
     if *cancel_rx.borrow() {
         return (
             Some("cancelled".to_string()),
             Some("task cancelled".to_string()),
         );
+    }
+
+    if params.confined {
+        let bwrap = harness_core::tools::shell::bwrap_caps().await.available;
+        if let Err(err) = check_confined_task(&params, bwrap) {
+            return (None, Some(err));
+        }
     }
 
     let task_scope = rt
@@ -462,15 +538,17 @@ pub(super) async fn execute_fleet_task(
         .map(|e| e.scope.clone())
         .unwrap_or_default();
     // A project (subdir) task stays confined unless both project policy and worker flag opt in.
+    // A `confined` task never leaves its directory, whatever the flags say.
     let (cwd, allow_outside) = match params.subdir.as_deref() {
         Some(rel) => match scope::resolve_subdir(&rt.guard, rel) {
             Ok(dir) => (
                 dir,
-                scope::task_allow_outside(
-                    true,
-                    params.allow_outside_workspace,
-                    rt.cfg.allow_outside_workspace,
-                ),
+                !params.confined
+                    && scope::task_allow_outside(
+                        true,
+                        params.allow_outside_workspace,
+                        rt.cfg.allow_outside_workspace,
+                    ),
             ),
             Err(err) => return (None, Some(format!("invalid subdir: {err:#}"))),
         },
@@ -588,7 +666,10 @@ pub(super) async fn execute_fleet_task(
         _ => resume_session,
     };
 
-    for grant in &params.scope_grants {
+    if params.confined && !params.scope_grants.is_empty() {
+        wlog!(rt, warn: "task {} is confined: ignoring its scope grants", params.task_id);
+    }
+    for grant in params.scope_grants.iter().filter(|_| !params.confined) {
         if let Err(err) = rt.admit_l2_grant(&params.task_id, grant, &task_scope) {
             return (None, Some(format!("scope grant refused: {err}")));
         }
@@ -615,10 +696,10 @@ pub(super) async fn execute_fleet_task(
         );
     }
     let mut tools = advertised_tools(&rt.cfg);
-    let subagents = params.subdir.is_none() || rt.cfg.allow_task_subagents;
-    if !subagents {
-        tools.retain(|t| t != "subagent");
-    }
+    let subagents = !params.confined && (params.subdir.is_none() || rt.cfg.allow_task_subagents);
+    restrict_task_tools(&mut tools, params.confined, subagents);
+    #[cfg(target_os = "linux")]
+    let new_session = resume_session.is_none();
     let hcfg = HarnessConfig {
         backend,
         custom_cmd: None,
@@ -642,6 +723,38 @@ pub(super) async fn execute_fleet_task(
         Ok(index) => index,
         Err(err) => return (None, Some(format!("{err:#}"))),
     };
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut memory_block: Option<String> = None;
+    #[cfg(target_os = "linux")]
+    if params.confined {
+        if let Some(state) = user_memory::default_state_dir() {
+            let (turn, log) = tokio::select! {
+                begun = user_memory::begin_turn(&hcfg.cwd, &state) => begun,
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    return (
+                        Some("cancelled".to_string()),
+                        Some("task cancelled".to_string()),
+                    );
+                }
+            };
+            if let Some(log) = log {
+                wlog!(rt, warn: "task {}: {log}", params.task_id);
+            }
+            if let Some(turn) = turn {
+                if new_session {
+                    let (block, log) = turn.context_block().await;
+                    if let Some(log) = log {
+                        wlog!(rt, warn: "task {}: {log}", params.task_id);
+                    }
+                    memory_block = block;
+                }
+                *memory = Some(turn);
+            }
+        } else {
+            wlog!(rt, warn: "task {}: memory: no data directory", params.task_id);
+        }
+    }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let pump_rpc = rt.rpc.clone();
@@ -747,6 +860,10 @@ pub(super) async fn execute_fleet_task(
             params.prompt
         ),
         _ => params.prompt.clone(),
+    };
+    let task_prompt = match memory_block {
+        Some(block) => format!("{block}\n\n{task_prompt}"),
+        None => task_prompt,
     };
 
     let effective_prompt = if let Some(ref pol) = advisor {

@@ -161,6 +161,11 @@ pub struct Project {
     pub created_at: u64,
     #[serde(default)]
     pub status: ProjectStatus,
+    /// Tasks may reach only the project directory on the worker (personal workspaces). Set at
+    /// creation or by `update`, never cleared. Git, Podman, scope grants and outside access
+    /// stay off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confined: bool,
 }
 
 /// Operator-supplied fields of a project.
@@ -182,6 +187,38 @@ pub struct ProjectSpec {
     pub workflow_default: Option<String>,
     #[serde(default)]
     pub status: ProjectStatus,
+    /// See [`Project::confined`]; requires an explicit `manager.backend`.
+    #[serde(default)]
+    pub confined: bool,
+}
+
+impl ProjectSpec {
+    /// A confined project (such as a personal workspace) run by `backend`.
+    pub fn confined(id: &str, name: &str, worker_id: &str, subdir: &str, backend: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            worker_id: worker_id.to_string(),
+            subdir: subdir.to_string(),
+            manager: ManagerSpec {
+                backend: Some(backend.to_string()),
+                ..ManagerSpec::default()
+            },
+            confined: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// Refuses widening a confined project.
+fn refuse_confined(project: Option<Project>, what: &str) -> Result<(), ProjectError> {
+    match project {
+        Some(p) if p.confined => Err((
+            409,
+            format!("project `{}` is confined: {what} cannot be enabled", p.id),
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub fn valid_project_id(id: &str) -> bool {
@@ -215,6 +252,15 @@ fn validate(spec: &ProjectSpec) -> Result<(), ProjectError> {
     }
     if !valid_relative_path(&spec.subdir) {
         return bad("subdir must be a relative path without `..`");
+    }
+    if spec.confined
+        && spec
+            .manager
+            .backend
+            .as_deref()
+            .is_none_or(|b| b.trim().is_empty())
+    {
+        return bad("a confined project needs an explicit manager.backend");
     }
     if spec.escape.grants.len() > MAX_GRANTS {
         return bad("too many escape grants");
@@ -356,15 +402,23 @@ impl ProjectRegistry {
             manager: spec.manager,
             manager_session_id: None,
             permission: spec.permission,
-            escape: EscapePolicy {
-                mode: spec.escape.mode,
-                grants: spec.escape.grants,
-                ..EscapePolicy::default()
+            escape: if spec.confined {
+                EscapePolicy {
+                    mode: EscapeMode::Deny,
+                    ..EscapePolicy::default()
+                }
+            } else {
+                EscapePolicy {
+                    mode: spec.escape.mode,
+                    grants: spec.escape.grants,
+                    ..EscapePolicy::default()
+                }
             },
             workflow_default: spec.workflow_default,
             created_by: created_by.to_string(),
             created_at: now_unix(),
             status: spec.status,
+            confined: spec.confined,
         };
         let mut next = projects.clone();
         next.insert(project.id.clone(), project.clone());
@@ -379,6 +433,8 @@ impl ProjectRegistry {
         if spec.id != id {
             return Err((400, "project id cannot be changed".into()));
         }
+        // One-way: an update that omits the flag must not loosen the project.
+        spec.confined |= self.get(id).is_some_and(|p| p.confined);
         validate(&spec)?;
         self.modify(id, |p| {
             // A manager session belongs to one directory of one worker.
@@ -390,8 +446,17 @@ impl ProjectRegistry {
             p.subdir = spec.subdir;
             p.manager = spec.manager;
             p.permission = spec.permission;
-            p.escape.mode = spec.escape.mode;
-            p.escape.grants = spec.escape.grants;
+            p.confined |= spec.confined;
+            if p.confined {
+                p.escape = EscapePolicy {
+                    mode: EscapeMode::Deny,
+                    net_policy: p.escape.net_policy,
+                    ..EscapePolicy::default()
+                };
+            } else {
+                p.escape.mode = spec.escape.mode;
+                p.escape.grants = spec.escape.grants;
+            }
             p.workflow_default = spec.workflow_default;
             p.status = spec.status;
         })
@@ -429,6 +494,9 @@ impl ProjectRegistry {
         id: &str,
         policy: PodmanPolicy,
     ) -> Result<(Project, PodmanPolicy), ProjectError> {
+        if policy != PodmanPolicy::Off {
+            refuse_confined(self.get(id), "podman")?;
+        }
         let mut previous = PodmanPolicy::default();
         let project = self.modify(id, |p| {
             previous = std::mem::replace(&mut p.escape.podman_policy, policy);
@@ -442,6 +510,9 @@ impl ProjectRegistry {
         id: &str,
         policy: GitPolicy,
     ) -> Result<(Project, GitPolicy), ProjectError> {
+        if policy != GitPolicy::Off {
+            refuse_confined(self.get(id), "host git")?;
+        }
         let mut previous = GitPolicy::default();
         let project = self.modify(id, |p| {
             previous = std::mem::replace(&mut p.escape.git_policy, policy);
@@ -465,6 +536,9 @@ impl ProjectRegistry {
         id: &str,
         allow: bool,
     ) -> Result<(Project, bool), ProjectError> {
+        if allow {
+            refuse_confined(self.get(id), "access outside the workspace")?;
+        }
         let mut previous = false;
         let project = self.modify(id, |p| {
             previous = std::mem::replace(&mut p.escape.allow_outside_workspace, allow);
@@ -573,11 +647,16 @@ impl ProjectRegistry {
     )> {
         let project = self.lock().get(id).cloned()?;
         if self.yolo_expires_at(id, now).is_some() {
+            let (podman, git) = if project.confined {
+                (PodmanPolicy::Off, GitPolicy::Off)
+            } else {
+                (PodmanPolicy::On, GitPolicy::On)
+            };
             Some((
                 PermissionMode::AutoAll,
                 NetPolicy::On,
-                PodmanPolicy::On,
-                GitPolicy::On,
+                podman,
+                git,
                 project.escape.podman_limits.clamped(),
             ))
         } else {
@@ -595,7 +674,7 @@ impl ProjectRegistry {
     pub fn effective_allow_outside_workspace(&self, id: &str) -> bool {
         self.lock()
             .get(id)
-            .is_some_and(|p| p.escape.allow_outside_workspace)
+            .is_some_and(|p| !p.confined && p.escape.allow_outside_workspace)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), ProjectError> {
@@ -944,5 +1023,48 @@ mod tests {
         let r3 = ProjectRegistry::open(Some(path)).unwrap();
         assert_eq!(r3.get("proj-a").unwrap().manager_session_id, None);
         assert_eq!(r3.clear_manager_session("missing").unwrap_err().0, 404);
+    }
+
+    #[test]
+    fn confined_persists_loads_old_rows_and_cannot_be_loosened() {
+        let old = r#"{"id":"proj-a","name":"A","worker_id":"w-1","subdir":"a",
+            "created_by":"me","created_at":1}"#;
+        assert!(!serde_json::from_str::<Project>(old).unwrap().confined);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        let reg = ProjectRegistry::open(Some(path.clone())).unwrap();
+        let mut no_backend = spec();
+        no_backend.confined = true;
+        let err = reg.create(no_backend, "me").unwrap_err();
+        assert!(err.1.contains("explicit manager.backend"), "{}", err.1);
+
+        let wanted = ProjectSpec::confined("u1", "U1", "w-1", "users/1", "claude");
+        assert!(reg.create(wanted.clone(), "me").unwrap().confined);
+        let reg = ProjectRegistry::open(Some(path)).unwrap();
+        assert!(reg.get("u1").unwrap().confined);
+
+        for err in [
+            reg.set_git_policy("u1", GitPolicy::On).unwrap_err(),
+            reg.set_podman_policy("u1", PodmanPolicy::Ask).unwrap_err(),
+            reg.set_allow_outside_workspace("u1", true).unwrap_err(),
+        ] {
+            assert_eq!(err.0, 409);
+            assert!(err.1.contains("is confined"), "{}", err.1);
+        }
+
+        let mut loosen = wanted;
+        loosen.confined = false;
+        loosen.escape.mode = EscapeMode::Ask;
+        let updated = reg.update("u1", loosen).unwrap();
+        assert!(updated.confined);
+        assert_eq!(updated.escape.mode, EscapeMode::Deny);
+
+        reg.enable_yolo("u1", 60, "tg:1", 1_000).unwrap();
+        let (_, net, podman, git, _) = reg.effective_task_policies("u1", 1_001).unwrap();
+        assert_eq!(net, NetPolicy::On);
+        assert_eq!(podman, PodmanPolicy::Off);
+        assert_eq!(git, GitPolicy::Off);
+        assert!(!reg.effective_allow_outside_workspace("u1"));
     }
 }

@@ -195,6 +195,15 @@ impl FleetState {
             }
         };
 
+        if self.projects.get(&project_id).is_none_or(|p| p.confined) {
+            return encode_knowledge_result(
+                parsed.req_id,
+                KnowledgeCallOutcome::Err {
+                    message: "knowledge call forbidden: project is confined or unknown".to_string(),
+                },
+            );
+        }
+
         let Some(hub) = self.main_hub() else {
             return encode_knowledge_result(
                 parsed.req_id,

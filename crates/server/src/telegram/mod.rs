@@ -6,7 +6,9 @@ mod accounts;
 pub mod acl;
 mod acl_cmd;
 pub(crate) mod acl_target;
+mod activation;
 pub(crate) mod agent_approvals;
+mod album;
 pub mod auth;
 pub(crate) mod bugs_cmd;
 pub mod client;
@@ -32,6 +34,7 @@ pub mod targets;
 mod tests;
 pub mod types;
 mod update_cmd;
+pub(crate) mod user_workspace;
 pub mod yolo_cmd;
 
 use std::collections::{HashMap, HashSet};
@@ -40,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -187,6 +191,10 @@ pub struct TelegramHub {
     client: Option<TelegramClient>,
     rate_limiter: OutboundRateLimiter,
     inbound_limiter: InboundRateLimiter,
+    /// Reply and attempt limits for people who are not (yet) authorized.
+    activation_limits: activation::ActivationLimits,
+    /// Pending inbound batches (albums) and the group album gate.
+    albums: album::Albums,
     /// Dynamic chats/users and channel tokens, on top of the static configuration.
     pub(crate) acl: TelegramAcl,
     /// Per-chat / per-thread routing target (`Main` vs `Project`).
@@ -318,6 +326,8 @@ impl TelegramHub {
             client: client.clone(),
             rate_limiter: OutboundRateLimiter::new(),
             inbound_limiter: InboundRateLimiter::default(),
+            activation_limits: activation::ActivationLimits::default(),
+            albums: album::Albums::default(),
             acl,
             targets,
             project_tasks: Mutex::new(HashMap::new()),
@@ -721,8 +731,13 @@ impl TelegramHub {
         if !cfg_snapshot.enabled {
             return;
         }
+        let mut group_album = None;
         if let Some(msg) = update.message.as_ref() {
             if msg.chat.id < 0 {
+                // A user token or `/activate` in a group gets no reply and goes nowhere.
+                if activation::is_secret_message(msg) {
+                    return;
+                }
                 let bot_username = self.bot_username();
                 // `/auth` is the only thing an unregistered group can say.
                 if let Some(token) = acl_cmd::parse_auth_command(msg, bot_username.as_deref()) {
@@ -734,25 +749,52 @@ impl TelegramHub {
                     return;
                 }
                 // Talk between people is none of the bot's business: no reply, no audit.
-                if !is_addressed_to_bot(msg, self.bot_id(), bot_username.as_deref()) {
+                // Only album parts wait briefly, for a sibling that addresses the bot.
+                if is_addressed_to_bot(msg, self.bot_id(), bot_username.as_deref()) {
+                    group_album = album::album_key(msg);
+                } else {
+                    let Some(key) = album::album_key(msg) else {
+                        return;
+                    };
+                    let now = tokio::time::Instant::now();
+                    let Some(admitted) = self.albums.admit_or_hold(key, update.clone(), now) else {
+                        return;
+                    };
+                    self.dispatch_authorized(admitted, &cfg_snapshot).await;
                     return;
                 }
-            } else if acl_cmd::try_claim_binding(self, &cfg_snapshot, msg).await {
+            } else if activation::handle_secret(self, &cfg_snapshot, &update, msg).await
+                || acl_cmd::try_claim_binding(self, &cfg_snapshot, msg).await
+                || activation::handle_start(self, &cfg_snapshot, update.update_id, msg).await
+            {
                 return;
             }
         }
+        let authorized = self.dispatch_authorized(update, &cfg_snapshot).await;
+        // Siblings are released only by an addressed part that itself passed the gate.
+        if authorized && let Some(key) = group_album {
+            let held = self.albums.mark_addressed(key, tokio::time::Instant::now());
+            for sibling in held {
+                self.dispatch_authorized(sibling, &cfg_snapshot).await;
+            }
+        }
+    }
+
+    /// Authorizes one update and dispatches it. Returns `false` when it was denied.
+    async fn dispatch_authorized(self: &Arc<Self>, update: Update, cfg: &TelegramConfig) -> bool {
         let Some(principal) = resolve_principal_with_acl(
             &update,
             self.bot_id(),
-            &cfg_snapshot,
+            cfg,
             Some(&self.acl),
             &self.core.audit,
             &self.inbound_limiter,
         ) else {
             self.metrics.updates_denied.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         };
         Box::pin(handle_authorized_update(self, update, principal)).await;
+        true
     }
 
     /// Handles `POST /telegram/webhook/<id>` with constant-time path and secret checks.
@@ -1787,95 +1829,102 @@ impl TelegramHub {
         }
     }
 
-    pub(crate) async fn send_html(
-        &self,
+    /// Boxed here, not by the ~100 callers whose frames it would otherwise bloat.
+    pub(crate) fn send_html<'a>(
+        &'a self,
         chat_id: i64,
         thread_id: Option<i64>,
         reply_to: Option<i64>,
         html: String,
         reply_markup: Option<InlineKeyboardMarkup>,
-    ) -> Result<Message, TelegramError> {
-        let Some(client) = &self.client else {
-            return Err(TelegramError::InvalidInput(
-                "telegram client not configured".to_string(),
-            ));
-        };
-        match self
-            .send_with_retry(
-                client,
-                chat_id,
-                thread_id,
-                reply_to,
-                html.clone(),
-                reply_markup.clone(),
-            )
-            .await
-        {
-            Ok(msg) => Ok(msg),
-            Err(ref err) if err.is_parse_entities_error() => {
-                eprintln!(
-                    "[telegram] HTML parse rejected in send_html, retrying as escaped plain text: {}",
-                    render::redact_for_telegram(&err.to_string(), self.token_str())
-                );
-                let chunks = render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS);
-                let total = chunks.len();
-                let mut last_msg = None;
-                for (idx, chunk) in chunks.into_iter().enumerate() {
-                    let markup = if idx + 1 == total {
-                        reply_markup.clone()
-                    } else {
-                        None
-                    };
-                    let msg = self
-                        .send_with_retry(client, chat_id, thread_id, reply_to, chunk, markup)
-                        .await?;
-                    last_msg = Some(msg);
+    ) -> BoxFuture<'a, Result<Message, TelegramError>> {
+        Box::pin(async move {
+            let Some(client) = &self.client else {
+                return Err(TelegramError::InvalidInput(
+                    "telegram client not configured".to_string(),
+                ));
+            };
+            match self
+                .send_with_retry(
+                    client,
+                    chat_id,
+                    thread_id,
+                    reply_to,
+                    html.clone(),
+                    reply_markup.clone(),
+                )
+                .await
+            {
+                Ok(msg) => Ok(msg),
+                Err(ref err) if err.is_parse_entities_error() => {
+                    eprintln!(
+                        "[telegram] HTML parse rejected in send_html, retrying as escaped plain text: {}",
+                        render::redact_for_telegram(&err.to_string(), self.token_str())
+                    );
+                    let chunks = render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS);
+                    let total = chunks.len();
+                    let mut last_msg = None;
+                    for (idx, chunk) in chunks.into_iter().enumerate() {
+                        let markup = if idx + 1 == total {
+                            reply_markup.clone()
+                        } else {
+                            None
+                        };
+                        let msg = self
+                            .send_with_retry(client, chat_id, thread_id, reply_to, chunk, markup)
+                            .await?;
+                        last_msg = Some(msg);
+                    }
+                    last_msg.ok_or_else(|| {
+                        TelegramError::InvalidInput("empty fallback message".to_string())
+                    })
                 }
-                last_msg.ok_or_else(|| {
-                    TelegramError::InvalidInput("empty fallback message".to_string())
-                })
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
-        }
+        })
     }
 
-    pub(crate) async fn edit_html(
-        &self,
+    /// Boxed for the same reason as [`Self::send_html`].
+    pub(crate) fn edit_html<'a>(
+        &'a self,
         chat_id: i64,
         message_id: i64,
         html: String,
         reply_markup: Option<InlineKeyboardMarkup>,
-    ) -> Result<Value, TelegramError> {
-        let Some(client) = &self.client else {
-            return Err(TelegramError::InvalidInput(
-                "telegram client not configured".to_string(),
-            ));
-        };
-        match self
-            .edit_once(
-                client,
-                chat_id,
-                message_id,
-                html.clone(),
-                reply_markup.clone(),
-            )
-            .await
-        {
-            Ok(v) => Ok(v),
-            Err(ref err) if err.is_parse_entities_error() => {
-                eprintln!(
-                    "[telegram] HTML parse rejected in edit_html, retrying as escaped plain text: {}",
-                    render::redact_for_telegram(&err.to_string(), self.token_str())
-                );
-                let fallback = render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
-                self.edit_once(client, chat_id, message_id, fallback, reply_markup)
-                    .await
+    ) -> BoxFuture<'a, Result<Value, TelegramError>> {
+        Box::pin(async move {
+            let Some(client) = &self.client else {
+                return Err(TelegramError::InvalidInput(
+                    "telegram client not configured".to_string(),
+                ));
+            };
+            match self
+                .edit_once(
+                    client,
+                    chat_id,
+                    message_id,
+                    html.clone(),
+                    reply_markup.clone(),
+                )
+                .await
+            {
+                Ok(v) => Ok(v),
+                Err(ref err) if err.is_parse_entities_error() => {
+                    eprintln!(
+                        "[telegram] HTML parse rejected in edit_html, retrying as escaped plain text: {}",
+                        render::redact_for_telegram(&err.to_string(), self.token_str())
+                    );
+                    let fallback =
+                        render::fallback_plain_html_chunks(&html, render::MAX_CHUNK_CHARS)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default();
+                    self.edit_once(client, chat_id, message_id, fallback, reply_markup)
+                        .await
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
-        }
+        })
     }
 
     /// Like [`Self::edit_html`] for progress edits that must never starve other sends: when no
@@ -1941,18 +1990,21 @@ impl TelegramHub {
         }
     }
 
-    pub(crate) async fn answer_callback(
-        &self,
-        callback_query_id: &str,
+    /// Boxed for the same reason as [`Self::send_html`].
+    pub(crate) fn answer_callback<'a>(
+        &'a self,
+        callback_query_id: &'a str,
         text: Option<String>,
         show_alert: bool,
-    ) -> Result<bool, TelegramError> {
-        let Some(client) = &self.client else {
-            return Ok(false);
-        };
-        client
-            .answer_callback_query(callback_query_id, text, show_alert)
-            .await
+    ) -> BoxFuture<'a, Result<bool, TelegramError>> {
+        Box::pin(async move {
+            let Some(client) = &self.client else {
+                return Ok(false);
+            };
+            client
+                .answer_callback_query(callback_query_id, text, show_alert)
+                .await
+        })
     }
 
     pub(crate) async fn send_typing(

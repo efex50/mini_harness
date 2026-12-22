@@ -354,6 +354,8 @@ impl AdminCore {
         id: &str,
         params: FileWriteParams,
     ) -> std::result::Result<Value, (u16, String)> {
+        // An older worker would ignore `subdir` and resolve `path` against its whole root.
+        let scoped = params.subdir.is_some();
         let payload = serde_json::to_value(params)
             .map_err(|e| (400, format!("invalid upload params: {e}")))?;
         self.worker_cap_rpc_with_timeout(
@@ -361,8 +363,12 @@ impl AdminCore {
             "files/write",
             payload,
             Duration::from_secs(30),
-            |c| c.upload,
-            "worker does not allow remote file uploads (start worker with --allow-remote-upload)",
+            move |c| c.upload && (!scoped || c.confined),
+            if scoped {
+                "worker cannot take a project-scoped upload (needs --allow-remote-upload and the `confined` capability)"
+            } else {
+                "worker does not allow remote file uploads (start worker with --allow-remote-upload)"
+            },
         )
         .await
     }
@@ -460,6 +466,7 @@ impl AdminCore {
                     overwrite,
                     mkdir,
                     mode: None,
+                    subdir: None,
                 },
             )
             .await?;

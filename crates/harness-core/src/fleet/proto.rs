@@ -317,6 +317,9 @@ pub struct WorkerCaps {
     /// Worker answers [`PROBE_SUBDIR`] requests.
     #[serde(default)]
     pub probe_subdir: bool,
+    /// Worker honors `RunTaskParams.confined`.
+    #[serde(default)]
+    pub confined: bool,
     /// Agent backend commands installed on the worker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
@@ -555,6 +558,9 @@ pub struct RunTaskParams {
     /// Human-authored project escape flag; only effective when the worker also opted in with `--allow-outside-workspace`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_outside_workspace: bool,
+    /// The task's filesystem access is limited to its `subdir`; requires `WorkerCaps.confined`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confined: bool,
 }
 
 /// Maximum characters accepted in one [`TgSendParams::text`].
@@ -937,6 +943,10 @@ pub struct FileWriteParams {
     /// worker preserves an existing target's mode (or uses 0600 for a new file).
     #[serde(default)]
     pub mode: Option<u32>,
+    /// Project directory relative to the worker `--cwd`. When set, `path` is relative to it
+    /// and the write cannot leave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir: Option<String>,
 }
 
 /// Validates a file upload ID (`[A-Za-z0-9_-]{1,64}`).

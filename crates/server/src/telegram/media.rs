@@ -35,6 +35,16 @@ pub struct MediaInput {
     pub text: String,
     /// Native ACP content blocks.
     pub blocks: Vec<Value>,
+    /// The stored attachment, when it can be referred to by path.
+    pub file: Option<StoredFile>,
+}
+
+/// A downloaded attachment in the private media directory.
+#[derive(Debug, Clone)]
+pub struct StoredFile {
+    /// Sanitized sender-supplied name.
+    pub name: String,
+    pub path: PathBuf,
 }
 
 struct MediaRef<'a> {
@@ -46,6 +56,96 @@ struct MediaRef<'a> {
     /// Preview frame of an `animation` / `video`.
     thumb: Option<&'a PhotoSize>,
     duration: Option<u32>,
+}
+
+/// The attachment exactly as the sender uploaded it, for copying into a project workspace.
+pub(crate) struct Original {
+    /// Sender-supplied name, NOT sanitized; see [`upload_file_name`].
+    pub(crate) name: String,
+    pub(crate) mime: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+const MAX_UPLOAD_STEM_BYTES: usize = 100;
+const MAX_UPLOAD_EXT_BYTES: usize = 16;
+
+/// Characters that are invisible or reorder text: controls, zero-width and bidi marks.
+fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// A safe workspace file name that keeps Unicode letters and the extension.
+pub(crate) fn upload_file_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !is_hidden_char(*c))
+        .map(|c| {
+            let keep =
+                c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '\u{0300}'..='\u{036F}');
+            if keep { c } else { '_' }
+        })
+        .collect();
+    let cleaned = cleaned.trim_start_matches('.').trim_end_matches('.');
+    let (stem, ext) = match cleaned.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= MAX_UPLOAD_EXT_BYTES => {
+            (stem, Some(ext))
+        }
+        _ => (cleaned, None),
+    };
+    let mut end = stem.len().min(MAX_UPLOAD_STEM_BYTES);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = if end == 0 { "file" } else { &stem[..end] };
+    match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem.to_string(),
+    }
+}
+
+fn original_of(kind: &str, name: Option<&str>, bytes: &[u8]) -> Original {
+    let is_text = !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok();
+    let mime = sniff(bytes, kind).unwrap_or(if is_text {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    });
+    // Voice notes and photos carry no name: take the extension from the content.
+    let name = name.map_or_else(
+        || {
+            let ext = match mime {
+                "image/jpeg" => ".jpg",
+                "image/png" => ".png",
+                "image/webp" => ".webp",
+                "image/gif" => ".gif",
+                "audio/ogg" => ".ogg",
+                "audio/mpeg" => ".mp3",
+                "video/mp4" => ".mp4",
+                "application/pdf" => ".pdf",
+                _ => "",
+            };
+            format!("{kind}{ext}")
+        },
+        str::to_string,
+    );
+    Original {
+        name,
+        mime: mime.to_string(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// Sanitized name of the attachment `collect` would process.
+pub(crate) fn attachment_name(msg: &Message) -> Option<String> {
+    media_ref(msg).map(|m| sanitize_filename(m.name.unwrap_or(m.kind)))
 }
 
 pub fn has_media(msg: &Message) -> bool {
@@ -326,7 +426,7 @@ pub fn sweep(dir: &Path) {
     }
 }
 
-fn store(dir: &Path, unique_id: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+pub(crate) fn store(dir: &Path, unique_id: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     ensure_private_dir(dir)?;
     sweep(dir);
     let path = dir.join(format!(
@@ -346,7 +446,7 @@ fn store(dir: &Path, unique_id: &str, bytes: &[u8]) -> std::io::Result<PathBuf> 
     Ok(path)
 }
 
-fn data_block(kind: &str, name: &str, body: &str) -> String {
+pub(crate) fn data_block(kind: &str, name: &str, body: &str) -> String {
     let safe_name: String = name
         .chars()
         .filter(|c| !matches!(c, '"' | '<' | '>' | '\r' | '\n'))
@@ -651,11 +751,12 @@ async fn read_with(
 ///
 /// `agent` is the active agent's `(backend, model)`; `None` means native blocks cannot be
 /// delivered at all (text-only path), so only the media readers / notes apply.
-pub async fn collect(
+pub(crate) async fn collect(
     hub: &Arc<TelegramHub>,
     msg: &Message,
     capabilities: &Value,
     agent: Option<(BackendPreset, Option<&str>)>,
+    original: &mut Option<Original>,
 ) -> Result<MediaInput, String> {
     let caps =
         agent.map(|(backend, model)| MediaCapabilities::for_agent(backend, model, capabilities));
@@ -683,6 +784,7 @@ pub async fn collect(
         .download_file(&file_path, MAX_DOWNLOAD_BYTES)
         .await
         .map_err(|e| e.to_string())?;
+    *original = Some(original_of(media.kind, media.name, &bytes));
 
     let config = hub.config();
     let dir = media_dir(config.data_dir.as_deref());
@@ -708,6 +810,10 @@ pub async fn collect(
         let mut input = MediaInput {
             text: data_block("attachment", &name, &metadata),
             blocks: Vec::new(),
+            file: Some(StoredFile {
+                name: name.clone(),
+                path: path.clone(),
+            }),
         };
         // Native-first: a video-capable agent receives the clip itself.
         if caps.is_some_and(|c| c.video)
@@ -746,9 +852,18 @@ pub async fn collect(
         && !bytes.contains(&0)
         && let Ok(text) = std::str::from_utf8(&bytes)
     {
+        let redacted = redact_secrets(text);
+        // The stored copy may be referred to by path, so it must not say more than the inline text.
+        let file = std::fs::write(&path, redacted.as_bytes())
+            .is_ok()
+            .then(|| StoredFile {
+                name: name.clone(),
+                path: path.clone(),
+            });
         return Ok(MediaInput {
-            text: data_block("document", &name, &redact_secrets(text)),
+            text: data_block("document", &name, &redacted),
             blocks: Vec::new(),
+            file,
         });
     }
 
@@ -763,6 +878,10 @@ pub async fn collect(
     let mut input = MediaInput {
         text: data_block("attachment", &name, &metadata),
         blocks: Vec::new(),
+        file: Some(StoredFile {
+            name: name.clone(),
+            path: path.clone(),
+        }),
     };
     if sniffed.is_none() {
         return Ok(input);

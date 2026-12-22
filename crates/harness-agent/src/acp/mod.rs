@@ -1146,6 +1146,10 @@ impl AcpSession {
             &mut extra_tools,
             crate::skills::current_skill_index().as_deref(),
         );
+        // A confined task cannot be widened, so there is nothing to request.
+        if guard.confined() {
+            extra_tools.retain(|t| *t != crate::tools::SCOPE_REQUEST_TOOL);
+        }
         let effective_tg_reply = tg_reply.filter(|_| extra_tools.contains(&TELEGRAM_REPLY_TOOL));
         let effective_knowledge = knowledge.filter(|_| extra_tools.contains(&KNOWLEDGE_TOOL));
         let inbox_tool = extra_tools.contains(&INBOX_TOOL);

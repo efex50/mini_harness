@@ -585,6 +585,8 @@ pub struct WorkerCaps {
     pub knowledge_relay: bool,
     #[serde(default)]
     pub probe_subdir: bool,
+    #[serde(default)]
+    pub confined: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
 }
@@ -849,6 +851,9 @@ pub struct RunTaskParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     /// Human-authored project escape flag; only effective when the worker also opted in with `--allow-outside-workspace`.
     pub allow_outside_workspace: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// The task's filesystem access is limited to its `subdir`; requires `WorkerCaps.confined`.
+    pub confined: bool,
 }
 ```
 
@@ -1248,6 +1253,9 @@ pub struct FileWriteParams {
     /// Explicit Unix permission bits to apply to the uploaded file. When omitted the
     /// worker preserves an existing target's mode (or uses 0600 for a new file).
     pub mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Project directory relative to the worker `--cwd`; `path` is then relative to it.
+    pub subdir: Option<String>,
 }
 ```
 

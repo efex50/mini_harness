@@ -11,11 +11,29 @@
 
 `/settings [list|show]`, `/settings <key>`, `/settings [set] <key> <value>` and `/settings reset <key>` are restricted to private Admin DMs (`chat_id > 0 && chat_id == user_id`, level Admin). Keys, labels, help, defaults, options, validation, reset semantics and `applies` (`live`, `next_session`, `restart`) come only from `harness_agent::settings` descriptors filtered by `SettingSurface::Telegram` (the `SETTINGS_DESCRIPTORS` schema), so the command holds no key table. Reads render sections from the on-disk `settings.json` with secrets redacted and HTML-escaped. Mutations post a 60s `[Confirm] [Abort]` card (`PendingAction::HarnessSetting { key, value_json }`; `value_json: None` means reset), re-check the private Admin DM on confirm, write through `patch_json_setting_in_file` and audit `tg.settings` (denials too).
 
+`activation.rs` runs before `dispatch_authorized` for private chats; any message that is `/activate` or contains a user token is consumed there and never dispatched; in groups it is dropped silently. Outstanding tokens are `Binding::Invite` ACL entries (SHA-256 only); a token whose issuer is no longer an admin is invalid.
+
 ## Approvals and project replies
 
 `/mode main` changes the Main Agent mode. Enabling `full-auto` is a private Admin step-up flow. `/mode <project_id> <ask|auto-read|plan|auto-all> [ttl]` changes project mode with a 30-day TTL cap. The private Admin `/project` commands list or change `net`, `podman`, `git`, `timeout`, `allow-outside-workspace` and `allow-all` policy, audited as `tg.project.policy`. Project AutoAll keeps the provisioning and account-directory boundaries and secret redaction.
 
 Worker approval cards are assembled from the current fleet approval and project task data. They show the relevant project, worker, tool and reason in addition to redacted operator notes. Text is redacted before HTML escaping. Interaction state tracks callbacks, expiry and externally resolved approvals. Middle Manager replies use a server-derived single-project opaque origin that binds the target chat. Agents do not choose the destination, and delegated subagents do not inherit the reply capability.
+
+## Personal workspaces
+
+A principal below Admin that is not named in `serve.toml` (`user_workspace::is_personal`) only ever talks to a project manager of their own: project `u<user_id>`, directory `mini_harness/users/<user_id>`, `confined`, backend `claude`, permission `auto-all`, network on. It is created on the first turn on an online worker advertising `subdir`, `tg_relay`, `confined`, `upload` and `probe_subdir`, preferring a loopback peer; an existing `u<user_id>` project that differs is refused, never adopted. The chat target is ignored, any failure is reported without falling back, and the turn is never noted to the Main Agent. Their commands are `/start`, `/help`, `/ask` and `/cancel` (plus messages and files); `/steer`, `/interrupt` and `/queue` answer that they are unavailable and the rest are denied. The only inline button they may press is `[Cancel]` of their own turn. The directive (memory, artifacts and skills layout, see `docs/research/kisisel-manager-hafiza.md`) replaces the orchestration directive.
+
+## Project turns
+
+A message arriving while the same chat's turn holds the project gate is queued (at most 8 per chat), and the queue runs as one following turn; `/cancel` drops it, as it drops a pending album batch. Every attachment of a project turn is copied to the project's worker (`uploads/`, or `artifacts/<year>/` in a personal workspace) under a sanitized name, numbered on collision. The prompt lists the relative paths; server-side media paths are removed. A failed upload is reported by name and noted in the prompt.
+
+## Albums and batches
+
+`album.rs` turns messages that belong together into one turn. After authorization and rate limiting, an `Ask` carrying its own media opens or joins a batch keyed by `(chat_id, thread_id, user_id)`; plain text only joins a pending batch and otherwise dispatches with no delay. Commands (including a text `/ask`) and a pending `/accounts add` login code are never buffered. A batch flushes 1.5 s after its latest part, at most 6 s after its first, or at once at 20 parts; the timer is a spawned task, so the dispatcher loop never waits. The channel-token refusal applies to each part.
+
+At flush the parts are sorted by `message_id`, their captions and texts joined, the chat target resolved, and the reply addressed to the captioned message. A part that fails to download is reported and noted in the prompt without aborting the others. More than one file adds a `<data type="manifest">` list. On the Main and Admin agent paths, a batch (or a turn for a busy agent) that would exceed one 16 KiB inbox item refers to files by path instead of inlining them, and as a last resort stores the whole prompt in the media directory. The project route does not compact; it copies the files into the workspace (see Project turns).
+
+In groups, unaddressed album parts wait up to 6 s (at most 64, in memory) for a sibling of the same chat, sender and `media_group_id` that addresses the bot and passes authorization; each released part is authorized on its own, and the rest are discarded silently. An album costs one inbound rate-limit slot per 10 parts.
 
 ## Media and outbound rendering
 

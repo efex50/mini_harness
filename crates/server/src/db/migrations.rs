@@ -15,7 +15,7 @@ use super::{
 };
 use crate::fleet::store_util::now_unix;
 
-pub const LATEST_VERSION: u32 = 3;
+pub const LATEST_VERSION: u32 = 4;
 
 static BAK_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -161,6 +161,12 @@ INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
     ON CONFLICT(key) DO UPDATE SET value = excluded.value;
 "#;
 
+const V4_SQL: &str = r#"
+ALTER TABLE projects ADD COLUMN confined INTEGER NOT NULL DEFAULT 0;
+INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+"#;
+
 struct Migration {
     version: u32,
     name: &'static str,
@@ -182,6 +188,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "handoff_timeout_secs",
         sql: V3_SQL,
+    },
+    Migration {
+        version: 4,
+        name: "project_confined",
+        sql: V4_SQL,
     },
 ];
 

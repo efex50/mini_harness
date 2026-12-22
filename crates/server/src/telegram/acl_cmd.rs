@@ -1,5 +1,5 @@
 //! Access-list commands: `/channel-token`, `/auth`, `/chats`, `/revoke-chat`, `/allow-user`,
-//! `/revoke-user`, `/users` and the `@username` binding flow.
+//! `/revoke-user`, `/users`, `/user_token` and the `@username` binding flow.
 //!
 //! Security contract (`AGENTS.md` §3):
 //! - Management commands: private Admin DM only, mutations behind a step-up button that is
@@ -18,6 +18,7 @@ use crate::fleet::tokens::AdminLevel;
 use crate::telegram::TelegramHub;
 use crate::telegram::acl::{
     Binding, CHANNEL_TOKEN_PREFIX, ChatCap, TelegramAcl, TokenOutcome, UserRole, UserTarget,
+    UserTokenInfo,
 };
 use crate::telegram::acl_target;
 use crate::telegram::auth::{TgPrincipal, audit_denied_action};
@@ -31,6 +32,7 @@ use crate::telegram::types::Message;
 const BIND_CARD_TTL: Duration = Duration::from_secs(crate::telegram::acl::CLAIM_TTL_SECS);
 
 const CHANNEL_TOKEN_USAGE: &str = "<code>/channel-token [operator|admin|notify]</code>";
+const USER_TOKEN_USAGE: &str = "<code>/user_token [ad] | list | revoke &lt;id&gt;</code>";
 const REVOKE_CHAT_USAGE: &str = "<code>/revoke-chat &lt;chat_id&gt;</code>";
 const ALLOW_USER_USAGE: &str = "<code>/allow_user &lt;@username|user_id&gt; [viewer|operator|admin]</code> (or reply to / mention a user)";
 const REVOKE_USER_USAGE: &str =
@@ -424,6 +426,8 @@ pub(crate) async fn handle_users(hub: &Arc<TelegramHub>, principal: &TgPrincipal
             Binding::Pending { .. } => ("-".to_string(), "pending"),
             Binding::Claimed { user_id, .. } => (user_id.to_string(), "awaiting confirmation"),
             Binding::Bound { user_id, .. } => (user_id.to_string(), "bound"),
+            // Listed by `/user_token list`.
+            Binding::Invite { .. } => continue,
         };
         let gap = if name_part.is_empty() { "" } else { " " };
         lines.push(format!(
@@ -442,6 +446,136 @@ pub(crate) async fn handle_users(hub: &Arc<TelegramHub>, principal: &TgPrincipal
             "users.txt",
         )
         .await;
+}
+
+fn expiry_text(unix_secs: u64) -> String {
+    format!(
+        "{} {:02}:{:02} UTC",
+        crate::knowledge::store::format_utc_date(unix_secs),
+        unix_secs % 86_400 / 3_600,
+        unix_secs % 3_600 / 60,
+    )
+}
+
+fn token_line(hub: &TelegramHub, token: &UserTokenInfo) -> String {
+    format!(
+        "• <code>{}</code> {} — son: {}",
+        hub.safe_html(&token.id),
+        hub.safe_html(token.label.as_deref().unwrap_or("-")),
+        expiry_text(token.expires_at),
+    )
+}
+
+/// `/user_token [name] | list | revoke <id>`: private Admin DM only.
+pub(crate) async fn handle_user_token(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    reply_to: i64,
+    args: &str,
+) {
+    let private_admin = principal.chat_id > 0
+        && principal.chat_id == principal.user_id
+        && principal.level == AdminLevel::Admin;
+    if !private_admin {
+        hub.core.audit.denied(
+            "tg.denied",
+            principal.audit_actor(),
+            None,
+            json!({ "command": "user_token", "chat_id": principal.chat_id }),
+            "admin + private chat required",
+        );
+        return;
+    }
+    let cfg = hub.config();
+    let now = now_unix();
+    let args = args.trim();
+    let words: Vec<&str> = args.split_whitespace().collect();
+    match words.as_slice() {
+        ["list"] => {
+            let tokens = hub.acl.user_tokens(now);
+            let mut lines = vec![format!("🎟 <b>Bekleyen tokenler ({})</b>", tokens.len())];
+            lines.extend(tokens.iter().map(|t| token_line(hub, t)));
+            let _ = hub
+                .send_rendered(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(reply_to),
+                    &lines.join("\n"),
+                    true,
+                    false,
+                    "user_tokens.txt",
+                )
+                .await;
+        }
+        ["revoke", id] => {
+            let html = match hub.acl.revoke_user_token(&cfg, id, principal.user_id, now) {
+                Ok(info) => {
+                    hub.core.audit.ok(
+                        "tg.user_token.revoke",
+                        principal.audit_actor(),
+                        Some(info.id.clone()),
+                        json!({ "token_id": info.id, "label": info.label }),
+                    );
+                    format!("✅ Token <code>{}</code> iptal edildi.", info.id)
+                }
+                Err(err) => format!("❌ {}", hub.safe_html(&err)),
+            };
+            reply(hub, principal, reply_to, html).await;
+        }
+        ["revoke", ..] => {
+            let html = format!("Kullanım: {USER_TOKEN_USAGE}");
+            reply(hub, principal, reply_to, html).await;
+        }
+        _ => {
+            let label = (!args.is_empty()).then_some(args);
+            let issued = match hub
+                .acl
+                .issue_user_token(&cfg, label, principal.user_id, now)
+            {
+                Ok(issued) => issued,
+                Err(err) => {
+                    let html = format!("❌ {}", hub.safe_html(&err));
+                    reply(hub, principal, reply_to, html).await;
+                    return;
+                }
+            };
+            hub.core.audit.ok(
+                "tg.user_token.issue",
+                principal.audit_actor(),
+                Some(issued.id.clone()),
+                json!({ "token_id": issued.id, "label": issued.label }),
+            );
+            // Sent verbatim: `safe_html` would redact the token.
+            let html = format!(
+                "🎟 <b>Kullanıcı tokeni</b> (tek kullanımlık, yalnızca görüntüleyici)\n\
+                 <code>{}</code>\n\
+                 Kimlik: <code>{}</code>\n\
+                 Son geçerlilik: {} (24 saat)\n\n\
+                 Kişiye iletin: botu açın, /start yazın, sonra \
+                 <code>/activate &lt;token&gt;</code> gönderin.",
+                issued.token,
+                issued.id,
+                expiry_text(issued.expires_at),
+            );
+            let sent = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    Some(reply_to),
+                    html,
+                    None,
+                )
+                .await;
+            // Nobody saw it, so it must not stay usable.
+            if sent.is_err()
+                && let Err(err) =
+                    hub.acl
+                        .revoke_user_token(&cfg, &issued.id, principal.user_id, now)
+            {
+                eprintln!("[telegram] could not drop an undelivered user token: {err}");
+            }
+        }
+    }
 }
 
 pub(crate) async fn handle_revoke_chat(

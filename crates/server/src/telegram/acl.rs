@@ -8,6 +8,8 @@
 //! - Authority follows the numeric `user_id`; a `@username` is only used to find the account
 //!   that then has to be confirmed by an admin.
 //! - Channel tokens live in memory only, as SHA-256 hashes.
+//! - User tokens survive restarts: an [`Binding::Invite`] entry in the ACL holds only the SHA-256
+//!   hash. It authorizes nothing; consuming it atomically yields a `Viewer`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -36,6 +38,11 @@ pub const CHANNEL_TOKEN_PREFIX: &str = "mhc_";
 pub const CHANNEL_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 pub const MAX_TOKENS_PER_ADMIN: usize = 3;
 pub const MAX_TOKENS_TOTAL: usize = 16;
+
+pub const USER_TOKEN_PREFIX: &str = "mhu_";
+pub const USER_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
+pub const MAX_USER_TOKENS_PER_ADMIN: usize = 10;
+pub const MAX_USER_TOKENS_TOTAL: usize = 32;
 
 /// Upper bound of what a dynamically registered chat may do.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,12 +148,21 @@ pub enum Binding {
         user_id: i64,
         bound_at: u64,
     },
+    /// An unused single-use user token. The entry's `added_by` is the issuer and its
+    /// `display_name` the label.
+    Invite {
+        /// Public handle for listing and revoking; unrelated to the token.
+        invite_id: String,
+        /// Lowercase hex SHA-256 of the token.
+        token_sha256: String,
+        expires_at: u64,
+    },
 }
 
 impl Binding {
     pub(crate) fn user_id(&self) -> Option<i64> {
         match self {
-            Self::Pending { .. } => None,
+            Self::Pending { .. } | Self::Invite { .. } => None,
             Self::Claimed { user_id, .. } | Self::Bound { user_id, .. } => Some(*user_id),
         }
     }
@@ -156,15 +172,15 @@ impl Binding {
             Self::Pending { username_lc, .. } | Self::Claimed { username_lc, .. } => {
                 Some(username_lc)
             }
-            Self::Bound { .. } => None,
+            Self::Bound { .. } | Self::Invite { .. } => None,
         }
     }
 
     fn expired(&self, now: u64) -> bool {
         match self {
-            Self::Pending { expires_at, .. } | Self::Claimed { expires_at, .. } => {
-                *expires_at <= now
-            }
+            Self::Pending { expires_at, .. }
+            | Self::Claimed { expires_at, .. }
+            | Self::Invite { expires_at, .. } => *expires_at <= now,
             Self::Bound { .. } => false,
         }
     }
@@ -228,6 +244,18 @@ impl AclFile {
             {
                 return Err("invalid pending username".to_string());
             }
+            if let Binding::Invite {
+                invite_id,
+                token_sha256,
+                ..
+            } = &user.binding
+                && (user.role != UserRole::Viewer
+                    || invite_id.is_empty()
+                    || token_sha256.len() != 64
+                    || !token_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err("invalid user token entry".to_string());
+            }
         }
         Ok(())
     }
@@ -287,6 +315,58 @@ pub struct Claim {
     pub role: UserRole,
 }
 
+/// A freshly issued user token. `token` is shown once and never stored; no `Debug` on purpose.
+pub struct IssuedUserToken {
+    pub token: String,
+    pub id: String,
+    pub label: Option<String>,
+    pub expires_at: u64,
+}
+
+/// An outstanding user token, without any secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserTokenInfo {
+    pub id: String,
+    pub label: Option<String>,
+    pub created_by: i64,
+    pub expires_at: u64,
+}
+
+impl UserTokenInfo {
+    fn from_entry(entry: &UserEntry) -> Option<Self> {
+        match &entry.binding {
+            Binding::Invite {
+                invite_id,
+                expires_at,
+                ..
+            } => Some(Self {
+                id: invite_id.clone(),
+                label: entry.display_name.clone(),
+                created_by: entry.added_by,
+                expires_at: *expires_at,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A consumed user token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activation {
+    pub token_id: String,
+    pub label: Option<String>,
+    pub issued_by: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivateError {
+    /// Unknown, expired, used or revoked, or its issuer is no longer an admin.
+    Invalid,
+    AlreadyActive,
+    /// Nothing was granted and the token is still usable.
+    Persist(String),
+}
+
 struct ChannelToken {
     hash: [u8; 32],
     cap: ChatCap,
@@ -306,6 +386,13 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
     out
+}
+
+fn sha256_hex(token: &str) -> String {
+    sha256(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn random_hex(bytes: usize) -> Result<String, String> {
@@ -810,6 +897,171 @@ impl TelegramAcl {
                 role,
             })
         })
+    }
+
+    /// Issues a single-use token that binds its first presenter as a `Viewer`.
+    pub fn issue_user_token(
+        &self,
+        cfg: &TelegramConfig,
+        label: Option<&str>,
+        by: i64,
+        now: u64,
+    ) -> Result<IssuedUserToken, String> {
+        self.require_admin(cfg, by)?;
+        let token = format!("{USER_TOKEN_PREFIX}{}", random_hex(16)?);
+        let id = random_hex(4)?;
+        let label =
+            label.and_then(|raw| crate::telegram::acl_target::sanitize_display_name(raw, None));
+        let expires_at = now.saturating_add(USER_TOKEN_TTL_SECS);
+        let entry = UserEntry {
+            binding: Binding::Invite {
+                invite_id: id.clone(),
+                token_sha256: sha256_hex(&token),
+                expires_at,
+            },
+            role: UserRole::Viewer,
+            added_by: by,
+            added_at: now,
+            display_username: None,
+            display_name: label.clone(),
+        };
+        self.mutate(now, |file| {
+            let invites = || {
+                file.users
+                    .iter()
+                    .filter(|u| matches!(u.binding, Binding::Invite { .. }))
+            };
+            if invites().count() >= MAX_USER_TOKENS_TOTAL
+                || invites().filter(|u| u.added_by == by).count() >= MAX_USER_TOKENS_PER_ADMIN
+            {
+                return Err("Too many unused user tokens; revoke one first.".to_string());
+            }
+            file.users.push(entry);
+            Ok(())
+        })?;
+        Ok(IssuedUserToken {
+            token,
+            id,
+            label,
+            expires_at,
+        })
+    }
+
+    /// Outstanding (unused, unexpired) user tokens.
+    pub fn user_tokens(&self, now: u64) -> Vec<UserTokenInfo> {
+        self.snapshot(now)
+            .users
+            .iter()
+            .filter_map(UserTokenInfo::from_entry)
+            .collect()
+    }
+
+    pub fn revoke_user_token(
+        &self,
+        cfg: &TelegramConfig,
+        id: &str,
+        by: i64,
+        now: u64,
+    ) -> Result<UserTokenInfo, String> {
+        self.require_admin(cfg, by)?;
+        self.restrict(now, |file| {
+            let (idx, info) = file
+                .users
+                .iter()
+                .enumerate()
+                .find_map(|(idx, u)| {
+                    UserTokenInfo::from_entry(u)
+                        .filter(|t| t.id == id)
+                        .map(|t| (idx, t))
+                })
+                .ok_or_else(|| "No such outstanding token.".to_string())?;
+            file.users.remove(idx);
+            Ok(info)
+        })
+    }
+
+    /// Consumes `token` and binds `user_id` as a `Viewer`. Check, bind and removal happen under
+    /// one lock and are committed only once saved, so a token works at most once and a failed
+    /// save neither grants access nor uses it up.
+    pub fn activate_user(
+        &self,
+        cfg: &TelegramConfig,
+        token: &str,
+        user_id: i64,
+        telegram_name: Option<&str>,
+        username: Option<&str>,
+        now: u64,
+    ) -> Result<Activation, ActivateError> {
+        if user_id <= 0 || !token.starts_with(USER_TOKEN_PREFIX) {
+            return Err(ActivateError::Invalid);
+        }
+        if cfg.find_user(user_id).is_some() {
+            return Err(ActivateError::AlreadyActive);
+        }
+        let hash = sha256_hex(token);
+        let username = username
+            .filter(|u| valid_username(u))
+            .map(str::to_ascii_lowercase);
+        let mut refused = None;
+        let result =
+            self.mutate(now, |file| {
+                let mut refuse = |why: ActivateError| {
+                    refused = Some(why);
+                    String::new()
+                };
+                if file.users.iter().any(
+                    |u| matches!(u.binding, Binding::Bound { user_id: id, .. } if id == user_id),
+                ) {
+                    return Err(refuse(ActivateError::AlreadyActive));
+                }
+                let mut found = None;
+                // No early exit: every entry is compared.
+                for (idx, u) in file.users.iter().enumerate() {
+                    if let Binding::Invite { token_sha256, .. } = &u.binding
+                        && constant_time_eq(token_sha256.as_bytes(), hash.as_bytes())
+                    {
+                        found = Some(idx);
+                    }
+                }
+                let Some(idx) = found else {
+                    return Err(refuse(ActivateError::Invalid));
+                };
+                let issuer = file.users[idx].added_by;
+                let issuer_is_admin = cfg.find_user(issuer).is_some()
+                || file.users.iter().any(|u| {
+                    u.role == UserRole::Admin
+                        && matches!(u.binding, Binding::Bound { user_id: id, .. } if id == issuer)
+                });
+                if !issuer_is_admin {
+                    return Err(refuse(ActivateError::Invalid));
+                }
+                let invite = file.users.remove(idx);
+                let Binding::Invite { invite_id, .. } = invite.binding else {
+                    return Err(refuse(ActivateError::Invalid));
+                };
+                // Drops an unconfirmed @username claim of the same account.
+                file.users.retain(|u| u.binding.user_id() != Some(user_id));
+                file.users.push(UserEntry {
+                    binding: Binding::Bound {
+                        user_id,
+                        bound_at: now,
+                    },
+                    role: UserRole::Viewer,
+                    added_by: issuer,
+                    added_at: now,
+                    display_username: username,
+                    display_name: invite
+                        .display_name
+                        .clone()
+                        .or_else(|| telegram_name.map(str::to_string)),
+                });
+                Ok(Activation {
+                    token_id: invite_id,
+                    label: invite.display_name,
+                    issued_by: issuer,
+                })
+            });
+        result.map_err(|e| refused.unwrap_or(ActivateError::Persist(e)))
     }
 
     /// `Pending` -> `Claimed` for the account currently holding `username`.

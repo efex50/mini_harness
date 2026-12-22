@@ -201,6 +201,7 @@ fn test_worker_hello(id: &str, nonce: &str, token: Option<&str>) -> WorkerHello 
             tg_relay: false,
             knowledge_relay: false,
             probe_subdir: false,
+            confined: false,
             scoped_tool_call: true,
         },
         auth_mode: None,
@@ -208,6 +209,62 @@ fn test_worker_hello(id: &str, nonce: &str, token: Option<&str>) -> WorkerHello 
         new_pubkey: None,
         worker_name: None,
     }
+}
+
+#[tokio::test]
+async fn confined_project_is_refused_on_a_worker_without_the_capability() {
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let mut hello = test_worker_hello("w-old", "n-old", None);
+    hello.caps.subdir = true;
+    let (srv, cli) = duplex(64 * 1024);
+    let (r, w) = tokio::io::split(srv);
+    let (cli_r, _cli_w) = tokio::io::split(cli);
+    let mut lines = BufReader::new(cli_r).lines();
+    let peer: SocketAddr = "127.0.0.1:50711".parse().unwrap();
+    let _worker = tokio::spawn(handle_worker(r, w, peer, Arc::clone(&state), hello));
+    let welcome: Welcome =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(welcome.ok);
+    while state.worker("w-old").is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    state
+        .projects
+        .create(
+            crate::projects::ProjectSpec::confined("u1", "U1", "w-old", "users/1", "claude"),
+            "test",
+        )
+        .unwrap();
+    let request = PromptRequest {
+        selector: "w-old".to_string(),
+        prompt: "work".to_string(),
+        backend: None,
+        model: None,
+        reasoning: None,
+        timeout_secs: 60,
+        queue_secs: 5,
+        show_thoughts: false,
+        advisor: None,
+        resume_session: None,
+    };
+    // The caller says nothing about confinement: it comes from the record.
+    let project = TaskProject {
+        project_id: "u1".to_string(),
+        subdir: "users/1".to_string(),
+        permission: PermissionMode::Ask,
+        net_policy: Default::default(),
+        podman_policy: Default::default(),
+        git_policy: Default::default(),
+        podman_limits: Default::default(),
+    };
+    let Err((code, msg)) = state
+        .start_prompt_with(&request, TaskOwner::Admin(0), None, None, Some(project))
+        .await
+    else {
+        panic!("a worker without `confined` must be refused");
+    };
+    assert_eq!(code, ERR_DENIED);
+    assert!(msg.contains("missing the `confined` capability"), "{msg}");
 }
 
 #[test]
@@ -2958,6 +3015,7 @@ async fn worker_files_caps_chunked_download_and_mismatch() {
                 overwrite: false,
                 mkdir: false,
                 mode: None,
+                subdir: None,
             },
         )
         .await
@@ -5180,16 +5238,19 @@ async fn worker_knowledge_call_rpc_derives_project_from_task_and_enforces_isolat
         }
     });
 
-    let _ = state.projects.create(
-        ProjectSpec {
-            id: "proj-a".to_string(),
-            name: "Project A".to_string(),
-            worker_id: "w-kb-a".to_string(),
-            subdir: ".".to_string(),
-            ..ProjectSpec::default()
-        },
-        "test",
-    );
+    state
+        .projects
+        .create(
+            ProjectSpec {
+                id: "proj-a".to_string(),
+                name: "Project A".to_string(),
+                worker_id: "w-kb-a".to_string(),
+                subdir: "proj-a".to_string(),
+                ..ProjectSpec::default()
+            },
+            "test",
+        )
+        .unwrap();
 
     let task_a = state
         .start_prompt_with(
@@ -5210,7 +5271,7 @@ async fn worker_knowledge_call_rpc_derives_project_from_task_and_enforces_isolat
             None,
             Some(TaskProject {
                 project_id: "proj-a".to_string(),
-                subdir: ".".to_string(),
+                subdir: "proj-a".to_string(),
                 permission: PermissionMode::Ask,
                 net_policy: Default::default(),
                 podman_policy: Default::default(),
@@ -5402,6 +5463,37 @@ async fn worker_knowledge_call_rpc_derives_project_from_task_and_enforces_isolat
             .outcome,
         KnowledgeCallOutcome::Err { .. }
     ));
+
+    // 5. Once the project is confined, its own previously readable page is refused too.
+    let project = state.projects.get("proj-a").unwrap();
+    let mut spec = ProjectSpec::confined(
+        "proj-a",
+        &project.name,
+        &project.worker_id,
+        &project.subdir,
+        "claude",
+    );
+    spec.permission = project.permission;
+    state.projects.update("proj-a", spec).unwrap();
+    let confined = state
+        .handle_knowledge_call(
+            &worker_a,
+            serde_json::to_value(KnowledgeCallParams {
+                req_id: 12,
+                task_id: run_a.task_id.clone(),
+                ticket: run_a.ticket.clone(),
+                args: json!({ "action": "get", "slug": "notes/a" }),
+            })
+            .unwrap(),
+        )
+        .await;
+    match serde_json::from_value::<KnowledgeCallResult>(confined)
+        .unwrap()
+        .outcome
+    {
+        KnowledgeCallOutcome::Err { message } => assert!(message.contains("confined"), "{message}"),
+        other => panic!("confined project must be refused, got {other:?}"),
+    }
 
     // Constant sanity check.
     assert_eq!(KNOWLEDGE_CALL, "fleet/knowledge_call");

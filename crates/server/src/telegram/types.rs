@@ -136,6 +136,9 @@ pub struct Message {
     pub text: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
+    /// Shared by the parts of one album.
+    #[serde(default)]
+    pub media_group_id: Option<String>,
     #[serde(default)]
     pub entities: Vec<MessageEntity>,
     #[serde(default)]

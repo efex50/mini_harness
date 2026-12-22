@@ -156,8 +156,12 @@ pub struct Project {
     pub created_at: u64,
     #[serde(default)]
     pub status: ProjectStatus,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confined: bool,
 }
 ```
+
+A `confined` project's tasks reach only its directory. The flag is set by `create`/`update` and never cleared; `manager.backend` is then required, escape mode is `deny`, and Podman, host git and `allow_outside_workspace` cannot be enabled (409), also under YOLO. The server refuses to start its tasks on a worker without `WorkerCaps.confined`.
 
 #### ProjectSpec
 
@@ -182,6 +186,12 @@ pub struct ProjectSpec {
     pub workflow_default: Option<String>,
     #[serde(default)]
     pub status: ProjectStatus,
+    #[serde(default)]
+    pub confined: bool,
+}
+
+impl ProjectSpec {
+    pub fn confined(id: &str, name: &str, worker_id: &str, subdir: &str, backend: &str) -> Self;
 }
 ```
 

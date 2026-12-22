@@ -33,6 +33,7 @@ Without `acp`: re-exports `harness_core::tools`, no `subagent`/fleet tools, and 
 | `.../connection.rs` / `control.rs` | Reconnect loop, hello/auth/welcome, caps, heartbeat; configure/health/control/logs/kill/updates |
 | `.../exec.rs` / `scoped_tool.rs` / `files.rs` | `harness/tool_call`, `harness/tool_{preflight,call}_v1`, exec stream/cancel; `files/*` with `WorkspaceGuard` |
 | `.../fleet_task.rs` / `sessions.rs` | acp tasks (subdir, resume, pushed skills) and session history |
+| `.../user_memory.rs` | confined tasks only: memory/artifact scaffold, memory block for new sessions, per-turn git history kept in `<data>/worker/user-memory` (outside the agent-writable directory), restore of `locked: true` files |
 | `.../scope.rs` / `policy_gate.rs` | Subdir/per-task/L2 grants; G14 policy + G15 leases + audit |
 | `.../tunnel.rs` / `pty_shell.rs` | Port forwarding + consent/access log; shell open/attach/close |
 | `.../managed.rs` / `state.rs` | Managed settings; log ring, running-task journal, path helpers |
@@ -67,6 +68,13 @@ Flows: **exec** streams base64 `fleet/exec_out`/`gap`, cancels via `watch`, clam
 * `subdir` must be relative, no `..`, inside the worker root and a directory; tasks get `auto-all`
   only with `--allow-project-auto-all`; pushed skills are in-memory, ≤32 / 64 KiB, hash-verified,
   never written to disk; host `user:` skills never loaded.
+* A `confined` task (personal workspaces) needs a `subdir` and bwrap (advertised as
+  `WorkerCaps.confined` only when both work). Whatever the flags say it has no outside access, grants,
+  `scope_request`, host git, Podman, `subagent` or `fleet`; terminals are refused. Its shells bind
+  only system directories and the project (no `.git`-file gitdir, no `~/.cargo`), with an env of
+  `PATH`, `HOME`, `LANG`, `TERM`, and never fall back to an unsandboxed shell. Network policy still
+  applies. This does not confine the ACP backend process on the server host.
+* `files/write` with `subdir` roots its guard at that directory.
 * Hash-chained audit log (`worker-audit.jsonl`) and employee access log (`access.jsonl`) record
   policy/lease/action/tunnel and session events; write failure or a missing access entry denies the
   operation (tunnel start fails closed).

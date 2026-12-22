@@ -6,6 +6,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "mht_",
     "mhi_",
     "mhc_",
+    "mhu_",
     "mh_",
     "sk-",
     "ghp_",
@@ -541,6 +542,14 @@ mod tests {
         assert_eq!(
             redact_secrets(&format!(r#"{{"token":"{tok}"}}"#)),
             r#"{"token":"[REDACTED]"}"#
+        );
+    }
+
+    #[test]
+    fn redacts_mhu_user_activation_tokens() {
+        assert_eq!(
+            redact_secrets("/activate mhu_0123456789abcdef0123456789abcdef"),
+            "/activate [REDACTED]"
         );
     }
 

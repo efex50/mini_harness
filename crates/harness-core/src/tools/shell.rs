@@ -140,6 +140,15 @@ fn effective_shell_command(command: &str) -> String {
     maybe_wrap_with_rtk(command, rtk_bin.as_deref())
 }
 
+/// A confined sandbox does not see the host's rtk binary, so its commands are never wrapped.
+fn guarded_shell_command(guard: &WorkspaceGuard, command: &str) -> String {
+    if guard.confined() {
+        command.to_string()
+    } else {
+        effective_shell_command(command)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BwrapCaps {
     pub available: bool,
@@ -229,7 +238,7 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
     }
 
     let started = Instant::now();
-    let command = effective_shell_command(&args.command);
+    let command = guarded_shell_command(guard, &args.command);
 
     let (mut cmd, sandbox_desc) =
         build_shell_command(guard, &cwd, &command, args.sandbox, net_mode).await?;
@@ -648,7 +657,7 @@ pub async fn run_shell_streaming(
     );
     let chunk_bytes = chunk_bytes.clamp(512, 1024 * 1024);
     let started = Instant::now();
-    let command = effective_shell_command(&args.command);
+    let command = guarded_shell_command(guard, &args.command);
 
     let (mut cmd, sandbox_desc) =
         build_shell_command(guard, &cwd, &command, args.sandbox, net_mode).await?;
@@ -1090,6 +1099,9 @@ const PASTA_ARGS: &[&str] = &[
     "none",
     "-U",
     "none",
+    // Name servers come from the bound resolv.conf; without this pasta warns on every command.
+    "--dns",
+    "none",
     "--quiet",
     "--",
 ];
@@ -1138,15 +1150,25 @@ fn sandbox_launcher(
     }
 }
 
-/// Filesystem view of the sandbox. Takes no network input on purpose: both network modes must
-/// see exactly the same files.
-fn build_bwrap_fs_args(
-    root: &Path,
-    scope_binds: &[(PathBuf, ScopeAccess)],
-    masked_dirs: &[PathBuf],
-    masked_files: &[PathBuf],
-) -> Vec<OsString> {
-    let mut args: Vec<OsString> = [
+/// systemd-resolved's stub file names only `127.0.0.53`, which does not exist in the sandbox's own
+/// network namespace. Its sibling lists the real upstream servers.
+fn resolv_conf_source(etc: &Path) -> PathBuf {
+    std::fs::canonicalize(etc)
+        .ok()
+        .filter(|target| target.file_name().is_some_and(|n| n == "stub-resolv.conf"))
+        .map(|target| target.with_file_name("resolv.conf"))
+        .filter(|upstream| upstream.is_file())
+        .unwrap_or_else(|| etc.to_path_buf())
+}
+
+/// Read-only system directories and the private `/dev`, `/proc` and `/tmp` of every sandbox.
+fn system_bind_args() -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--ro-bind-try"),
+        resolv_conf_source(Path::new("/etc/resolv.conf")).into_os_string(),
+        OsString::from("/etc/resolv.conf"),
+    ];
+    let fixed = [
         "--unshare-pid",
         "--die-with-parent",
         "--ro-bind",
@@ -1171,9 +1193,6 @@ fn build_bwrap_fs_args(
         "/etc/ca-certificates",
         "/etc/ca-certificates",
         "--ro-bind-try",
-        "/etc/resolv.conf",
-        "/etc/resolv.conf",
-        "--ro-bind-try",
         "/etc/hosts",
         "/etc/hosts",
         "--ro-bind-try",
@@ -1185,10 +1204,72 @@ fn build_bwrap_fs_args(
         "/proc",
         "--tmpfs",
         "/tmp",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
+    ];
+    args.extend(fixed.iter().map(OsString::from));
+    args
+}
+
+/// Public system data that common tools need in a confined sandbox (TLS trust store on
+/// RPM-based hosts, library cache, fonts, time zone). Never credentials or private keys.
+const CONFINED_ETC_PATHS: &[&str] = &[
+    "/etc/pki/tls/certs",
+    "/etc/pki/tls/openssl.cnf",
+    "/etc/pki/ca-trust",
+    "/etc/crypto-policies",
+    "/etc/ld.so.cache",
+    "/etc/fonts",
+    "/etc/localtime",
+];
+
+fn require_bwrap_for_confined(confined: bool, bwrap: bool) -> anyhow::Result<()> {
+    if confined && !bwrap {
+        bail!(
+            "shell refused: a confined project requires bubblewrap (bwrap), which is not available"
+        );
+    }
+    Ok(())
+}
+
+/// Filesystem view of a confined sandbox. No bind *source* below the workspace root other than
+/// the root itself: nothing the agent writes (a `.git` file, a symlink) can widen the view.
+fn build_confined_bwrap_fs_args(
+    root: &Path,
+    masked_dirs: &[PathBuf],
+    masked_files: &[PathBuf],
+) -> anyhow::Result<Vec<OsString>> {
+    let mut args = system_bind_args();
+    for path in CONFINED_ETC_PATHS {
+        args.extend(["--ro-bind-try", path, path].map(OsString::from));
+    }
+    args.push(OsString::from("--bind"));
+    args.push(root.as_os_str().to_owned());
+    args.push(root.as_os_str().to_owned());
+    // Skills stay unwritable: an empty host directory is mounted over them.
+    let empty = empty_ro_mount_source().context("could not protect workspace skill directories")?;
+    for rel in PROTECTED_SKILL_DIRS {
+        if !ancestors_are_dirs_or_absent(root, Path::new(rel)) {
+            bail!(
+                "shell refused: invalid workspace protection path {}",
+                root.join(rel).display()
+            );
+        }
+        args.push(OsString::from("--ro-bind"));
+        args.push(empty.clone().into_os_string());
+        args.push(root.join(rel).into_os_string());
+    }
+    append_mask_args(&mut args, masked_dirs, masked_files);
+    Ok(args)
+}
+
+/// Filesystem view of the sandbox. Takes no network input on purpose: both network modes must
+/// see exactly the same files.
+fn build_bwrap_fs_args(
+    root: &Path,
+    scope_binds: &[(PathBuf, ScopeAccess)],
+    masked_dirs: &[PathBuf],
+    masked_files: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args = system_bind_args();
     args.extend(workspace_bind_args(root, true));
     args.extend(protected_skill_bind_args(root, true));
     args.extend(protected_secret_policy_bind_args(root));
@@ -1470,6 +1551,18 @@ fn apply_interactive_env(c: &mut Command, home: &Path) {
         .env("PS1", "\\u@\\h:\\w\\$ ");
 }
 
+/// The whole environment of a confined shell, whatever the network mode.
+fn apply_confined_env(c: &mut Command, home: &Path, term: &str) {
+    c.env_clear()
+        .env(
+            "PATH",
+            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+        )
+        .env("HOME", home)
+        .env("LANG", "C.UTF-8")
+        .env("TERM", term);
+}
+
 async fn build_sandboxed_command(
     guard: &WorkspaceGuard,
     cwd: &Path,
@@ -1477,12 +1570,14 @@ async fn build_sandboxed_command(
     sandbox: Option<bool>,
     net: NetMode,
 ) -> anyhow::Result<(Command, &'static str)> {
-    let confine = !guard.allow_outside() || sandbox == Some(true);
+    let confined = guard.confined();
+    let confine = confined || !guard.allow_outside() || sandbox == Some(true);
     let caps = if confine {
         bwrap_caps().await
     } else {
         BwrapCaps::default()
     };
+    require_bwrap_for_confined(confined, caps.available)?;
     require_bwrap_for_grants(confine, caps.available, guard.has_active_grants())?;
     if confine && net == NetMode::UserNet && !caps.available {
         bail!("network unavailable: a confined shell with network requires bubblewrap (bwrap)");
@@ -1510,15 +1605,27 @@ async fn build_sandboxed_command(
             &masked_dirs,
         );
         masked_dirs.extend(secret_masks.dirs);
-        c.args(build_bwrap_fs_args(
-            guard.root(),
-            &scope_binds,
-            &masked_dirs,
-            &secret_masks.files,
-        ));
+        c.args(if confined {
+            build_confined_bwrap_fs_args(guard.root(), &masked_dirs, &secret_masks.files)?
+        } else {
+            build_bwrap_fs_args(
+                guard.root(),
+                &scope_binds,
+                &masked_dirs,
+                &secret_masks.files,
+            )
+        });
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
         match program {
+            ShellProgram::Command(command) if confined => {
+                c.args(["sh", "-c"]).arg(command);
+                apply_confined_env(&mut c, guard.root(), "dumb");
+            }
+            ShellProgram::Interactive if confined => {
+                c.args(interactive_shell_argv());
+                apply_confined_env(&mut c, guard.root(), "xterm-256color");
+            }
             ShellProgram::Command(command) => {
                 if net == NetMode::UserNet {
                     // With a way out, host credentials in the environment could be sent away.
@@ -1971,6 +2078,10 @@ impl TerminalManager {
     ) -> anyhow::Result<String> {
         if command.trim().is_empty() {
             bail!("terminal command cannot be empty");
+        }
+        // Terminals run on the host, outside bwrap.
+        if self.guard.confined() {
+            bail!("terminal refused: not available in a confined project");
         }
 
         let raw_cwd = cwd.as_deref().unwrap_or(".");
@@ -3209,5 +3320,150 @@ mod tests {
         assert!(!out.contains("CUSTOM_SECRET"), "{out}");
         assert!(!out.contains("alice"), "{out}");
         assert!(out.contains("ok=visible"), "{out}");
+    }
+
+    fn confined_guard(root: &Path) -> WorkspaceGuard {
+        let scope = crate::tools::ScopeSet::new();
+        scope.set_confined();
+        WorkspaceGuard::with_scope(root.to_path_buf(), false, scope).unwrap()
+    }
+
+    /// `users/a` (the workspace), a sibling user and a host file, outside the sandbox `/tmp`.
+    fn confined_layout() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("users/a");
+        let sibling = base.join("users/b");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("note.txt"), "sibling-data").unwrap();
+        std::fs::write(base.join("host.txt"), "host-data").unwrap();
+        (dir, base, ws, sibling)
+    }
+
+    fn mentions(args: &[OsString], path: &Path) -> bool {
+        args.iter().any(|a| a.as_os_str() == path.as_os_str())
+    }
+
+    #[test]
+    fn confined_args_ignore_a_git_file_pointing_outside() {
+        let (_dir, base, ws, _) = confined_layout();
+        let outside = base.join("users");
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", outside.display())).unwrap();
+        assert!(mentions(&build_bwrap_fs_args(&ws, &[], &[], &[]), &outside));
+        let args = build_confined_bwrap_fs_args(&ws, &[], &[]).unwrap();
+        assert!(!mentions(&args, &outside), "{args:?}");
+    }
+
+    #[test]
+    fn confined_args_never_bind_the_rust_toolchain() {
+        let (_dir, _, ws, _) = confined_layout();
+        let args = build_confined_bwrap_fs_args(&ws, &[], &[]).unwrap();
+        for name in [".cargo", ".rustup"] {
+            assert!(
+                !args.iter().any(|a| Path::new(a).ends_with(name)),
+                "{name}: {args:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_args_refuse_a_symlinked_skill_directory() {
+        let (_dir, base, ws, _) = confined_layout();
+        std::os::unix::fs::symlink(&base, ws.join(".mini_harness")).unwrap();
+        let err = build_confined_bwrap_fs_args(&ws, &[], &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid workspace protection path"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn confined_shell_has_no_fallback_without_bwrap() {
+        let err = require_bwrap_for_confined(true, false).unwrap_err();
+        assert!(err.to_string().contains("requires bubblewrap"), "{err:#}");
+        assert!(require_bwrap_for_confined(true, true).is_ok());
+        assert!(require_bwrap_for_confined(false, false).is_ok());
+    }
+
+    #[test]
+    fn confined_scope_refuses_grants_and_host_tools() {
+        let (_dir, base, ws, _) = confined_layout();
+        let scope = crate::tools::ScopeSet::new();
+        scope.set_git_policy(GitPolicy::On);
+        scope.set_podman_policy(PodmanPolicy::On);
+        scope.set_confined();
+        let guard = WorkspaceGuard::with_scope(ws.clone(), true, scope.clone()).unwrap();
+        assert!(!guard.allow_outside());
+        assert_eq!(scope.git_policy(), GitPolicy::Off);
+        assert_eq!(scope.podman_policy(), PodmanPolicy::Off);
+        assert!(scope.attenuate(&ws).is_confined());
+        let err = scope
+            .insert(crate::tools::ScopeGrant {
+                grant_id: "g".into(),
+                path: base.join("host.txt"),
+                access: ScopeAccess::Read,
+                origin: crate::tools::GrantOrigin::Lease,
+                task_id: "t".into(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+                max_uses: None,
+                uses: 0,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("confined"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolv_conf_skips_the_systemd_stub() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let stub = base.join("stub-resolv.conf");
+        let etc = base.join("etc-resolv.conf");
+        std::fs::write(&stub, "nameserver 127.0.0.53\n").unwrap();
+        std::os::unix::fs::symlink(&stub, &etc).unwrap();
+        assert_eq!(resolv_conf_source(&etc), etc, "no upstream file");
+        let upstream = base.join("resolv.conf");
+        std::fs::write(&upstream, "nameserver 192.0.2.1\n").unwrap();
+        assert_eq!(resolv_conf_source(&etc), upstream);
+        assert_eq!(resolv_conf_source(&upstream), upstream);
+    }
+
+    #[tokio::test]
+    async fn confined_shell_sees_only_its_workspace_and_a_minimal_env() {
+        if !bwrap_caps().await.available {
+            return;
+        }
+        let (_dir, base, ws, sibling) = confined_layout();
+        std::os::unix::fs::symlink(base.join("host.txt"), ws.join("link")).unwrap();
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", sibling.display())).unwrap();
+        let guard = confined_guard(&ws);
+        let command = format!(
+            "cat {} {} link; echo ws-data > mine.txt; cat mine.txt; env",
+            sibling.join("note.txt").display(),
+            base.join("host.txt").display(),
+        );
+        let out = run_shell(
+            &guard,
+            ShellArgs {
+                command,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!out.contains("sibling-data"), "{out}");
+        assert!(!out.contains("host-data"), "{out}");
+        assert!(out.contains("No such file"), "{out}");
+        assert!(out.contains("ws-data"), "{out}");
+        // Set by cargo for every test process, so it shows whether the env was cleared.
+        assert!(!out.contains("CARGO_MANIFEST_DIR"), "{out}");
+        assert!(out.contains(&format!("HOME={}", ws.display())), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("mine.txt")).unwrap(),
+            "ws-data\n"
+        );
     }
 }

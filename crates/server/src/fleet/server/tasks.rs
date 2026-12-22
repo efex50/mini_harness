@@ -135,6 +135,23 @@ impl FleetState {
                 ),
             ));
         }
+        // Confinement comes from the project record, never from the caller.
+        let confined_subdir = project
+            .as_ref()
+            .and_then(|p| self.projects.get(&p.project_id))
+            .filter(|record| record.confined)
+            .map(|record| record.subdir);
+        let confined = confined_subdir.is_some();
+        // An older worker would ignore `confined` and leave the filesystem open.
+        if confined && !worker.caps().confined {
+            return Err((
+                ERR_DENIED,
+                format!(
+                    "worker `{}` cannot run confined projects (missing the `confined` capability)",
+                    worker.info.id
+                ),
+            ));
+        }
         if req.resume_session.is_some() && !worker.info.caps.sessions {
             return Err((
                 ERR_WORKER_BUSY,
@@ -247,27 +264,35 @@ impl FleetState {
             show_thoughts: req.show_thoughts,
             advisor: req.advisor.clone(),
             resume_session: req.resume_session.clone(),
-            subdir: project.as_ref().map(|p| p.subdir.clone()),
+            subdir: confined_subdir.or_else(|| project.as_ref().map(|p| p.subdir.clone())),
             scope_grants: Vec::new(),
             permission: project.as_ref().map(|p| p.permission),
             net_policy: project.as_ref().map(|p| p.net_policy).unwrap_or_default(),
             podman_policy: project
                 .as_ref()
+                .filter(|_| !confined)
                 .map(|p| p.podman_policy)
                 .unwrap_or_default(),
-            git_policy: project.as_ref().map(|p| p.git_policy).unwrap_or_default(),
+            git_policy: project
+                .as_ref()
+                .filter(|_| !confined)
+                .map(|p| p.git_policy)
+                .unwrap_or_default(),
             podman_limits: project
                 .as_ref()
                 .map(|p| p.podman_limits.clamped())
                 .unwrap_or_default(),
             origin: origin.filter(|_| worker.caps().tg_relay),
+            // The knowledge base is shared across projects; confined users never see it.
             knowledge_enabled: project.is_some()
+                && !confined
                 && worker.caps().knowledge_relay
                 && self.main_hub().is_some(),
             allow_outside_workspace: project.as_ref().is_some_and(|p| {
                 self.projects
                     .effective_allow_outside_workspace(&p.project_id)
             }),
+            confined,
         };
         let run_payload = serde_json::to_value(&run_params)
             .map_err(|e| (-32000, format!("failed to serialize run_task params: {e}")))?;

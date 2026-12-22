@@ -437,8 +437,11 @@ impl InboundRateLimiter {
     pub fn new(max_per_window: usize, window: Duration) -> Self;
     pub fn check_and_record(&self, user_id: i64) -> bool;
     pub fn check_and_record_at(&self, user_id: i64, now: Instant) -> bool;
+    pub fn check_and_record_album_at( &self, user_id: i64, media_group_id: &str, now: Instant, ) -> bool;
 }
 ```
+
+The parts of one album (`media_group_id`) share a slot; one slot covers at most 10 parts.
 
 Related server types — [`AdminLevel`](../fleet/API.md#adminlevel), [`AdminPrincipal`](../admin/API.md#adminprincipal), [`AuditActor`](../fleet/API.md#auditactor), [`AuditLog`](../fleet/API.md#auditlog), [`TelegramAcl`](#telegramacl), [`TelegramConfig`](#telegramconfig), [`Update`](#update).
 
@@ -835,6 +838,10 @@ pub async fn handle_authorized_update( hub: &Arc<TelegramHub>, update: Update, p
 - `is_addressed_to_bot` — Whether a message is meant for the bot. Always true in private chats. In groups it takes a mention, a reply to one of the bot's messages or a command not aimed at another bot. This only ever filters: it grants nothing.
 - `parse_message_command` — Parses an inbound message according to DM vs group routing rules.  In groups (`chat.id < 0`), privacy mode stays ON: only `/cmd` (optionally `/cmd@botname`), `@botname` mentions, and replies to bot messages are processed. `/steer! <text>` is recognized from raw text (Telegram command names cannot contain `!`) and parses to `Interrupt`; `/interrupt`, `/steer` and `/queue` parse through the command table.
 
+- `/user_token [name]`, `/user_token list`, `/user_token revoke <id>` (private Admin DM only): single-use `mhu_` token, 24 h, max 10 outstanding per admin / 32 total, binds the first presenter as viewer. Unknown private users get replies only to `/start` (3/hour, 60/hour overall) and `/activate <token>` (5 per 15 min, 100 overall), silent beyond that. Audit: `tg.user_token.issue`, `tg.user_token.revoke`, `tg.user.activate`.
+- Users below Admin who are not named in `serve.toml` have only `/start`, `/help`, `/ask`, `/cancel`, messages and files, all served by their own confined project `u<user_id>` (`mini_harness/users/<user_id>`, audit `tg.user_workspace.create` / `tg.user_workspace.unavailable`). `/steer`, `/interrupt` and `/queue` answer that they are unavailable; every other command is denied (`tg.denied`). `/run` and `/exec` require Admin.
+- `/cancel` also drops the sender's pending album batch and queued project messages. A message sent while the chat's project turn runs is queued and answered in one following turn.
+
 #### ParsedCommand
 
 Parsed command or agent prompt extracted from an authorized Telegram `Message`.
@@ -873,6 +880,7 @@ pub enum ParsedCommand {
     AllowUser { args: String },
     RevokeUser { args: String },
     Users,
+    UserToken { args: String },
     Run { worker_id: String, task: String },
     Exec { worker_id: String, command: String },
     Ask { prompt: String },
@@ -1078,10 +1086,7 @@ pub fn has_media(msg: &Message) -> bool;
 pub fn media_dir(data_dir: Option<&Path>) -> PathBuf;
 pub fn sweep(dir: &Path);
 pub fn quoted_text_block(msg: &Message) -> Option<String>;
-pub async fn collect( hub: &Arc<TelegramHub>, msg: &Message, capabilities: &Value, agent: Option<(BackendPreset, Option<&str>)>, ) -> Result<MediaInput, String>;
 ```
-
-- `collect` — Downloads the media of `msg`, if any. `capabilities` are the receiving agent's ACP prompt capabilities (`Null` when it cannot take content blocks).  `agent` is the active agent's `(backend, model)`; `None` means native blocks cannot be delivered at all (text-only path), so only the media readers / notes apply.
 
 #### MediaInput
 
@@ -1092,6 +1097,19 @@ What a message's media adds to the prompt.
 pub struct MediaInput {
     pub text: String,
     pub blocks: Vec<Value>,
+    pub file: Option<StoredFile>,
+}
+```
+
+#### StoredFile
+
+A downloaded attachment in the private media directory. Inlined text documents are stored redacted so they can be referred to by path.
+
+```rust
+#[derive(Debug, Clone)]
+pub struct StoredFile {
+    pub name: String,
+    pub path: PathBuf,
 }
 ```
 
@@ -1610,6 +1628,8 @@ pub struct Message {
     pub text: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
+    #[serde(default)]
+    pub media_group_id: Option<String>,
     #[serde(default)]
     pub entities: Vec<MessageEntity>,
     #[serde(default)]

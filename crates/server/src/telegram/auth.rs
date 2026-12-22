@@ -24,6 +24,8 @@ use crate::telegram::types::Update;
 pub const INBOUND_RATE_LIMIT_MAX: usize = 10;
 pub const INBOUND_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_USERS: usize = 1024;
+/// Album parts covered by one rate-limit slot.
+const ALBUM_PARTS_PER_SLOT: usize = 10;
 
 /// Verified Telegram principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,8 @@ pub struct InboundRateLimiter {
     max_per_window: usize,
     window: Duration,
     entries: Mutex<HashMap<i64, VecDeque<Instant>>>,
+    /// `(user_id, media_group_id)` to `(parts still covered, slot time)`.
+    albums: Mutex<HashMap<(i64, String), (usize, Instant)>>,
 }
 
 impl Default for InboundRateLimiter {
@@ -75,11 +79,43 @@ impl InboundRateLimiter {
             max_per_window: max_per_window.max(1),
             window,
             entries: Mutex::new(HashMap::new()),
+            albums: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn check_and_record(&self, user_id: i64) -> bool {
         self.check_and_record_at(user_id, Instant::now())
+    }
+
+    /// Like [`Self::check_and_record_at`], but the parts of one album share a slot.
+    pub fn check_and_record_album_at(
+        &self,
+        user_id: i64,
+        media_group_id: &str,
+        now: Instant,
+    ) -> bool {
+        let mut albums = self
+            .albums
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        albums.retain(|_, (_, at)| now.saturating_duration_since(*at) < self.window);
+        let key = (user_id, media_group_id.to_string());
+        if let Some((left, _)) = albums.get_mut(&key)
+            && *left > 0
+        {
+            *left -= 1;
+            return true;
+        }
+        if !self.check_and_record_at(user_id, now) {
+            return false;
+        }
+        if albums.len() >= MAX_TRACKED_USERS
+            && let Some(k) = albums.keys().next().cloned()
+        {
+            albums.remove(&k);
+        }
+        albums.insert(key, (ALBUM_PARTS_PER_SLOT - 1, now));
+        true
     }
 
     pub fn check_and_record_at(&self, user_id: i64, now: Instant) -> bool {
@@ -363,7 +399,15 @@ pub fn resolve_principal_with_acl(
         return None;
     }
 
-    if !limiter.check_and_record(from.id) {
+    let media_group_id = update
+        .message
+        .as_ref()
+        .and_then(|m| m.media_group_id.as_deref());
+    let within_limit = match media_group_id {
+        Some(group) => limiter.check_and_record_album_at(from.id, group, Instant::now()),
+        None => limiter.check_and_record(from.id),
+    };
+    if !within_limit {
         audit_denied(
             audit,
             Some(chat.id),

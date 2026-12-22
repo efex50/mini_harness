@@ -1580,6 +1580,7 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         origin: None,
         knowledge_enabled: false,
         allow_outside_workspace: false,
+        confined: false,
     };
     let (sr, err_msg) =
         execute_fleet_task(&rt, bad_params, crx, Arc::clone(&sid_slot), &mut None).await;
@@ -1609,6 +1610,7 @@ async fn worker_rpc_sessions_and_execute_resume_validation() {
         origin: None,
         knowledge_enabled: false,
         allow_outside_workspace: false,
+        confined: false,
     };
     let (sr, err_msg) = execute_fleet_task(&rt, no_hist_params, crx2, sid_slot, &mut None).await;
     assert!(sr.is_none());
@@ -4439,6 +4441,7 @@ async fn execute_fleet_task_retries_on_in_band_quota_and_succeeds_on_next_accoun
         origin: None,
         knowledge_enabled: false,
         allow_outside_workspace: false,
+        confined: false,
     };
 
     let (stop_reason, err_msg) =
@@ -4665,6 +4668,7 @@ async fn execute_fleet_task_failover_closes_old_conn_and_retries_transient_busy(
         origin: None,
         knowledge_enabled: false,
         allow_outside_workspace: false,
+        confined: false,
     };
 
     let (stop_reason, err_msg) =
@@ -4683,4 +4687,98 @@ async fn execute_fleet_task_failover_closes_old_conn_and_retries_transient_busy(
 
     srv.abort();
     task.abort();
+}
+
+#[cfg(feature = "acp")]
+fn confined_params(subdir: Option<&str>) -> RunTaskParams {
+    let mut params: RunTaskParams = serde_json::from_value(json!({
+        "task_id": "t-confined",
+        "ticket": "tk",
+        "prompt": "hi",
+        "confined": true,
+    }))
+    .expect("minimal params");
+    params.subdir = subdir.map(str::to_string);
+    params
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn confined_task_requires_a_subdir_and_bwrap() {
+    let err = check_confined_task(&confined_params(None), true).unwrap_err();
+    assert!(err.contains("project subdir is required"), "{err}");
+    let err = check_confined_task(&confined_params(Some("users/a")), false).unwrap_err();
+    assert!(err.contains("requires bubblewrap"), "{err}");
+    assert!(check_confined_task(&confined_params(Some("users/a")), true).is_ok());
+
+    let mut open = confined_params(None);
+    open.confined = false;
+    assert!(check_confined_task(&open, false).is_ok());
+}
+
+#[cfg(feature = "acp")]
+#[test]
+fn confined_task_drops_subagent_and_ignores_allow_outside() {
+    let mut tools: Vec<String> = ["ls", "read", "edit", "search", "shell", "subagent", "fleet"]
+        .map(str::to_string)
+        .to_vec();
+    restrict_task_tools(&mut tools, true, false);
+    assert_eq!(tools, ["ls", "read", "edit", "search", "shell"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = confined_params(Some("users/a"));
+    params.allow_outside_workspace = true;
+    params.git_policy = harness_core::net_policy::GitPolicy::On;
+    let scope = build_task_scope(&params);
+    assert_eq!(scope.git_policy(), harness_core::net_policy::GitPolicy::Off);
+    let guard = WorkspaceGuard::with_scope(dir.path().to_path_buf(), true, scope).unwrap();
+    assert!(guard.confined());
+    assert!(!guard.allow_outside());
+}
+
+#[cfg(unix)]
+#[test]
+fn files_write_with_subdir_cannot_leave_it_through_a_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("users/a");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, project.join("uploads")).unwrap();
+    // The worker itself may write anywhere; a subdir write still may not.
+    let worker = WorkspaceGuard::new(dir.path().to_path_buf(), true).unwrap();
+    let guard = files_write_guard(&worker, Some("users/a")).unwrap();
+
+    let params = |path: &str| -> FileWriteParams {
+        serde_json::from_value(json!({
+            "upload_id": "u1",
+            "path": path,
+            "offset": 0,
+            "b64": "aGk=",
+            "final_chunk": true,
+            "mkdir": true,
+            // sha256("hi"), required on the final chunk
+            "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+            "subdir": "users/a",
+        }))
+        .unwrap()
+    };
+    let Err((_, msg)) = files_write_blocking(&guard, None, params("uploads/f.txt")) else {
+        panic!("a symlinked directory must not redirect the write");
+    };
+    assert!(msg.contains("escapes workspace root"), "{msg}");
+    assert!(!outside.join("f.txt").exists());
+
+    if let Err((_, msg)) = files_write_blocking(&guard, None, params("in/deep/f.txt")) {
+        panic!("a normal nested write must succeed: {msg}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.join("in/deep/f.txt")).unwrap(),
+        "hi"
+    );
+
+    let Err((_, msg)) = files_write_guard(&worker, Some("../outside")) else {
+        panic!("`..` must be refused");
+    };
+    assert!(msg.contains("without `..`"), "{msg}");
 }

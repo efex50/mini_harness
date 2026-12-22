@@ -92,6 +92,7 @@ fn fresh_open_configures_wal_pragmas_and_private_permissions() {
         created_by: "test".into(),
         created_at: 1_700_000_000,
         status: crate::projects::ProjectStatus::Active,
+        confined: false,
     })
     .unwrap();
 
@@ -159,23 +160,19 @@ fn v1_to_v2_migration_creates_0600_backup_and_preserves_data() {
             })
             .unwrap();
 
+        // Raw insert: `upsert_project` writes columns added after v1.
         db_v1
-            .upsert_project(&crate::projects::Project {
-                id: "legacy-proj".into(),
-                name: "Legacy".into(),
-                worker_id: "w-9".into(),
-                subdir: "legacy".into(),
-                manager: Default::default(),
-                manager_session_id: Some("sess-1".into()),
-                permission: ProjectPermission {
-                    mode: PermissionMode::AutoRead,
-                    unattended_until: None,
-                },
-                escape: EscapePolicy::default(),
-                workflow_default: Some("direct".into()),
-                created_by: "op".into(),
-                created_at: 1_700_000_010,
-                status: crate::projects::ProjectStatus::Active,
+            .with_conn_mut(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (
+                        id, name, worker_id, subdir, status, manager_session_id,
+                        workflow_default, created_by, created_at, manager_json,
+                        permission_json, escape_json
+                     ) VALUES ('legacy-proj', 'Legacy', 'w-9', 'legacy', 'active', 'sess-1',
+                        'direct', 'op', 1700000010, '{}', '{\"mode\":\"auto-read\"}', '{}')",
+                    rusqlite::params![],
+                )?;
+                Ok(())
             })
             .unwrap();
 
@@ -259,12 +256,17 @@ fn v1_to_v2_migration_creates_0600_backup_and_preserves_data() {
         })
         .unwrap();
 
-    let projects = db_v2.load_projects().unwrap();
-    assert_eq!(projects["legacy-proj"].worker_id, "w-9");
-    assert_eq!(
-        projects["legacy-proj"].manager_session_id.as_deref(),
-        Some("sess-1")
-    );
+    db_v2
+        .with_conn(|conn| {
+            let row: (String, Option<String>) = conn.query_row(
+                "SELECT worker_id, manager_session_id FROM projects WHERE id='legacy-proj'",
+                rusqlite::params![],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row, ("w-9".to_string(), Some("sess-1".to_string())));
+            Ok(())
+        })
+        .unwrap();
     let schedules = db_v2.load_schedules().unwrap();
     assert_eq!(schedules.len(), 1);
     assert_eq!(schedules[0].id, "sch-v1");
@@ -322,7 +324,7 @@ fn v2_to_v3_migration_persists_handoff_timeout_secs() {
             .unwrap();
     }
 
-    // 2. Reopen with latest (v3): creates 0600 v2 backup, migrates to v3, preserves legacy row.
+    // 2. Reopen with latest: creates 0600 v2 backup, migrates forward, preserves legacy row.
     let db_v3 = ServerDb::open(&db_path).unwrap();
     let bak = backup_path(&db_path, 2);
     assert!(bak.exists(), "expected v2 backup at {}", bak.display());
@@ -331,9 +333,9 @@ fn v2_to_v3_migration_persists_handoff_timeout_secs() {
 
     db_v3
         .with_conn(|conn| {
-            assert_eq!(current_version(conn)?, 3);
+            assert_eq!(current_version(conn)?, LATEST_VERSION);
             let applied = list_applied_migrations(conn)?;
-            assert_eq!(applied.len(), 3);
+            assert_eq!(applied.len(), LATEST_VERSION as usize);
             assert_eq!(applied[2].0, 3);
             assert_eq!(applied[2].1, "handoff_timeout_secs");
             let meta_ver: String = conn.query_row(
@@ -341,7 +343,7 @@ fn v2_to_v3_migration_persists_handoff_timeout_secs() {
                 rusqlite::params![],
                 |r| r.get(0),
             )?;
-            assert_eq!(meta_ver, "3");
+            assert_eq!(meta_ver, LATEST_VERSION.to_string());
             Ok(())
         })
         .unwrap();
@@ -1191,4 +1193,32 @@ fn parse_account_backend_exact_roundtrip_and_rejects_unknown_or_mixed_case() {
             "expected FromSqlConversionFailure for {bad_backend:?}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn confined_project_flag_migrates_to_false_and_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DB_FILE_NAME);
+    {
+        let db_v3 = ServerDb::open_at_version(&db_path, 3).unwrap();
+        db_v3
+            .with_conn_mut(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (
+                        id, name, worker_id, subdir, status, created_by, created_at,
+                        manager_json, permission_json, escape_json
+                     ) VALUES ('old', 'Old', 'w', 'old', 'active', 'op', 1,
+                        '{}', '{\"mode\":\"ask\"}', '{}')",
+                    rusqlite::params![],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let db = ServerDb::open(&db_path).unwrap();
+    let mut project = db.load_projects().unwrap().remove("old").unwrap();
+    assert!(!project.confined);
+    project.confined = true;
+    db.upsert_project(&project).unwrap();
+    assert!(db.load_projects().unwrap()["old"].confined);
 }

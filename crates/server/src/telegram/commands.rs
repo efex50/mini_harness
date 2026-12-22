@@ -183,6 +183,12 @@ define_commands! {
         menu: true,
         description: "Yetkili kullanicilari listele",
     },
+    UserToken => {
+        name: "user_token",
+        aliases: ["user-token"],
+        menu: true,
+        description: "Kullanici davet tokeni uret/listele/iptal (Admin DM)",
+    },
     Workers => {
         name: "workers",
         menu: false,
@@ -228,6 +234,11 @@ define_commands! {
         name: "start",
         menu: false,
         description: "Start bot interaction or claim user binding",
+    },
+    Activate => {
+        name: "activate",
+        menu: false,
+        description: "Davet tokeni ile bot erisimini ac",
     },
 }
 
@@ -295,7 +306,7 @@ mod tests {
     #[test]
     fn menu_commands_pass_bot_command_validation() {
         let menu = menu_commands();
-        assert_eq!(menu.len(), 22);
+        assert_eq!(menu.len(), 23);
         BotCommand::validate_list(&menu).unwrap();
 
         let names: Vec<&str> = menu.iter().map(|c| c.command.as_str()).collect();
@@ -324,6 +335,7 @@ mod tests {
                 "allow_user",
                 "revoke_user",
                 "users",
+                "user_token",
             ]
         );
     }
@@ -371,6 +383,9 @@ mod tests {
         assert_eq!(lookup_command("allow-user"), Some(CommandKind::AllowUser));
         assert_eq!(lookup_command("revoke-user"), Some(CommandKind::RevokeUser));
         assert_eq!(lookup_command("tokens"), Some(CommandKind::Token));
+        assert_eq!(lookup_command("user_token"), Some(CommandKind::UserToken));
+        assert_eq!(lookup_command("user-token"), Some(CommandKind::UserToken));
+        assert_eq!(lookup_command("activate"), Some(CommandKind::Activate));
         assert_eq!(lookup_command("run"), Some(CommandKind::Run));
         assert_eq!(lookup_command("exec"), Some(CommandKind::Exec));
         assert_eq!(lookup_command("tasks"), Some(CommandKind::Tasks));

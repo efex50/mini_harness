@@ -56,7 +56,7 @@ Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
 ## 3. Güvenlik Değişmezleri (Asla Kırılmayacaklar)
 
 1. **Sır Hijyeni:**
-   - `mht_*` token'ları, `TG_BOT_TOKEN`, `admin.token`, `ctl.token`, OAuth `accessToken`/kodları, `.credentials.json`, DeepSeek API key veya `serve.toml` sırları **asla** stdout, log, `audit.jsonl`, Telegram mesajı, SSE, history veya `MEMORY.md` içine yazılmaz.
+   - `mht_*` ve `mhu_*` token'ları, `TG_BOT_TOKEN`, `admin.token`, `ctl.token`, OAuth `accessToken`/kodları, `.credentials.json`, DeepSeek API key veya `serve.toml` sırları **asla** stdout, log, `audit.jsonl`, Telegram mesajı, SSE, history veya `MEMORY.md` içine yazılmaz.
    - Tüm dış sınır çıktıları `harness_core::fleet::redact::redact_secrets` süzgecinden geçer.
    - `TokenStoreInner`, `CliTokenEntry`, `PersistedStore` asla `pub(super)`'dan geniş olmaz; `constant_time_eq` kontrolleri asla `==` ile değiştirilmez.
    - **Çalışma Dizini Sır Dosyası Koruması (`crates/harness-core/src/tools/secrets.rs`):** Varsayılan red listesi (`.env`, `.env.*`, `*.pem`, `*.key`, `.credentials.json`, `serve.toml`, `admin.token`, `ctl.token`, `tg_bot.token`, `**/accounts/**`) `read`, `search`, `edit` ve worker `files/read` tarafından açık bir `"secret file"` hatasıyla reddedilir, `search` dizin taramasında `respect_ignore=false` olsa bile atlanır (`ls` yalnızca dosya adını gösterebilir, içeriğini asla), ve `bwrap` içinde düzenli dosyalar `--ro-bind /dev/null`, dizinler `--tmpfs` ile maskelenir. Proje içi `.mini_harness/secrets.json` yalnızca ek `deny` deseni ekleyebilir (salt eklemeli, yazma korumalı ve `bwrap` içinde `--ro-bind`); `allow` istisnaları yalnızca insan-sahipli host `<config>/secret_policy.json` üzerinden tanımlanır.
@@ -72,7 +72,9 @@ Mimariyi tahmin etmek yerine önce ilgili dokümanları oku:
    - Skill güveni yalnızca konumdan türetilir (`main:`/`project:`/`user:`/`repo:`); `O_NOFOLLOW`, `nlink==1`, SHA-256 doğrulama, değiştirilmiş `Repo`-tier skill reddi ve `.mini_harness/{,manager/}skills` için `bwrap --ro-bind` korunur.
 4. **Telegram İzolasyonu:**
    - `MainAgentHub` asla `admin_events_tx`'e abone olmaz (`admin_events_receiver_count() == 0`).
-   - `Notify` rolündeki sohbetler asla inline onay butonu almaz; yetkisiz kullanıcı/sohbetler sessizce reddedilir (`tg.denied` audit).
+   - `Notify` rolündeki sohbetler asla inline onay butonu almaz; yetkisiz kullanıcı/sohbetler sessizce reddedilir (`tg.denied` audit). Tek istisna: özel sohbette `/start` ve `/activate <token>` hız sınırlı yanıt alır.
+   - Admin olmayan Telegram kullanıcısı Main Agent'a **asla** ulaşmaz; yalnızca kendi `confined` kişisel projesine (`u<user_id>`, `mini_harness/users/<user_id>/`) düşer. Hata durumunda Main'e geri düşme yoktur. `confined` tek yönlüdür ve ortak bilgi bankası bu projelere kapalıdır.
+   - `mhu_*` kullanıcı token'ları tek kullanımlıktır, 24 saat geçerlidir, yalnızca SHA-256 özeti saklanır ve yalnızca `Viewer` rolü verir.
    - Middle Manager Telegram çıktısı yalnızca sunucu tarafından üretilen tek-projeli opak `OriginRef` üzerinden iletilir; model/worker asla `chat_id` görmez veya hedef seçemez, subagent'lar `telegram_reply` aracını asla devralmaz.
 
 ---

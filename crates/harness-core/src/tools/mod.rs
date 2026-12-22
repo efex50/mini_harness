@@ -19,6 +19,7 @@ pub use workspace::*;
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -182,6 +183,8 @@ pub struct ScopeSet {
     parent: Option<(Arc<ScopeSet>, PathBuf)>,
     /// Network and container policy. Independent of the path grants above.
     net: Arc<RwLock<NetState>>,
+    /// Filesystem access is limited to the guard root (see [`ScopeSet::set_confined`]).
+    confined: Arc<AtomicBool>,
 }
 
 /// `None` means "off" on a root set and "inherit" on a child set.
@@ -309,8 +312,26 @@ impl ScopeSet {
         Self::default()
     }
 
+    /// Limits every guard sharing this set (and its children) to its own root: no path grants,
+    /// no outside access, host git and Podman off, and shells only inside a strict sandbox.
+    /// One-way. Call it before building the guard.
+    pub fn set_confined(&self) {
+        self.confined.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_confined(&self) -> bool {
+        self.confined.load(Ordering::SeqCst)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|(parent, _)| parent.is_confined())
+    }
+
     /// Validates and stores a grant.
     pub fn insert(&self, grant: ScopeGrant) -> anyhow::Result<()> {
+        if self.is_confined() {
+            bail!("scope grants are not allowed in a confined task");
+        }
         if grant.grant_id.is_empty() || grant.task_id.is_empty() {
             bail!("scope grant needs a grant_id and a task_id");
         }
@@ -463,6 +484,7 @@ impl ScopeSet {
             roots: Arc::new(RwLock::new(vec![sub_root.clone()])),
             parent: Some((Arc::new(self.clone()), sub_root)),
             net: Arc::default(),
+            confined: Arc::default(),
         }
     }
 
@@ -640,6 +662,9 @@ impl ScopeSet {
     }
 
     pub fn podman_policy(&self) -> PodmanPolicy {
+        if self.is_confined() {
+            return PodmanPolicy::Off;
+        }
         let own = read_lock(&self.net).podman_policy;
         match &self.parent {
             None => own.unwrap_or_default(),
@@ -656,6 +681,9 @@ impl ScopeSet {
 
     /// Effective policy: a child never exceeds its parent.
     pub fn git_policy(&self) -> GitPolicy {
+        if self.is_confined() {
+            return GitPolicy::Off;
+        }
         let own = read_lock(&self.net).git_policy;
         match &self.parent {
             None => own.unwrap_or_default(),
@@ -753,6 +781,7 @@ impl WorkspaceGuard {
             );
         }
         scope.register_root(&canonical)?;
+        let allow_outside = allow_outside && !scope.is_confined();
         let secret_policy = Arc::new(secrets::SecretPolicy::load_for_workspace(&canonical));
         Ok(Self {
             root: canonical,
@@ -770,7 +799,11 @@ impl WorkspaceGuard {
             bail!("invalid confined workspace root: {}", root.display());
         }
         self.check_not_secret(&canonical, &root.to_string_lossy())?;
-        let mut child = Self::from_canonical(canonical, false, ScopeSet::new())?;
+        let scope = ScopeSet::new();
+        if self.confined() {
+            scope.set_confined();
+        }
+        let mut child = Self::from_canonical(canonical, false, scope)?;
         Arc::make_mut(&mut child.secret_policy)
             .inherit(self.root.clone(), Arc::clone(&self.secret_policy));
         Ok(child)
@@ -821,6 +854,11 @@ impl WorkspaceGuard {
 
     pub fn allow_outside(&self) -> bool {
         self.allow_outside
+    }
+
+    /// True for a guard of a confined task (see [`ScopeSet::set_confined`]).
+    pub fn confined(&self) -> bool {
+        self.scope.is_confined()
     }
 
     pub fn resolve_existing(&self, raw: &str) -> anyhow::Result<PathBuf> {

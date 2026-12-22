@@ -258,6 +258,15 @@ impl WorkerRuntime {
             for p in stale_temps {
                 let _ = std::fs::remove_file(p);
             }
+            let guard = match files_write_guard(&guard, params.subdir.as_deref()) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    if let Some(upload) = existing {
+                        let _ = std::fs::remove_file(&upload.temp_path);
+                    }
+                    return Err(err);
+                }
+            };
             files_write_blocking(&guard, existing, params)
         })
         .await;
@@ -302,6 +311,20 @@ impl WorkerRuntime {
             }
         }
     }
+}
+
+/// The guard of one `files/write`: the worker's, or with `subdir` one rooted at that project
+/// directory, so that no path or symlink below it leads outside.
+pub(super) fn files_write_guard(
+    guard: &WorkspaceGuard,
+    subdir: Option<&str>,
+) -> Result<WorkspaceGuard, (i64, String)> {
+    let Some(rel) = subdir else {
+        return Ok(guard.clone());
+    };
+    scope::resolve_subdir(guard, rel)
+        .and_then(|dir| guard.confined_child(&dir))
+        .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid subdir: {e:#}")))
 }
 
 pub(super) fn format_guard_path(guard: &WorkspaceGuard, abs: &Path) -> String {

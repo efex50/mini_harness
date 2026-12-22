@@ -166,7 +166,7 @@ Related server types — [`ServerDb`](#serverdb).
 [Source](../../src/db/migrations.rs)
 
 ```rust
-pub const LATEST_VERSION: u32 = 3;
+pub const LATEST_VERSION: u32 = 4;
 pub fn backup_path(db_path: &Path, version: u32) -> PathBuf;
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> anyhow::Result<()>;
 pub fn current_version(conn: &Connection) -> anyhow::Result<u32>;

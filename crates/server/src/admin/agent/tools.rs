@@ -18,6 +18,7 @@ const EMBEDDED_TOKEN_PREFIXES: &[&str] = &[
     "mht_",
     "mhi_",
     "mhc_",
+    "mhu_",
     "mh_",
     "sk-",
     "ghp_",

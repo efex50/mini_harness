@@ -2026,12 +2026,18 @@ impl MainAgentHub {
         } else {
             PLAN_PATH.to_string()
         };
+        // A confined project's agent may have planted symlinks: write relative to its directory.
+        let (path, subdir) = if project.confined {
+            (rel.clone(), Some(project.subdir.clone()))
+        } else {
+            (format!("{}/{rel}", project.subdir), None)
+        };
         self.core
             .worker_file_write(
                 &project.worker_id,
                 FileWriteParams {
                     upload_id: format!("adopt-{}", random_hex(8)),
-                    path: format!("{}/{rel}", project.subdir),
+                    path,
                     offset: 0,
                     b64: b64_encode(&bytes),
                     final_chunk: true,
@@ -2040,6 +2046,7 @@ impl MainAgentHub {
                     overwrite: false,
                     mkdir: true,
                     mode: None,
+                    subdir,
                 },
             )
             .await

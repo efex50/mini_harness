@@ -378,6 +378,7 @@ pub(super) async fn run_worker_connection(
         tg_relay: cfg!(feature = "acp"),
         knowledge_relay: cfg!(feature = "acp"),
         probe_subdir: true,
+        confined: cfg!(feature = "acp") && harness_core::tools::shell::bwrap_caps().await.available,
         backends: installed_backends(),
     };
 

@@ -123,6 +123,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         manager: parse_json_col::<ManagerSpec>(9, &manager_json)?,
         permission: parse_json_col::<ProjectPermission>(10, &permission_json)?,
         escape: parse_json_col::<EscapePolicy>(11, &escape_json)?,
+        confined: row.get(12)?,
     })
 }
 
@@ -139,14 +140,14 @@ pub(crate) fn upsert_project_tx(
         "INSERT OR IGNORE INTO projects (
             id, name, worker_id, subdir, status, manager_session_id,
             workflow_default, created_by, created_at, manager_json,
-            permission_json, escape_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+            permission_json, escape_json, confined
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
     } else {
         "INSERT INTO projects (
             id, name, worker_id, subdir, status, manager_session_id,
             workflow_default, created_by, created_at, manager_json,
-            permission_json, escape_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            permission_json, escape_json, confined
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             worker_id = excluded.worker_id,
@@ -158,7 +159,8 @@ pub(crate) fn upsert_project_tx(
             created_at = excluded.created_at,
             manager_json = excluded.manager_json,
             permission_json = excluded.permission_json,
-            escape_json = excluded.escape_json"
+            escape_json = excluded.escape_json,
+            confined = excluded.confined"
     };
     let changed = tx.execute(
         sql,
@@ -175,6 +177,7 @@ pub(crate) fn upsert_project_tx(
             manager_json,
             permission_json,
             escape_json,
+            project.confined,
         ],
     )?;
     Ok(changed > 0)
@@ -484,7 +487,7 @@ impl ServerDb {
             let mut stmt = conn.prepare(
                 "SELECT id, name, worker_id, subdir, status, manager_session_id,
                         workflow_default, created_by, created_at, manager_json,
-                        permission_json, escape_json
+                        permission_json, escape_json, confined
                  FROM projects
                  ORDER BY id ASC",
             )?;

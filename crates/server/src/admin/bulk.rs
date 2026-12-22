@@ -1323,6 +1323,7 @@ mod tests {
                     tg_relay: false,
                     knowledge_relay: false,
                     probe_subdir: false,
+                    confined: false,
                     scoped_tool_call: false,
                 },
                 auth_mode: None,

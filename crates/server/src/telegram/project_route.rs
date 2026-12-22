@@ -4,43 +4,57 @@
 //! - Never locks `MainAgentHub::turn` (lock order is strictly `MainAgentHub::turn -> ProjectGate`).
 //! - Re-verifies project Active status, chat != Notify, principal role (Operator+ in DM,
 //!   Admin+ in group), and worker `caps.tg_relay` on every turn; falls back to MainAgent on failure.
+//! - Personal principals (see `user_workspace`) route only to their own confined project, in any
+//!   non-Notify chat, and never fall back.
+//! - Messages arriving while the same chat's turn runs wait in a bounded queue and run as one turn.
+//! - Attachments are copied into the project workspace; server-side paths never reach the agent.
 //! - Wraps user input in `<data source="telegram">` with ASCII case-insensitive `</data` escaped.
 //! - Mints an opaque `OriginRef` bound to `(chat, thread, project, worker, turn)` and calls
 //!   `end_turn` when the turn finishes.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use harness_core::error::escape_data_close;
-use harness_core::fleet::proto::random_hex;
+use harness_core::fleet::proto::{
+    FILE_CHUNK_BYTES, FileWriteParams, b64_encode, digest_hex, random_hex,
+};
 use harness_core::net_policy::{NetPolicy, PodmanLimits, PodmanPolicy};
 use harness_core::permission::PermissionMode;
+use harness_core::sync::lock_or_recover;
 use serde_json::{Value, json};
 
 use crate::fleet::server::{PromptRequest, TaskOwner, TaskProject};
 use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::project_notes::{NoteOutcome, ProjectNote};
-use crate::project_gate::{GateBusy, GateHolder};
+use crate::project_gate::{GateBusy, GateGuard, GateHolder};
 use crate::projects::{Project, ProjectStatus};
 use crate::telegram::TelegramHub;
 use crate::telegram::acl::ChatCap;
+use crate::telegram::album;
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::config::ChatRole;
-use crate::telegram::dispatch::{
-    assemble_prompt, collect_media, deliver_turn_output, post_placeholder,
-};
+use crate::telegram::dispatch::{deliver_turn_output, post_placeholder};
 use crate::telegram::interact::InteractionKind;
+use crate::telegram::media;
 use crate::telegram::render::{AgentTextJoiner, render_progress_html, render_text};
 use crate::telegram::targets::ChatTarget;
 use crate::telegram::types::Message;
+use crate::telegram::user_workspace;
 
 const GATE_WAIT: Duration = Duration::from_secs(120);
 const TURN_TIMEOUT_SECS: u64 = 1800;
 const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
+/// Messages one chat may have waiting behind its running turn.
+const MAX_QUEUED: usize = 8;
+const QUEUE_POLL: Duration = Duration::from_millis(250);
+const MAX_NAME_ATTEMPTS: u32 = 50;
 
 /// Returns `true` if `chat_id` is configured or dynamically registered as `Notify`.
 pub(crate) fn is_notify_chat(hub: &TelegramHub, chat_id: i64) -> bool {
@@ -95,7 +109,14 @@ fn verify_route_target(
     principal: &TgPrincipal,
     project_id: &str,
 ) -> Result<(Project, bool), String> {
-    check_principal_can_route(hub, principal).map_err(str::to_string)?;
+    let personal = user_workspace::is_personal(principal);
+    if !personal {
+        check_principal_can_route(hub, principal).map_err(str::to_string)?;
+    } else if is_notify_chat(hub, principal.chat_id) {
+        return Err("Notify rolündeki sohbetler proje kanalına bağlanamaz".to_string());
+    } else if project_id != user_workspace::project_id(principal.user_id) {
+        return Err("bu proje sana ait değil".to_string());
+    }
 
     let Some(project) = hub.core.fleet.projects.get(project_id) else {
         return Err(format!("proje `{project_id}` artık mevcut değil"));
@@ -122,7 +143,423 @@ fn verify_route_target(
             project.worker_id
         ));
     }
+    if personal {
+        user_workspace::check_owned(&project, principal.user_id)?;
+        user_workspace::check_worker(hub, &project.worker_id)?;
+    }
     Ok((project, caps.sessions))
+}
+
+pub(crate) fn wrap_personal_prompt(assembled: &str) -> String {
+    format!(
+        "{}\n\n<data source=\"telegram\">\n{}\n</data>",
+        user_workspace::directive(),
+        escape_data_close(assembled)
+    )
+}
+
+/// Tells a personal user why their workspace cannot be used. Never falls back anywhere.
+pub(crate) async fn report_personal_unavailable(
+    hub: &TelegramHub,
+    principal: &TgPrincipal,
+    reply_id: i64,
+    reason: &str,
+) {
+    hub.core.audit.error(
+        "tg.user_workspace.unavailable",
+        principal.audit_actor(),
+        Some(user_workspace::project_id(principal.user_id)),
+        json!({ "chat_id": principal.chat_id }),
+        reason,
+    );
+    let html = format!(
+        "⚠️ Kişisel çalışma alanın şu an kullanılamıyor: {}.",
+        hub.safe_html(reason)
+    );
+    let _ = hub
+        .send_html(
+            principal.chat_id,
+            principal.thread_id,
+            Some(reply_id),
+            html,
+            None,
+        )
+        .await;
+}
+
+async fn report_unavailable(
+    hub: &TelegramHub,
+    principal: &TgPrincipal,
+    reply_id: i64,
+    project_id: &str,
+    reason: &str,
+) {
+    if user_workspace::is_personal(principal) {
+        report_personal_unavailable(hub, principal, reply_id, reason).await;
+        return;
+    }
+    fallback_to_main(hub, principal);
+    let html = format!(
+        "⚠️ Proje kanalı (<code>{}</code>) kullanılamıyor: {}.\nSohbet MainAgent'a geri alındı.",
+        hub.safe_html(project_id),
+        hub.safe_html(reason),
+    );
+    let _ = hub
+        .send_html(
+            principal.chat_id,
+            principal.thread_id,
+            Some(reply_id),
+            html,
+            None,
+        )
+        .await;
+}
+
+/// `(hub, project, chat, thread)`.
+type QueueKey = (usize, String, i64, Option<i64>);
+
+struct Queued {
+    generation: u64,
+    messages: usize,
+    principal: TgPrincipal,
+    msgs: Vec<Message>,
+    prompts: Vec<String>,
+}
+
+enum Enqueued {
+    /// Opened the queue; the caller waits for the gate and runs it.
+    First(u64),
+    Joined,
+    Full,
+}
+
+#[derive(Default)]
+struct Queue {
+    next_generation: u64,
+    entries: HashMap<QueueKey, Queued>,
+}
+
+static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Mutex::default);
+
+fn hub_key(hub: &Arc<TelegramHub>) -> usize {
+    Arc::as_ptr(hub) as usize
+}
+
+fn enqueue(
+    key: &QueueKey,
+    principal: &TgPrincipal,
+    msgs: &mut Vec<Message>,
+    prompt: &mut String,
+) -> Enqueued {
+    let mut queue = lock_or_recover(&QUEUE, "tg project queue");
+    if let Some(entry) = queue.entries.get_mut(key) {
+        if entry.messages >= MAX_QUEUED {
+            return Enqueued::Full;
+        }
+        entry.messages += 1;
+        // The merged turn runs with the lowest level among its senders.
+        if principal.level < entry.principal.level {
+            entry.principal = principal.clone();
+        }
+        entry.msgs.append(msgs);
+        entry.prompts.push(std::mem::take(prompt));
+        return Enqueued::Joined;
+    }
+    queue.next_generation += 1;
+    let generation = queue.next_generation;
+    queue.entries.insert(
+        key.clone(),
+        Queued {
+            generation,
+            messages: 1,
+            principal: principal.clone(),
+            msgs: std::mem::take(msgs),
+            prompts: vec![std::mem::take(prompt)],
+        },
+    );
+    Enqueued::First(generation)
+}
+
+fn is_queued(key: &QueueKey, generation: Option<u64>) -> bool {
+    lock_or_recover(&QUEUE, "tg project queue")
+        .entries
+        .get(key)
+        .is_some_and(|e| generation.is_none_or(|g| e.generation == g))
+}
+
+fn take_queued(key: &QueueKey, generation: u64) -> Option<Queued> {
+    let mut queue = lock_or_recover(&QUEUE, "tg project queue");
+    if queue.entries.get(key)?.generation != generation {
+        return None;
+    }
+    queue.entries.remove(key)
+}
+
+/// `/cancel`: a personal user drops their own queued messages of this chat, an Admin those of
+/// this chat or topic that are not a personal user's.
+pub(crate) fn drop_queued(hub: &Arc<TelegramHub>, principal: &TgPrincipal) -> bool {
+    let personal = user_workspace::is_personal(principal);
+    let hub = hub_key(hub);
+    let mut queue = lock_or_recover(&QUEUE, "tg project queue");
+    let before = queue.entries.len();
+    queue.entries.retain(|key, entry| {
+        let same_chat = key.0 == hub && key.2 == principal.chat_id;
+        let owned = if personal {
+            entry.principal.user_id == principal.user_id
+        } else {
+            key.3 == principal.thread_id && !user_workspace::is_personal(&entry.principal)
+        };
+        !(same_chat && owned)
+    });
+    queue.entries.len() != before
+}
+
+struct Admitted {
+    guard: GateGuard,
+    principal: TgPrincipal,
+    msgs: Vec<Message>,
+    prompt: String,
+}
+
+/// Takes the project gate. While this chat's own turn holds it, the message joins a bounded queue
+/// whose first member waits and then runs everything queued as one turn. `None`: nothing to run.
+async fn enter_gate(
+    hub: &Arc<TelegramHub>,
+    principal: TgPrincipal,
+    project_id: &str,
+    mut msgs: Vec<Message>,
+    mut prompt: String,
+) -> Option<Admitted> {
+    let reply_to = Some(album::reply_id(&msgs));
+    let gate = &hub.core.fleet.project_gate;
+    let (chat_id, thread_id) = (principal.chat_id, principal.thread_id);
+    let holder = GateHolder::Telegram { chat_id, thread_id };
+    let key: QueueKey = (hub_key(hub), project_id.to_string(), chat_id, thread_id);
+    let say = |text: &'static str| async move {
+        let _ = hub
+            .send_html(chat_id, thread_id, reply_to, text.to_string(), None)
+            .await;
+    };
+
+    if gate.holder(project_id).as_ref() != Some(&holder) && !is_queued(&key, None) {
+        match gate.acquire(project_id, holder.clone(), GATE_WAIT).await {
+            Ok(guard) => {
+                return Some(Admitted {
+                    guard,
+                    principal,
+                    msgs,
+                    prompt,
+                });
+            }
+            Err(GateBusy::AlreadyRunningSameChat) => {}
+            Err(GateBusy::QueueFull) => {
+                say("⏳ Bu projede çok fazla bekleyen istek var; lütfen biraz sonra tekrar dene.")
+                    .await;
+                return None;
+            }
+            Err(GateBusy::TimedOut) => {
+                say("⏳ Proje meşgul (120 sn bekleme süresi doldu).").await;
+                return None;
+            }
+        }
+    }
+
+    let generation = match enqueue(&key, &principal, &mut msgs, &mut prompt) {
+        Enqueued::First(generation) => Some(generation),
+        Enqueued::Joined => None,
+        Enqueued::Full => {
+            say("⏳ Kuyruk dolu, bu mesaj alınmadı. Turun bitmesini bekle veya /cancel kullan.")
+                .await;
+            return None;
+        }
+    };
+    say("📥 Önceki tur sürüyor; mesajın sıraya alındı, bitince işlenecek. İptal için /cancel.")
+        .await;
+    let generation = generation?;
+
+    let shutdown = hub.subscribe_shutdown();
+    let guard = loop {
+        if *shutdown.borrow() || !is_queued(&key, Some(generation)) {
+            return None;
+        }
+        match gate.acquire(project_id, holder.clone(), GATE_WAIT).await {
+            Ok(guard) => break guard,
+            // Still running, or other chats are ahead: the queue keeps the messages.
+            Err(_) => tokio::time::sleep(QUEUE_POLL).await,
+        }
+    };
+    let queued = take_queued(&key, generation)?;
+    let prompt = queued
+        .prompts
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(Admitted {
+        guard,
+        principal: queued.principal,
+        msgs: queued.msgs,
+        prompt,
+    })
+}
+
+/// `name-2.ext`, `name-3.ext`, ... for the `n`th attempt.
+fn numbered_name(name: &str, n: u32) -> String {
+    if n < 2 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-{n}.{ext}"),
+        None => format!("{name}-{n}"),
+    }
+}
+
+/// Writes `bytes` to `rel` inside the project, never overwriting.
+async fn write_file(
+    hub: &TelegramHub,
+    project: &Project,
+    rel: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    // Only a worker advertising `confined` is known to honor `subdir`; an older one would ignore
+    // it and write relative to its root, so it gets the full path instead.
+    let jailed = hub
+        .core
+        .fleet
+        .worker(&project.worker_id)
+        .is_some_and(|w| w.caps().confined);
+    let (path, subdir) = if jailed {
+        (rel.to_string(), Some(project.subdir.clone()))
+    } else {
+        (format!("{}/{rel}", project.subdir), None)
+    };
+    let upload_id = format!("tg-{}", random_hex(8));
+    let sha = digest_hex(&ring::digest::digest(&ring::digest::SHA256, bytes));
+    let mut offset = 0usize;
+    loop {
+        let end = bytes.len().min(offset + FILE_CHUNK_BYTES);
+        let last = end == bytes.len();
+        hub.core
+            .worker_file_write(
+                &project.worker_id,
+                FileWriteParams {
+                    upload_id: upload_id.clone(),
+                    path: path.clone(),
+                    offset: offset as u64,
+                    b64: b64_encode(&bytes[offset..end]),
+                    final_chunk: last,
+                    sha256: last.then(|| sha.clone()),
+                    total_size: last.then_some(bytes.len() as u64),
+                    overwrite: false,
+                    mkdir: true,
+                    mode: None,
+                    subdir: subdir.clone(),
+                },
+            )
+            .await
+            .map_err(|(_, message)| message)?;
+        if last {
+            return Ok(());
+        }
+        offset = end;
+    }
+}
+
+/// Stores one attachment under `dir`, numbering the name on collision; returns the relative path.
+async fn upload(
+    hub: &TelegramHub,
+    project: &Project,
+    dir: &str,
+    original: &media::Original,
+) -> Result<String, String> {
+    let name = media::upload_file_name(&original.name);
+    for n in 1..=MAX_NAME_ATTEMPTS {
+        let rel = format!("{dir}/{}", numbered_name(&name, n));
+        match write_file(hub, project, &rel, &original.bytes).await {
+            Ok(()) => return Ok(rel),
+            Err(message) if message.contains("target exists") => {}
+            Err(message) => return Err(message),
+        }
+    }
+    Err("too many files with this name".to_string())
+}
+
+/// Replaces every remaining path below the server's media directory.
+fn scrub_server_paths(mut text: String, media_dir: &Path) -> String {
+    let dir = media_dir.display().to_string();
+    if dir.is_empty() {
+        return text;
+    }
+    while let Some(start) = text.find(&dir) {
+        let rest = &text[start + dir.len()..];
+        let tail = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | ')' | '\\'))
+            .unwrap_or(rest.len());
+        text.replace_range(start..start + dir.len() + tail, "(server file)");
+    }
+    text
+}
+
+/// Copies the attachments into the project and returns the prompt text that refers to them.
+async fn attach_to_project(
+    hub: &TelegramHub,
+    principal: &TgPrincipal,
+    project: &Project,
+    reply_id: i64,
+    mut text: String,
+    attachments: Vec<album::Attachment>,
+) -> String {
+    let dir = user_workspace::upload_dir(project, now_unix());
+    let mut files = Vec::new();
+    for attachment in attachments {
+        let original = &attachment.original;
+        let shown: String = original
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        match upload(hub, project, &dir, original).await {
+            Ok(rel) => {
+                if let Some(path) = &attachment.server_path {
+                    text = text.replace(&path.display().to_string(), &rel);
+                }
+                files.push(format!(
+                    "{rel} ({} bytes, {}), sent as: {shown}",
+                    original.bytes.len(),
+                    original.mime
+                ));
+            }
+            Err(reason) => {
+                files.push(format!("NOT UPLOADED (not in the workspace): {shown}"));
+                let html = format!(
+                    "❌ <code>{}</code> çalışma alanına yüklenemedi: {}",
+                    hub.safe_html(&shown),
+                    hub.safe_html(&reason)
+                );
+                let _ = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        Some(reply_id),
+                        html,
+                        None,
+                    )
+                    .await;
+            }
+        }
+    }
+    let media_dir = media::media_dir(hub.config().data_dir.as_deref());
+    let mut text = scrub_server_paths(text, &media_dir);
+    if !files.is_empty() {
+        text.push_str(&media::data_block(
+            "files",
+            "attachments",
+            &files.join("\n"),
+        ));
+    }
+    text
 }
 
 static PROJECT_MANAGER_DIRECTIVE_CACHE: LazyLock<String> = LazyLock::new(|| {
@@ -147,78 +584,35 @@ pub(crate) fn wrap_project_prompt(assembled: &str) -> String {
     )
 }
 
-/// Routes one Telegram message directly to `project_id`'s Middle Manager.
+/// Routes a batch of Telegram messages (usually one) directly to `project_id`'s Middle Manager.
 pub(crate) async fn route(
     hub: &Arc<TelegramHub>,
     principal: TgPrincipal,
-    msg: Message,
+    msgs: Vec<Message>,
     prompt: String,
     project_id: String,
 ) {
-    let reply_to = Some(msg.message_id);
+    if let Err(reason) = verify_route_target(hub, &principal, &project_id) {
+        let reply_id = album::reply_id(&msgs);
+        report_unavailable(hub, &principal, reply_id, &project_id, &reason).await;
+        return;
+    }
+    let Some(Admitted {
+        guard: _gate_guard,
+        principal,
+        msgs,
+        prompt,
+    }) = enter_gate(hub, principal, &project_id, msgs, prompt).await
+    else {
+        return;
+    };
+    let reply_id = album::reply_id(&msgs);
+    let reply_to = Some(reply_id);
+    // Checked again: the project or worker may have changed while waiting.
     let (project, resumable) = match verify_route_target(hub, &principal, &project_id) {
         Ok(ok) => ok,
         Err(reason) => {
-            fallback_to_main(hub, &principal);
-            let html = format!(
-                "⚠️ Proje kanalı (<code>{}</code>) kullanılamıyor: {}.\nSohbet MainAgent'a geri alındı.",
-                hub.safe_html(&project_id),
-                hub.safe_html(&reason),
-            );
-            let _ = hub
-                .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
-                .await;
-            return;
-        }
-    };
-
-    let holder = GateHolder::Telegram {
-        chat_id: principal.chat_id,
-        thread_id: principal.thread_id,
-    };
-    let _gate_guard = match hub
-        .core
-        .fleet
-        .project_gate
-        .acquire(&project.id, holder, GATE_WAIT)
-        .await
-    {
-        Ok(guard) => guard,
-        Err(GateBusy::AlreadyRunningSameChat) => {
-            let _ = hub
-                .send_html(
-                    principal.chat_id,
-                    principal.thread_id,
-                    reply_to,
-                    "Bu projede tur hâlâ çalışıyor, /cancel ile iptal edebilirsin.".to_string(),
-                    None,
-                )
-                .await;
-            return;
-        }
-        Err(GateBusy::QueueFull) => {
-            let _ = hub
-                .send_html(
-                    principal.chat_id,
-                    principal.thread_id,
-                    reply_to,
-                    "⏳ Bu projede çok fazla bekleyen istek var; lütfen biraz sonra tekrar dene."
-                        .to_string(),
-                    None,
-                )
-                .await;
-            return;
-        }
-        Err(GateBusy::TimedOut) => {
-            let _ = hub
-                .send_html(
-                    principal.chat_id,
-                    principal.thread_id,
-                    reply_to,
-                    "⏳ Proje meşgul (120 sn bekleme süresi doldu).".to_string(),
-                    None,
-                )
-                .await;
+            report_unavailable(hub, &principal, reply_id, &project_id, &reason).await;
             return;
         }
     };
@@ -226,15 +620,33 @@ pub(crate) async fn route(
     let _ = hub
         .send_typing(principal.chat_id, principal.thread_id)
         .await;
-    let Some(input) = collect_media(hub, &principal, &msg, &Value::Null, None).await else {
+    let mut attachments = Vec::new();
+    let Some((assembled, _blocks)) = album::collect_all(
+        hub,
+        &principal,
+        &msgs,
+        &prompt,
+        &Value::Null,
+        None,
+        false,
+        Some(&mut attachments),
+    )
+    .await
+    else {
         return;
     };
-    let assembled = assemble_prompt(&prompt, &msg, &input.text);
+    let assembled =
+        attach_to_project(hub, &principal, &project, reply_id, assembled, attachments).await;
     if assembled.trim().is_empty() {
         return;
     }
 
-    let wrapped_prompt = wrap_project_prompt(&assembled);
+    let personal = user_workspace::is_personal_project(&project);
+    let wrapped_prompt = if personal {
+        wrap_personal_prompt(&assembled)
+    } else {
+        wrap_project_prompt(&assembled)
+    };
 
     let turn_id = format!("tg-{}", random_hex(8));
     let origin_ref = match hub.core.fleet.origins.mint(
@@ -347,14 +759,14 @@ pub(crate) async fn route(
         }),
     );
 
-    let chat_key = (principal.chat_id, principal.thread_id);
+    let chat_key = user_workspace::task_key(&principal);
     hub.register_project_task(chat_key, task.task_id.clone());
 
     let cancel_kind = InteractionKind::Cancel {
-        chat_id: principal.chat_id,
-        thread_id: principal.thread_id,
+        chat_id: chat_key.0,
+        thread_id: chat_key.1,
     };
-    let turn = post_placeholder(hub, &principal, msg.message_id, cancel_kind).await;
+    let turn = post_placeholder(hub, &principal, reply_id, cancel_kind).await;
 
     let mut events = task.take_events();
     let mut accumulated = AgentTextJoiner::default();
@@ -462,10 +874,11 @@ pub(crate) async fn route(
     // Deliver final reply via safe HTML / redaction path, relocating below any approvals or relay updates.
     let prefixed = format!("📁 {}\n\n{}", project.id, final_raw);
     let rendered = render_text(&prefixed, hub.token_str(), false, "project_response.txt");
-    deliver_turn_output(hub, &principal, msg.message_id, turn.as_ref(), rendered).await;
+    deliver_turn_output(hub, &principal, reply_id, turn.as_ref(), rendered).await;
 
     hub.core.fleet.origins.end_turn(&origin_ref, Instant::now());
-    if let Some(main) = hub.core.fleet.main_hub() {
+    // A personal user's conversation must never enter the Main Agent's context.
+    if let Some(main) = hub.core.fleet.main_hub().filter(|_| !personal) {
         main.project_notes().push(ProjectNote {
             project_id: project.id,
             at: now_unix(),
