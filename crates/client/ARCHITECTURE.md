@@ -1,4 +1,4 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: 6cf4c3a -->
 # Client architecture
 
 The `client` library and binary are the operator-facing frontends for the ACP harness. They provide a terminal REPL, one-shot prompting, and an isolated multi-tab Neovim UI. The crate also provides connection switching, compaction, file-transfer helpers, cast playback, diagnostics, an Admin HTTP client, and clients for the server-hosted Main Agent and the local design loop. The workspace binary exposes these frontends through its `client` feature.

@@ -1,4 +1,4 @@
-<!-- synced_at: 9c906f2 -->
+<!-- synced_at: 6cf4c3a -->
 # Main Agent internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Main Agent API](API.md#main_agent)
