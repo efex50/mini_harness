@@ -391,7 +391,45 @@ fn is_virtual_system_path(path: &Path) -> bool {
     path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev")
 }
 
+/// Login files and directories of other tools, as path tails or directory runs anywhere in a path.
+const CREDENTIAL_PATHS: &[&[&str]] = &[
+    &[".codex", "auth.json"],
+    &["codex", "auth.json"],
+    &["opencode", "auth.json"],
+    &["opencode", "mcp-auth.json"],
+    &[".claude.json"],
+    &[".gemini"],
+    &[".config", "gh"],
+    &[".config", "gcloud"],
+    &[".config", "google-chrome"],
+    &[".config", "chromium"],
+    &[".mozilla"],
+    &[".docker", "config.json"],
+    &[".kube"],
+    &[".cargo", "credentials"],
+    &[".cargo", "credentials.toml"],
+    &[".git-credentials"],
+    &[".netrc"],
+    &[".npmrc"],
+    &[".pypirc"],
+    &[".password-store"],
+    &[".local", "share", "keyrings"],
+    &[".bash_history"],
+    &[".zsh_history"],
+];
+
+fn has_credential_path(path: &Path) -> bool {
+    let segs: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
+    CREDENTIAL_PATHS.iter().any(|pat| {
+        segs.windows(pat.len())
+            .any(|w| w.iter().zip(*pat).all(|(seg, want)| *seg == *want))
+    })
+}
+
 fn has_sensitive_app_segment(path: &Path) -> bool {
+    if has_credential_path(path) {
+        return true;
+    }
     let segs: Vec<&std::ffi::OsStr> = path.components().map(|c| c.as_os_str()).collect();
     segs.windows(3).any(|w| {
         w[0] == ".local" && w[1] == "share" && (w[2] == "tg-send" || w[2] == "mini_harness")
@@ -1544,9 +1582,21 @@ mod tests {
                 ".ssh/id_rsa",
                 ".aws/credentials",
                 ".gnupg/secring.gpg",
+                ".codex/auth.json",
+                ".config/gh/hosts.yml",
+                ".local/share/opencode/auth.json",
+                ".claude.json",
             ] {
                 let p = h.join(rel);
                 assert!(is_blocked_local_path(&core, &p, &p), "{rel}");
+            }
+            // Ordinary files next to those names stay sendable.
+            for rel in [
+                "Belgeler/auth.json",
+                "projeler/x/.cargo/config.toml",
+                "gh/a.pdf",
+            ] {
+                assert!(!has_sensitive_app_segment(&h.join(rel)), "{rel}");
             }
         }
 
@@ -2089,6 +2139,9 @@ printf '%s' "$stage_root"
             "../.local/share/mini_harness/mini_harness.db",
             "/home/user/.config/mini_harness/serve.toml",
             "/home/user/.config/tg-send/config.toml",
+            "/home/user/.codex/auth.json",
+            ".config/./gh/hosts.yml",
+            "x/../.git-credentials",
         ] {
             let err = validate_worker_path(bad).unwrap_err();
             assert!(
