@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9b87114 -->
 # worker crate API
 
 Public contract of `crates/worker` (`use worker::…`). `pub(crate)` items and test helpers are
@@ -126,7 +126,7 @@ Persistent reconnect loop. Returns an exit code (`0` drained shutdown, `75` upda
 without TLS, invalid/failed policy load, I/O and identity errors. Advertises tools, prompt
 (`acp`+`allow_prompt`), limits, remote control, exec stream, shell/resume, introspection, remote
 approval (`ask`), sessions (`acp`+history), files, upload, Ed25519 and configure.
-Both builds advertise `subdir`, `scoped_tool_call` and `probe_subdir`. The `acp` feature enables `scope`, `skills`, `tg_relay`, `knowledge_relay` and `backends` (installed `primary_backends`). When `RunTaskParams.bug_report_enabled` is set, the task session and its subagents get `bug_report`, relayed over `fleet/bug_report` (15 s timeout; report text is not logged).
+Both builds advertise `subdir`, `scoped_tool_call` and `probe_subdir`. The `acp` feature enables `scope`, `skills`, `tg_relay`, `knowledge_relay` and `backends` (installed `primary_backends`); `confined` is advertised only by an `acp` build with working bwrap. A `RunTaskParams.confined` task is refused without a `subdir` or bwrap, never leaves that directory, gets no scope grants or subagents, and its tools are narrowed to the core workspace tools; on Linux it also gets [user memory](src/fleet/worker/ARCH.md). When `RunTaskParams.bug_report_enabled` is set, the task session and its subagents get `bug_report`, relayed over `fleet/bug_report` (15 s timeout; report text is not logged).
 
 ### Scoped workspace calls
 
@@ -228,11 +228,11 @@ routes by method. Param/response types are `harness_core::fleet::proto` unless n
 | `files/list` | `FileListParams` | — | tool allowlist, workspace guard, policy |
 | `files/stat` | `FileStatParams` | — | same |
 | `files/read` | `FileReadParams` | — | same |
-| `files/write` | `FileWriteParams` | chunked upload | `allow_remote_upload`, `edit`, non-plan, policy |
+| `files/write` | `FileWriteParams` | chunked upload; optional `subdir` roots `path` and the guard there (but the `--policy-file` gate first resolves `path` against the worker root) | `allow_remote_upload`, `edit`, non-plan, policy |
 | `harness/tool_call` | `ToolCallParams` | tool execution | allowlist, permission, policy, ask for shell |
 | `harness/tool_preflight_v1` (`METHOD_TOOL_PREFLIGHT_V1`) | `ScopedToolCallParams` | empty preflight result | allowlist, permission, `project_root` confinement, non-consuming policy/lease check |
 | `harness/tool_call_v1` (`METHOD_TOOL_CALL_V1`) | `ScopedToolCallParams` | scoped tool execution | allowlist, permission, `project_root` confinement, `ask` approval, lease consume + timeout clamp |
-| `fleet/run_task` (`acp`) | `RunTaskParams` | task result / events | `allow_prompt`, max tasks, lease, ticket, subdir, skills |
+| `fleet/run_task` (`acp`) | `RunTaskParams` | task result / events | `allow_prompt`, max tasks, lease, ticket, subdir, confined, skills |
 | `fleet/cancel` | `CancelTaskParams` | cancel | none |
 | `fleet/exec_stream` | `ExecStreamParams` | streamed exec | shell allowlist, `auto-all`/ask |
 | `fleet/exec_cancel` | `ExecCancelParams` | cancel | none |

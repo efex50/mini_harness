@@ -1,4 +1,4 @@
-<!-- synced_at: 9f6d83a -->
+<!-- synced_at: 9b87114 -->
 # Fleet internals
 
 `proto.rs` owns the versioned wire types, capability flags, error codes and
@@ -19,7 +19,10 @@ limits. [Wire and Rust contract](../../API.md#fleetproto)
    `WorkerCaps` gates optional calls and task fields (including `scoped_tool_call`
    for `harness/tool_preflight_v1` and `harness/tool_call_v1` via
    `ScopedToolCallParams`). Exec and PTY output, approvals, tunnels, files,
-   sessions, lifecycle, Telegram and knowledge relays use the shared contracts. Desktop tunnel ports trigger consent on
+   sessions, lifecycle, Telegram, knowledge and bug-report relays use the shared contracts. `BUG_REPORT_CALL`
+   carries only a raw title and detail (plus an informational role); the
+   server derives the project from the task ticket, which `Debug` hides.
+   `RunTaskParams.confined` requires `WorkerCaps.confined`. Desktop tunnel ports trigger consent on
    the worker. Health travels back with heartbeat replies.
 
 ## Identity and diagnostics

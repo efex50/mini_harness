@@ -1,4 +1,4 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: 9b87114 -->
 # tools/subagent — Internal ARCH
 
 Subagent delegation, its pools, background jobs, advisor and the tree-wide broker. Public contract: [`../../../API.md`](../../../API.md). Details moved from the old crate overview.
@@ -30,6 +30,8 @@ Subagent delegation, its pools, background jobs, advisor and the tree-wide broke
 5. spawn-time `scope_grants` are canonicalized and attenuated to the caller's own scope (max 16).
 
 `execute_admitted` connects to a remote target, a pooled local process with child broker env, or a fresh session, boxing large/recursive futures (`Box::pin` in `exec.rs` and `advisor.rs` around `handle_advise`, `execute_prepared_run`, `execute_admitted*`, `prepare_run_with_allowed`, `connect_*`, and `session.prompt`) to keep async stack frames compact. `execute_admitted_once` preserves typed `InBandQuotaError`, and `execute_admitted` retries up to `MAX_QUOTA_FAILOVER_ATTEMPTS` (4, excluding `has_resume` / `custom_cmd`) by calling `mark_session_quota_group_exhausted` (`parse_reset_time_now`), re-preparing under `with_excluded_accounts` with `ParentAccountPolicy::Spread`, checking `local_candidate_eval_excluding` / `select_with_hint` for another account on same-backend/model retries, and noting `quota failover after ... -> ...` in `meta.note`. Events are collected into a snapshot; the result/job headers record `backend`/`role`/`model`/`account`/`session`/elapsed (`usage::tracker().set_role`); background jobs add `status`/`wait`/`cancel` and `message` (`mode=queue|steer|interrupt`; local, broker, or forwarded-broker path; rejects non-running jobs and never applies to completed jobs). Advisor runs are lazy, shared for one run and capped by policy; subagent/advisor/fork-base/forwarded sessions deliberately clear the `knowledge` and `telegram_reply` task-locals.
+
+The `bug_report` sink is the exception: `prepare.rs` captures the current sink, tags it with the child's role, and `exec.rs` scopes it around the session open (task-locals do not cross `tokio::spawn`), keeps it across quota failover and rebinds a parked session with `set_bug_sink`. A forwarded run borrows `EscalationBinding::bug_sink` from the calling task (none if the caller is unknown). Advisor and fork-base sessions get none. The session-open futures are type-erased (`SessionOpen`) to keep the nested scopes within compiler limits.
 
 ## Pools
 

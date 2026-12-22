@@ -1,4 +1,4 @@
-<!-- synced_at: b7b71fc -->
+<!-- synced_at: 9b87114 -->
 
 ### telegram
 
@@ -225,8 +225,11 @@ pub enum Binding {
     Pending { username_lc: String, expires_at: u64, },
     Claimed { username_lc: String, user_id: i64, expires_at: u64, },
     Bound { user_id: i64, bound_at: u64, },
+    Invite { invite_id: String, token_sha256: String, expires_at: u64, },
 }
 ```
+
+`Invite` is an unused single-use user token (`added_by` is the issuer, `display_name` the label); it authorizes nothing until consumed.
 
 #### UserEntry
 
@@ -372,6 +375,10 @@ impl TelegramAcl {
     pub fn claim( &self, cfg: &TelegramConfig, username: &str, user_id: i64, now: u64, ) -> Option<Claim>;
     pub fn confirm_binding( &self, cfg: &TelegramConfig, user_id: i64, username_lc: &str, by: i64, now: u64, ) -> Result<UserRole, String>;
     pub fn reject_binding( &self, user_id: i64, username_lc: &str, by: i64, now: u64, ) -> Result<(), String>;
+    pub fn issue_user_token( &self, cfg: &TelegramConfig, label: Option<&str>, by: i64, now: u64, ) -> Result<IssuedUserToken, String>;
+    pub fn user_tokens(&self, now: u64) -> Vec<UserTokenInfo>;
+    pub fn revoke_user_token( &self, cfg: &TelegramConfig, id: &str, by: i64, now: u64, ) -> Result<UserTokenInfo, String>;
+    pub fn activate_user( &self, cfg: &TelegramConfig, token: &str, user_id: i64, telegram_name: Option<&str>, username: Option<&str>, now: u64, ) -> Result<Activation, ActivateError>;
 }
 ```
 
@@ -379,6 +386,21 @@ impl TelegramAcl {
 - `revoke_user` — Returns how many entries were removed.
 - `revoke_user_with_info` — Removes matching dynamic user entries and returns metadata for auditing.
 - `confirm_binding` — `Claimed` -> `Bound`, only by the admin who added the entry.
+- `issue_user_token` — The returned token is shown once; only its SHA-256 is stored.
+- `activate_user` — Consumes a token and binds the caller as `Viewer`, atomically with the save. A token whose issuer is no longer an admin is invalid.
+
+User token constants and types:
+
+```rust
+pub const USER_TOKEN_PREFIX: &str = "mhu_";
+pub const USER_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
+pub const MAX_USER_TOKENS_PER_ADMIN: usize = 10;
+pub const MAX_USER_TOKENS_TOTAL: usize = 32;
+pub struct IssuedUserToken { pub token: String, pub id: String, pub label: Option<String>, pub expires_at: u64, }
+pub struct UserTokenInfo { pub id: String, pub label: Option<String>, pub created_by: i64, pub expires_at: u64, }
+pub struct Activation { pub token_id: String, pub label: Option<String>, pub issued_by: i64, }
+pub enum ActivateError { Invalid, AlreadyActive, Persist(String), }
+```
 
 Related server types — [`AdminLevel`](../fleet/API.md#adminlevel), [`ServerDb`](../db/API.md#serverdb), [`TelegramChatRule`](#telegramchatrule), [`TelegramConfig`](#telegramconfig).
 

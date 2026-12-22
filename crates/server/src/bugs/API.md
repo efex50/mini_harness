@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9b87114 -->
 
 ### bugs
 
@@ -201,8 +201,8 @@ pub struct Bug {
     pub closed_reason: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
-    pub origin: BugOrigin,       // main | agent
-    pub triage: Triage,          // pending | done | failed | skipped
+    pub origin: BugOrigin,
+    pub triage: Triage,
     pub triage_attempts: u32,
     pub duplicate_of: Option<String>,
     pub raw_title: String,
@@ -211,6 +211,20 @@ pub struct Bug {
 ```
 
 `raw_title`/`raw_detail` keep the report as first received (sanitized). `origin = agent` records are never synced to GitHub or fixed automatically; only a human `/bugs fix` starts a fix.
+
+#### BugOrigin, Triage
+
+Who wrote the record's text, and the state of its background classification. Both serialize in snake case and implement `FromStr`.
+
+```rust
+pub enum BugOrigin { Main, Agent }
+pub enum Triage { Pending, Done, Failed, Skipped }
+```
+
+```rust
+impl BugOrigin { pub const fn as_str(self) -> &'static str; }
+impl Triage { pub const fn as_str(self) -> &'static str; }
+```
 
 #### BugEvent
 
@@ -404,7 +418,7 @@ pub async fn post_comment( runner: &dyn GhRunner, repo: &str, issue_number: u64,
 pub async fn close_issue( runner: &dyn GhRunner, repo: &str, issue_number: u64, comment: Option<&str>, ) -> anyhow::Result<()>;
 ```
 
-- `sync_pending_bug` — Creates a GitHub issue for a pending `bug` and updates `store` with the resulting URL/number or `GhSync::Failed` on error.  Returns `Ok(None)` if `bug` already has a linked `gh_issue_number`.
+- `sync_pending_bug` — Returns `Ok(None)` for agent-origin bugs. Otherwise creates a GitHub issue for a pending `bug` and updates `store` with the resulting URL/number or `GhSync::Failed` on error.  Also returns `Ok(None)` if `bug` already has a linked `gh_issue_number`.
 
 #### BoxFuture
 
@@ -527,6 +541,7 @@ pub fn touches_protected_path(paths: &[String]) -> Option<String>;
 pub fn is_eligible_for_autofix( bug: &Bug, cfg: &BugsConfig, now: u64, busy: bool, ) -> Result<(), &'static str>;
 ```
 
+- `is_eligible_for_autofix` — Rejects agent-origin bugs (`agent_origin`) whatever triage says; a forced human fix bypasses this.
 - `MAX_AUTOFIX_ATTEMPTS` — Maximum automatic fix attempts permitted per bug fingerprint before requiring human review.
 - `is_protected_component` — Returns `true` when a bug's declared `component` refers to a security-protected subsystem.
 - `touches_protected_path` — Inspects a list of modified file paths from a candidate fix diff.  Returns `Some(path)` with the first offending path if any path touches a protected area, or `None` if all paths are outside the security deny list.
@@ -539,12 +554,13 @@ Related server types — [`Bug`](#bug), [`BugsConfig`](#bugsconfig).
 
 ```rust
 pub const BUGS_DB_FILE_NAME: &str;
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MAX_TITLE_BYTES: usize = 200;
 pub const MAX_COMPONENT_BYTES: usize = 128;
 pub const MAX_REPRO_BYTES: usize;
 pub const MAX_EXCERPT_BYTES: usize;
 pub const MAX_REPORTER_BYTES: usize = 128;
+pub const MAX_TRIAGE_ATTEMPTS: u32 = 3;
 pub fn compute_fingerprint(component: &str, kind: BugKind, title: &str) -> String;
 ```
 
@@ -610,11 +626,22 @@ impl BugStore {
     pub fn mark_gh_sync( &self, id: &str, sync: GhSync, detail: Option<&str>, now: u64, ) -> anyhow::Result<Option<Bug>>;
     pub fn append_event( &self, bug_id: &str, event_type: &str, actor: &str, detail: &str, now: u64, ) -> anyhow::Result<BugEvent>;
     pub fn events_for(&self, bug_id: &str) -> anyhow::Result<Vec<BugEvent>>;
+    pub fn report_for_triage( &self, input: BugReportInput, reporter: &str, now: u64, ) -> anyhow::Result<ReportResult>;
+    pub fn report_agent( &self, title: &str, detail: &str, reporter: &str, now: u64, ) -> anyhow::Result<ReportResult>;
+    pub fn next_triage(&self, now: u64) -> anyhow::Result<Option<Bug>>;
+    pub fn duplicate_candidates( &self, exclude_id: &str, limit: usize, ) -> anyhow::Result<Vec<(String, String, String)>>;
+    pub fn apply_triage( &self, id: &str, verdict: &Verdict, now: u64, ) -> anyhow::Result<Option<Bug>>;
+    pub fn fail_triage( &self, id: &str, permanent: bool, now: u64, ) -> anyhow::Result<Option<Bug>>;
 }
 ```
 
-- `report_agent(title, detail, reporter, now)` / `report_for_triage(input, reporter, now)` — Like `report`, but queue the new record for triage.
-- `next_triage`, `duplicate_candidates`, `apply_triage`, `fail_triage` — Triage queue (`bugs.db` schema v2).
+- `report` — Records a classified Main Agent report (`triage = skipped`). A repeated fingerprint counts an occurrence (also on the `duplicate_of` target) and reopens a `fixed` bug.
+- `report_for_triage` — Like `report`, but queues a new record for triage.
+- `report_agent` — Queues a raw agent report (`origin = agent`, placeholder `bug`/`medium`, empty component, GitHub sync disabled).
+- `next_triage` — Oldest `pending` report that is due.
+- `duplicate_candidates` — `(id, title, component)` of `open`, `fixing` and `needs_human` bugs that are not duplicates themselves.
+- `apply_triage` — Applies a verdict to a pending report (`repro` takes the summary). A duplicate closes only a still-open new report as `wontfix` and adds its occurrences to the target. Returns `None` if no longer pending.
+- `fail_triage` — Delays the next attempt by 60 s after the first failure and 1800 s after later ones. Returns the bug only when it becomes `failed`: `permanent`, or `MAX_TRIAGE_ATTEMPTS` (3) reached.
 - `pending_gh_sync` — Returns main-origin bugs awaiting GitHub issue creation (`gh_sync = 'pending'`), oldest first.
 - `events_for` — Returns all append-only events recorded for `bug_id`, oldest first.
 
@@ -623,4 +650,23 @@ Related server types — [`Bug`](#bug), [`BugEvent`](#bugevent), [`BugKind`](#bu
 
 ### bugs::judge
 
-Worker agents send raw reports over `fleet/bug_report` (authenticated like `fleet/knowledge_call`; reporter `project:<id>` or `worker:<id>`, plus `/<role>`; the reply is only the bug id). A single background worker classifies `triage = 'pending'` rows with a tool-less, plan-mode session over the `fast` role candidates (`BugJudge` trait; `Verdict` JSON, one retry on invalid output, three attempts on backend failure). A duplicate closes only the new report. New High/Critical bugs and given-up reports are announced to approval Admin chats, at most 5 per hour.
+[Source](../../src/bugs/judge.rs)
+
+```rust
+pub trait BugJudge: Send + Sync {
+    fn judge<'a>(&'a self, prompt: &'a str) -> BoxFuture<'a, anyhow::Result<String>>;
+}
+pub struct Verdict { pub kind: BugKind, pub severity: Severity, pub component: String, pub title: String, pub summary: String, pub duplicate_of: Option<String> }
+pub struct Notice { pub bug: Bug }
+pub struct Triaged { pub bug_id: String, pub notice: Option<Notice> }
+impl Notice { pub fn render(&self, escape: impl Fn(&str) -> String) -> String; }
+pub fn parse_verdict(text: &str, offered: &[String]) -> anyhow::Result<Verdict>;
+pub fn build_prompt(bug: &Bug, candidates: &[(String, String, String)]) -> String;
+pub async fn triage_next( store: &BugStore, judge: &dyn BugJudge, notices: &BugRateLimiter, now: u64, ) -> anyhow::Result<Option<Triaged>>;
+```
+
+- Sources of pending reports: worker agents over `fleet/bug_report` (authenticated like `fleet/knowledge_call`, confined and project-less tasks included; reporter `project:<id>` or `worker:<id>`, plus `/<role>`; the reply is only the bug id), and Main Agent `bug_report` calls that omit kind, severity or component.
+- One background worker classifies them, started with the Main Agent hub. It wakes on a new report and otherwise polls every 30 s.
+- The judge is a tool-less, plan-mode one-shot over up to 3 `fast` role candidates (120 s timeout each) holding one server ACP slot. The report (at most 12 KiB) and up to 30 candidates go in `<data>` blocks.
+- `parse_verdict` rejects unknown or missing fields, oversized text and a `duplicate_of` that was not offered. An invalid answer is retried once; a second invalid one marks the report `failed`. Backend failures follow `fail_triage`.
+- New open High/Critical bugs and given-up reports are announced to approval Admin chats, at most 5 per hour.

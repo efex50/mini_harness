@@ -1,4 +1,4 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: 9b87114 -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.
@@ -374,6 +374,8 @@ pub async fn cancel(&self) -> Result<()>;
 pub async fn shutdown_advisor(&self);
 pub async fn shutdown(&mut self);
 ```
+A remote-target session whose guard is confined never offers `scope_request`.
+
 `prompt_with_blocks` runs up to 8 automatic continuation turns after the main prompt when unread inbox messages remain (`set_auto_drain_inbox(false)` disables); multiple messages are merged with `[queued i/n from=...]` headers. Attached inboxes enable the `inbox` tool and mid-turn steer injection; `inbox()` returns the shared `AgentInbox`.
 
 ## mcp (`crate::mcp`)
@@ -385,12 +387,13 @@ pub struct McpConfig { pub tools: Option<Vec<String>>, pub tg_reply: Option<Arc<
 pub async fn handle_mcp_request(guard: &WorkspaceGuard, msg: &Value) -> Option<Value>;
 pub async fn handle_mcp_request_with_config(guard: &WorkspaceGuard, config: &McpConfig, msg: &Value) -> Option<Value>;
 pub fn select_tool_schemas(names: &[String]) -> anyhow::Result<Vec<Value>>;
-pub async fn run_mcp_stdio_server(guard: &WorkspaceGuard) -> anyhow::Result<()>;
-pub async fn run_mcp_stdio_server_with_config(guard: &WorkspaceGuard, config: &McpConfig) -> anyhow::Result<()>;
+pub async fn run_mcp_stdio_server(guard: WorkspaceGuard, tools: Option<Vec<String>>) -> anyhow::Result<()>;
+pub async fn run_mcp_stdio_server_with_config(guard: WorkspaceGuard, config: McpConfig) -> anyhow::Result<()>;
 pub async fn run_mcp_proxy_stdio(bridge_addr: &str) -> anyhow::Result<()>;
 pub async fn run_mcp_proxy_stdio_with_tools(bridge_addr: &str, tools: Option<Vec<String>>) -> anyhow::Result<()>;
 pub async fn run_mcp_proxy_stdio_with_schemas(bridge_addr: &str, schemas: Vec<Value>, initial_auth_line: Option<String>) -> anyhow::Result<()>;
 ```
+- `telegram_reply`, `knowledge`, `bug_report` and `inbox` are served and callable only when the matching `McpConfig` field is set.
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`; notifications (no `id`, or `notifications/initialized`) return `None`.
 - `select_tool_schemas` errors on unknown/empty names; `--tools` accepts only `HARNESS_TOOL_NAMES`.
 - Diagnostics never go to stdout. Proxy forwards `tools/call` via `BridgeToolCall` (`harness/tool_call`) and builds replies with `rpc_result`/`rpc_error`; unsupported bridge methods return `-32601`.
@@ -1287,7 +1290,7 @@ pub struct EscalationContext { pub escalator: Arc<dyn Escalator>, pub worker_roo
 impl EscalationContext { pub fn new(escalator: Arc<dyn Escalator>, worker_root: Option<PathBuf>) -> Self; }
 pub type ParentNotify = Arc<dyn Fn(BrokerProgress) + Send + Sync>;
 pub struct ParentDecider { pub task: Option<u64>, pub notify: ParentNotify }
-pub struct EscalationBinding { pub task_id: u64, pub depth: u32, pub guard: Option<WorkspaceGuard>, pub parent_guard: Option<WorkspaceGuard>, pub parent: Option<ParentDecider>, pub context: Option<EscalationContext>, /* ledger */ }
+pub struct EscalationBinding { pub task_id: u64, pub depth: u32, pub guard: Option<WorkspaceGuard>, pub parent_guard: Option<WorkspaceGuard>, pub parent: Option<ParentDecider>, pub context: Option<EscalationContext>, pub bug_sink: Option<Arc<dyn BugSink>>, /* ledger */ }
 impl EscalationBinding {
     pub fn top_level(guard: WorkspaceGuard, context: Option<EscalationContext>) -> Self;
     pub fn subagent(task_id: u64, depth: u32, guard: WorkspaceGuard, parent_guard: WorkspaceGuard, parent: Option<ParentDecider>, context: Option<EscalationContext>) -> Self;
@@ -1422,6 +1425,22 @@ pub fn schema() -> Value; // actions: index|search|get|upsert|link|unlink|links|
 pub async fn run_knowledge(sink: &dyn KnowledgeSink, raw: &Value) -> ToolResult;
 ```
 Never inherited by subagents/advisor/fork-base/forwarded sessions.
+
+### tools::bug_report
+```rust
+pub const BUG_REPORT_TOOL: &str = "bug_report";
+pub const BUG_TITLE_MAX_CHARS: usize = 200;
+pub const BUG_DETAIL_MAX_CHARS: usize = 6000;
+pub struct BugReport { pub title: String, pub detail: Option<String>, pub role: Option<String> }
+pub type BugFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>; // Ok = report id
+pub trait BugSink: Send + Sync { fn report(&self, report: BugReport) -> BugFuture<'_>; }
+pub fn with_role(sink: Arc<dyn BugSink>, role: &str) -> Arc<dyn BugSink>; // innermost role wins
+pub async fn with_bug_sink<F: Future>(sink: Option<Arc<dyn BugSink>>, fut: F) -> F::Output;
+pub fn current_bug_sink() -> Option<Arc<dyn BugSink>>;
+pub fn schema() -> Value; // required `title`, optional `detail`
+pub async fn run_bug_report(sink: &dyn BugSink, raw: &Value) -> ToolResult; // rejects unknown fields, truncates
+```
+Inherited by subagents, including pooled (rebound on reuse) and broker-forwarded runs (the caller's sink, none for an unknown caller). Advisor, fork-base and oneshot sessions get none.
 
 ### tools::tg_reply
 ```rust

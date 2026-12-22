@@ -1,4 +1,4 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: 9b87114 -->
 # harness-core API
 
 The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Types show public fields and variant payloads. Method signatures appear under their owning types. The crate declares no feature flags or workspace-crate dependencies. Platform gates are called out where they affect the contract. HTTP server endpoints are owned by consuming crates. Core supplies the HTTP client, Fleet payloads and local tool APIs.
@@ -316,7 +316,7 @@ The following RPC names are used by the worker/server adapters. The typed result
 | Server → worker | `worker/logs` → [WorkerLogsParams](#workerlogsparams) and [LogLine](#logline), `worker/processes` → [WorkerProcess](#workerprocess), `worker/kill` → [WorkerKillParams](#workerkillparams). |
 | Server → worker | `worker/control` → [ControlParams](#controlparams), `worker/configure` → [WorkerConfigureParams](#workerconfigureparams) / [WorkerConfigureResult](#workerconfigureresult), `scope/grant` → [ScopeGrantRpcParams](#scopegrantrpcparams), `worker/probe_subdir` → [ProbeSubdirParams](#probesubdirparams) / [ProbeSubdirResult](#probesubdirresult). |
 | Server → worker | `worker/lease_grant` → [TaskLease](#tasklease), `worker/policy_update` (signed path) uses [PolicyEnvelope](#policyenvelope), `worker/inventory_collect` uses [DetailedInventory](#detailedinventory), `ping` includes [WorkerHealth](#workerhealth) in its reply. |
-| Worker → server | `fleet/permission_request` → [PermissionRequestParams](#permissionrequestparams), `fleet/tg_send` → [TgSendParams](#tgsendparams) / [TgSendResult](#tgsendresult), `fleet/knowledge_call` → [KnowledgeCallParams](#knowledgecallparams) / [KnowledgeCallResult](#knowledgecallresult). |
+| Worker → server | `fleet/permission_request` → [PermissionRequestParams](#permissionrequestparams), `fleet/tg_send` → [TgSendParams](#tgsendparams) / [TgSendResult](#tgsendresult), `fleet/knowledge_call` → [KnowledgeCallParams](#knowledgecallparams) / [KnowledgeCallResult](#knowledgecallresult), `fleet/bug_report` → [BugReportCallParams](#bugreportcallparams) / [BugReportCallResult](#bugreportcallresult). |
 | Tunnel peers | `tunnel/open` request to the worker plus `tunnel/data`, `tunnel/credit`, `tunnel/close` notifications. See [TunnelOpenParams](#tunnelopenparams), [TunnelDataParams](#tunneldataparams), [TunnelCreditParams](#tunnelcreditparams), [TunnelCloseParams](#tunnelcloseparams). |
 
 `read_line_capped` strips LF/CRLF, returns `Ok(None)` for clean EOF, and errors on size, UTF-8 or read failure. Base64 decoding accepts an optional trailing padding and refuses whitespace/invalid alphabet. Tunnel chunks must decode to between 1 byte and 16 KiB inclusive. `random_hex_secure` fails if the CSPRNG fails. `random_hex` can fall back to non-cryptographic entropy. Use `constant_time_eq` for equal-length secret comparisons. Selectors are disjunctions of ID, tag and `all` terms and reject empty terms or tags.
@@ -352,6 +352,7 @@ pub const ERR_TARGET_EXISTS: i64 = -32009;
 pub const TG_RELAY_MAX_CHARS: usize = 3500;
 pub const TG_SEND: &str = "fleet/tg_send";
 pub const KNOWLEDGE_CALL: &str = "fleet/knowledge_call";
+pub const BUG_REPORT_CALL: &str = "fleet/bug_report";
 pub const PROBE_SUBDIR: &str = "worker/probe_subdir";
 pub const METHOD_TOOL_PREFLIGHT_V1: &str = "harness/tool_preflight_v1";
 pub const METHOD_TOOL_CALL_V1: &str = "harness/tool_call_v1";
@@ -849,6 +850,9 @@ pub struct RunTaskParams {
     /// True when the worker should expose the `knowledge` MCP tool backed by [`KNOWLEDGE_CALL`].
     pub knowledge_enabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// True when the worker should offer the `bug_report` tool backed by [`BUG_REPORT_CALL`].
+    pub bug_report_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     /// Human-authored project escape flag; only effective when the worker also opted in with `--allow-outside-workspace`.
     pub allow_outside_workspace: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -959,6 +963,47 @@ Implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`.
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum KnowledgeCallOutcome {
     Ok { text: String },
+    Err { message: String },
+}
+```
+
+### BugReportCallParams
+
+Worker -> server `BUG_REPORT_CALL` request: a raw report. The server derives the project from its active task entry; `role` is informational.
+Implements `Clone`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`, `std::fmt::Debug` (hides `ticket`).
+
+```rust
+pub struct BugReportCallParams {
+    pub req_id: u64,
+    pub task_id: String,
+    pub ticket: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+```
+
+### BugReportCallResult
+
+Implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`.
+
+```rust
+pub struct BugReportCallResult {
+    pub req_id: u64,
+    pub outcome: BugReportCallOutcome,
+}
+```
+
+### BugReportCallOutcome
+
+Implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Serialize`, `Deserialize`.
+
+```rust
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BugReportCallOutcome {
+    Ok { id: String },
     Err { message: String },
 }
 ```
@@ -2973,7 +3018,7 @@ The registry serves `mini-harness`. All five tools (`ls`, `read`, `edit`, `shell
 
 Output defaults are 65,536 read bytes, 20,480 shell bytes per stream, 200 search characters per line and 65,536 search bytes. `ContentHasher` is incremental FNV-1a 64 with a 16-character lowercase hex result for edit staleness checks.
 
-Construct a guard with a canonicalizable root. Supply an attenuated scope for a child. `resolve_existing` needs a real target. `resolve_for_write` permits a nonexistent suffix and rejects dangling symlinks and parent traversal. Scope checks can consume uses, and `can_delegate` checks without spending them. `resolve_for_write_with(raw, false)` runs every write check (scope, accounts/Telegram dirs, secret deny-list, protected role/policy/skill paths) without spending a grant use; `resolve_for_write` and `resolve_for_skill_write` spend one. `ensure_within_scope` requires a canonical path. `allow_outside` widens containment, while account/Telegram state and protected paths retain their independent checks. Callers that open sensitive file contents also use `check_not_secret`.
+A confined `ScopeSet` rejects `insert`, reports Podman and host Git as `Off` and makes the guard ignore `allow_outside`. Construct a guard with a canonicalizable root. Supply an attenuated scope for a child. `resolve_existing` needs a real target. `resolve_for_write` permits a nonexistent suffix and rejects dangling symlinks and parent traversal. Scope checks can consume uses, and `can_delegate` checks without spending them. `resolve_for_write_with(raw, false)` runs every write check (scope, accounts/Telegram dirs, secret deny-list, protected role/policy/skill paths) without spending a grant use; `resolve_for_write` and `resolve_for_skill_write` spend one. `ensure_within_scope` requires a canonical path. `allow_outside` widens containment, while account/Telegram state and protected paths retain their independent checks. Callers that open sensitive file contents also use `check_not_secret`.
 
 `ScopeGrantSpec::to_grant` caps TTL at 3600 s and rejects zero. `resolve_for_skill_write` requires explicit human approval from the caller. Directly constructing a `ScopeGrant` bypasses TTL conversion. Insert validates path, origin, IDs, budget and capacity (64). The scope implementation takes the roots lock before the grants lock for registration and insertion. Callers use public operations without acquiring locks. A clone shares state. An attenuated child has local storage and can consult live parent grants, sharing their use budget. Session-bound network/browser grants are handled through `NetGrant`, `BrowserGrant` and inherited policy limits. Off or unavailable effective ceilings can reject grants, and revocation invalidates descendant session grants.
 
@@ -2995,7 +3040,7 @@ The descriptor inventory generates these entries for tools that support `FleetWo
 
 `WorkspaceCommand` (a `clap::Subcommand`) is generated from the same rows, one variant per tool, flattened into the unified CLI. A row may name a CLI adapter, `Edit(EditArgs, cli: EditCliArgs => EditCliArgs::into_args)`; rows without one flatten their `*Args` type directly (`ls`, `read`). `WorkspaceCommand::into_request` converts the CLI form to a `WorkspaceRequest { name, arguments }` whose `arguments` are the serialized MCP args. CLI-only defaults live in the adapters: `edit` sets `create_if_missing=true`, `shell` joins its words with single spaces and converts `--timeout-secs` with saturating multiplication, and `search` always sends explicit `case_sensitive`, `regex` and `files_only` booleans. Other MCP-only fields (`ls --depth`, `edit --overwrite`, `search respect_ignore`, ...) are not CLI flags.
 
-`WorkspaceGuard::confined_child` accepts a canonical directory under the parent root. The child starts with outside access disabled and an empty scope. It applies the parent secret policy to parent-relative paths alongside the child secret policy. `resolve_existing_with(raw, false)` checks path access without spending scope uses. [Source](src/tools/mod.rs)
+`WorkspaceGuard::confined_child` accepts a canonical directory under the parent root. The child starts with outside access disabled and an empty scope (confined if the parent is). It applies the parent secret policy to parent-relative paths alongside the child secret policy. `resolve_existing_with(raw, false)` checks path access without spending scope uses. [Source](src/tools/mod.rs)
 
 Related types in this crate include [`BrowserGrant`](#browsergrant), [`GitPolicy`](#gitpolicy), [`NetGrant`](#netgrant), [`NetMode`](#netmode), [`NetPolicy`](#netpolicy), [`PodmanLimits`](#podmanlimits), [`PodmanPolicy`](#podmanpolicy), [`SecretPolicy`](#secretpolicy).
 
@@ -3298,6 +3343,8 @@ Public methods
 
 ```rust
 pub fn new() -> Self;
+pub fn set_confined(&self); // one-way; call before building the guard
+pub fn is_confined(&self) -> bool; // inherited from the parent
 pub fn insert(&self, grant: ScopeGrant) -> anyhow::Result<()>;
 pub fn sweep_expired(&self);
 pub fn end_task(&self, task_id: &str);
@@ -3346,6 +3393,7 @@ pub fn has_active_grants(&self) -> bool;
 pub fn can_delegate(&self, canonical_path: &Path, access: ScopeAccess) -> bool;
 pub fn root(&self) -> &Path;
 pub fn allow_outside(&self) -> bool;
+pub fn confined(&self) -> bool;
 pub fn confined_child(&self, root: &Path) -> anyhow::Result<Self>;
 pub fn resolve_existing(&self, raw: &str) -> anyhow::Result<PathBuf>;
 pub fn resolve_existing_with(&self, raw: &str, consume: bool) -> anyhow::Result<PathBuf>;
@@ -3684,7 +3732,7 @@ pub fn matched_pattern(&self, workspace_root: &Path, path: &Path) -> Option<&str
 
 ## tools::shell
 
-Confined callers cannot disable sandboxing. On Linux `bwrap_caps` caches probes. Elsewhere both capability fields are false. With bwrap, path masks follow the runtime/workspace mounts and a confined network-enabled launch requires supported user networking. The ordinary env-only fallback has host filesystem visibility. Interactive confinement, an active path grant or confined network access requires bwrap. Interactive builders return `None` if they cannot prepare the confined PTY command. The CLI's `--allow-outside-workspace` controls escape permission at session or worker startup. See [tool internals](src/tools/ARCH.md).
+Confined callers cannot disable sandboxing. A `guard.confined()` shell also requires bwrap, gets a cleared environment and no rtk wrapping, and `TerminalManager::create` refuses it. `resolve_worktree_git_dirs` returns the private gitdir and common `.git` only for a worktree registered by the main repository and not overlapping the workspace, otherwise nothing. On Linux `bwrap_caps` caches probes. Elsewhere both capability fields are false. With bwrap, path masks follow the runtime/workspace mounts and a confined network-enabled launch requires supported user networking. The ordinary env-only fallback has host filesystem visibility. Interactive confinement, an active path grant or confined network access requires bwrap. Interactive builders return `None` if they cannot prepare the confined PTY command. The CLI's `--allow-outside-workspace` controls escape permission at session or worker startup. See [tool internals](src/tools/ARCH.md).
 
 Buffered output is capped per stream. Streaming uses `mpsc::Sender<ShellChunk>` and `watch::Receiver<bool>`, sends without awaiting backpressure and reports dropped output through gaps and exit counters. Cancellation and timeout stop the streaming child and are represented in `StreamedExit`. The buffered runner returns a timeout error. Both can error on invalid arguments or cwd, denied sandbox configuration, spawn or pipe/wait failures. Terminal IDs returned by `create` are local to that manager. An unknown/released ID errors.
 

@@ -1,4 +1,4 @@
-<!-- synced_at: 023f97c -->
+<!-- synced_at: 9b87114 -->
 # Workspace tool internals
 
 `tools/mod.rs` owns the core MCP registry, dispatch, workspace resolution, shared
@@ -43,6 +43,10 @@ parent path grants with the same use budgets. Child insertions never propagate
 upward. Scope checks that consume uses and checks for delegation are separate
 APIs. Task cleanup and expiry remove grants.
 
+`ScopeSet::set_confined` is one-way and applies to children: it refuses path
+grants, turns host Git and Podman off and makes the guard ignore
+`allow_outside`.
+
 Effective network, Podman and Git policy in a child is constrained by its
 parent. Network and browser grants bind a session and expire monotonically.
 Parent revocation changes an epoch so existing descendant grants become
@@ -53,11 +57,22 @@ budget.
 
 - Shell resolves the cwd, checks policy, then builds a command. bwrap binds
   the workspace and eligible grants, protects Git and skill files and masks
-  credentials, runtime sockets and secret paths. Linked Git worktrees and
-  installed Rust toolchains get the mounts they need. HOME points at the
+  credentials, runtime sockets and secret paths. A linked Git worktree gets its
+  gitdir and common `.git` only if the main repository registered it (the
+  worktree entry points back at the workspace and neither side contains the
+  other); their hooks and config are read-only. Symlinked `.git/hooks`,
+  `.git/config` and skill directories are not mounted. Installed Rust
+  toolchains get the mounts they need. Public TLS, loader, font and time-zone
+  files under `/etc` are visible, and a systemd-resolved stub `resolv.conf` is
+  replaced by the upstream one (`pasta` runs with `--dns none`). HOME points at the
   workspace and XDG state goes to the temporary filesystem. Offline network
   isolation depends on the bwrap probe, and confined user networking uses
   `pasta`.
+- A confined guard always sandboxes and fails closed without bwrap. Its view
+  binds nothing below the root except the root itself, covers skill
+  directories with an empty one and applies secret masks; it does not add the
+  read-only Git or project secret-policy binds. The environment is cleared,
+  rtk is not applied and `TerminalManager` refuses to start a terminal.
 - With bwrap unavailable, ordinary confined shell execution can fall back to
   an explicitly labelled env-only mode with host filesystem access. A
   confined interactive shell, a confined shell with active path grants or a

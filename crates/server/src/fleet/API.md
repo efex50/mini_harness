@@ -1,4 +1,4 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: 9b87114 -->
 
 ### fleet
 
@@ -1239,6 +1239,8 @@ pub async fn handle_worker<R, W>( reader: R, writer: W, peer: SocketAddr, state:
 pub async fn handle_worker_with_tls<R, W>( reader: R, mut writer: W, peer: SocketAddr, state: Arc<FleetState>, mut hello: WorkerHello, tls_active: bool, ) -> Result<()> where R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static,;
 ```
 
+`handle_worker` accepts these requests from a worker and rejects the rest: `fleet/permission_request`, `fleet/tg_send`, `fleet/knowledge_call` and `fleet/bug_report`. The last two authenticate against the live task and its ticket; `fleet/knowledge_call` refuses confined or unknown projects, while `fleet/bug_report` returns only the bug id and accepts any running task.
+
 #### FleetState
 
 Shared server-side registry for fleet workers, active prompt tasks, tokens, connections, and ACP capacity.
@@ -1333,7 +1335,7 @@ impl FleetState {
 }
 ```
 
-- `start_prompt` — Validates and starts a prompt task on exactly one worker matched by `req.selector`.  Returns once the worker acknowledged `fleet/run_task`. `start_audit` (if any) is written as `fleet.prompt.start` once the target is known and within `scope`.
+- `start_prompt` — Validates and starts a prompt task on exactly one worker matched by `req.selector`.  Returns once the worker acknowledged `fleet/run_task`. `start_audit` (if any) is written as `fleet.prompt.start` once the target is known and within `scope`. A confined project (per its record) needs a worker with the `confined` capability and runs in its recorded `subdir` without Git, Podman, knowledge or outside-workspace access.
 - `cancel_task` — Cancels a running prompt task after checking `scope` and ownership.  `expected_worker` (admin API) additionally requires the task to run on that worker. `caller_token_id` (G12, ctl authority) must match the token that started the task, so one authorized ctl connection cannot cancel another controller's task by guessing the sequential `t-N` ids. Returns `Ok(false)` when the task is unknown or already finished.
 - `cancel_tasks_of_token` — G12: cancels every running task started by `token_id` (token freeze/revoke must stop work it already started, not just future connections). Returns the number cancelled.
 
@@ -1427,6 +1429,7 @@ impl AdminCore {
 }
 ```
 
+- `worker_file_write` — Requires the `upload` capability, plus `confined` when `params.subdir` is set (an older worker would ignore it).
 - `copy_worker_file` — F26: streams a file from one worker to another in 128 KiB chunks. The bytes only live in one chunk buffer in server memory; nothing is written to the server disk.
 
 ```rust

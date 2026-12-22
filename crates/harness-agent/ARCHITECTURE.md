@@ -1,11 +1,11 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: 9b87114 -->
 # harness-agent — Architecture
 
-**Crate:** `crates/harness-agent` (`0.1.0`, edition 2024, library only). Public API: [`API.md`](API.md).
+**Crate:** `crates/harness-agent` (`0.1.0`, edition 2024, library). Public API: [`API.md`](API.md).
 
 ## 1. Purpose
 
-The agent runtime: ACP integration, backend catalog (`backends::{catalog, selection, preferences}`), MCP tool plane, subagents/roles/advisors/pools/broker, escalations, skills, oneshot, fleet ctl, settings, history, primer, usage, accounts and isolation. Consumed by root CLI, `client`, `server` and `worker` (`worker` calls `shutdown_session_pool`).
+The agent runtime: ACP integration, backend catalog (`backends::{catalog, selection, preferences}`), MCP tool plane, subagents/roles/advisors/pools/broker, escalations, skills, oneshot, fleet ctl, settings, history, primer, usage, accounts and isolation. Consumed by root CLI, `client`, `server` and `worker`.
 
 ## 2. Boundaries
 
@@ -30,13 +30,13 @@ Does **not** implement filesystem tools, shell sandboxing, RPC framing or TLS; t
 ## 4. Core flows
 
 ### 4.1 ACP client & process
-`AcpSession` owns an `RpcClient`, session id, permission/model state, event sender, turn buffer, history recorder, `AcpProcess`/`Lease`/`Parked`, primer/plan/replay/advisor/usage and account lease. `connect_local*`/`connect_pooled`/`connect_remote*` spawn privately, reuse warm slots, or dial TLS/TCP. `AcpProcess` owns child/RPC/init/`SessionRouter`; `open_lock` serializes `session/new|load|fork`. `prompt` prepends strict-tools, primer, remote notice, plan directives and replay; prefers `session/load`.
+`AcpSession` owns an `RpcClient`, session id, permission/model state, event sender, turn buffer, history recorder, `AcpProcess`/`Lease`/`Parked`, primer/plan/replay/advisor/usage and account lease. `connect_local*`/`connect_pooled`/`connect_remote*` spawn privately, reuse warm slots, or dial TLS/TCP (a confined guard drops `scope_request`). `AcpProcess` owns child/RPC/init/`SessionRouter`; `open_lock` serializes `session/new|load|fork`. `prompt` prepends strict-tools, primer, remote notice, plan directives and replay; prefers `session/load`.
 
 ### 4.2 Pooling & cache
 `PoolKey` = backend, model, reasoning, canonical cwd, permission, account, `cfg_hash`. Acquire picks the fullest live process with a free slot; caps 5 (`claude`/`opencode`/`agy`) or 1 (`custom`), max 8 warm, recycle after 32 sessions, idle TTL 300 s (1 stale retry). Session pool keeps 4 idle sessions (300 s). Cache: deterministic primer (8 KiB/file, 32 KiB total); primer-forked base when `session/fork` exists; `StaggerGate` waits 20 s for leader's first chunk; usage tracks cache hit %.
 
 ### 4.3 MCP & tools
-Stdio `mcp` server (NDJSON), stdio proxy (`tools/call` → `BridgeToolCall` / `harness/tool_call`) and loopback bridge (`mcp-proxy --connect`) using `rpc_result`/`rpc_error`. `tools::descriptor` (`agent_tools!`) defines defaults (`subagent`, `fleet`) and opt-in `EXTRA_TOOL_NAMES`; `strict_tools_directive_with_extras` renders active tools (`+ EXTERNAL_CLI_AGENT_POLICY` with `shell`). `CallbackHandler::handle_harness_tool_call` validates `HARNESS_TOOL_NAMES`/extras, checks plan/permission, runs `execute_tool_full`, records history and emits `HarnessToolExecuted`; strict mode blocks ACP `fs/*`/`terminal/*`. Opt-in `inbox` (`peek|read`) joins extras; `Steer` appends `<queued_messages>`; `prompt_with_blocks` drains up to 8 turns; interrupt cancels and continues.
+Stdio `mcp` server (NDJSON), stdio proxy (`tools/call` → `BridgeToolCall` / `harness/tool_call`) and loopback bridge (`mcp-proxy --connect`) using `rpc_result`/`rpc_error`. `tools::descriptor` (`agent_tools!`) defines defaults (`subagent`, `fleet`) and opt-in `EXTRA_TOOL_NAMES`; `strict_tools_directive_with_extras` renders active tools (`+ EXTERNAL_CLI_AGENT_POLICY` with `shell`). `CallbackHandler::handle_harness_tool_call` validates `HARNESS_TOOL_NAMES`/extras, checks plan/permission, runs `execute_tool_full`, records history and emits `HarnessToolExecuted`; strict mode blocks ACP `fs/*`/`terminal/*`. `telegram_reply`/`knowledge`/`bug_report` need an attached sink; only `bug_report`'s reaches subagents (not advisor, fork-base, oneshot). Opt-in `inbox` (`peek|read`) joins extras; `Steer` appends `<queued_messages>`; `prompt_with_blocks` drains up to 8 turns; interrupt cancels and continues.
 
 ### 4.4 Subagent broker
 Tree-wide pool/budget (`max_depth` 2, `max_tasks`/`max_tokens` 0=unlimited, `max_concurrent` 8). `admit` acquires permits; parents waiting on children release and re-acquire permits. `Ticket::finish` rolls usage up; drop cancels subtree. Root serves a Unix socket (`0700` dir, `0600` socket, 128-bit constant-time token) with covered canonical roots. `BrokerClient` forwards `broker/run` (`Unreachable` falls back locally) and `broker/message` (`queue|steer|interrupt`, ancestors only). `ChannelEscalator::with_receiver()` yields `(EscalationRequest, EscalationReply)` alongside raw `new()`.
@@ -69,4 +69,4 @@ Gotchas: `MainAgentHub::turn` is non-reentrant; `worker` `fleet/worker.rs` `mod`
 
 ## 7. Testing
 
-`cargo test -p harness-agent` (pool/broker, `subagent`, `callbacks`, `mcp`, skills, settings schema, history suites).
+`cargo test -p harness-agent`.

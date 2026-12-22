@@ -1,4 +1,4 @@
-<!-- synced_at: b7b71fc -->
+<!-- synced_at: 9b87114 -->
 
 ### db
 
@@ -70,6 +70,7 @@ Related server types — [`AclFile`](../telegram/API.md#aclfile), [`AuditQuery`]
 
 Workspace types → [crates/harness-agent/API.md#Account](../../../harness-agent/API.md#accounts-mod), [`AccountBackend`](../../../harness-agent/API.md#accounts-mod).
 
+- The `projects` table stores `Project::confined` in its own column (schema v4, default 0). `bugs.db` is separate and versioned by [BugStore](../bugs/API.md#bugsstore).
 - `load_accounts_mirror` (and `sync_accounts_mirror` writes) encode/decode `accounts_mirror.backend` via the strict family DB codec (`AccountBackend::as_db_str` / `AccountBackend::from_db_str`, rejecting unknown or non-lowercase strings with `FromSqlConversionFailure`).
 
 ### db::audit
