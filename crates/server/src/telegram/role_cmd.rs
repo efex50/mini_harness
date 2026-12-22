@@ -22,7 +22,7 @@ use crate::telegram::render::escape_html;
 
 const USAGE_HTML: &str = "Usage:\n\
     <code>/role [list]</code>\n\
-    <code>/role &lt;main|coder|designer|fast|advisor|research&gt; [list]</code>\n\
+    <code>/role &lt;main|coder|designer|fast|advisor|research|user&gt; [list]</code>\n\
     <code>/role &lt;role&gt; add &lt;backend/model[-effort]&gt; [--at N]</code>\n\
     <code>/role &lt;role&gt; remove &lt;N|entry&gt;</code>\n\
     <code>/role &lt;role&gt; move &lt;from&gt; &lt;to&gt;</code>\n\
@@ -86,7 +86,7 @@ pub(crate) fn parse_role_args(raw_args: &str) -> Result<ParsedRoleCmd, String> {
                 ));
             }
             let entry = parts[2];
-            harness_agent::tools::roles::parse_role_candidate(entry)
+            harness_agent::settings::parse_role_candidate_for(&role, entry)
                 .map_err(|e| format!("Invalid candidate `{entry}`: {e:#}"))?;
             if parts.len() == 5 {
                 let pos: usize = parts[4].parse().map_err(|_| {
@@ -197,6 +197,9 @@ fn format_role_list_html(hub: &TelegramHub, only_role: Option<&str>) -> String {
                         )
                     },
                 );
+                if ranked.is_empty() && role == harness_agent::settings::USER_ROLE {
+                    out.push_str("\n  not set, worker default");
+                }
                 for row in ranked {
                     let tier_badge = harness_agent::tools::roles::format_candidate_tier_badge(
                         row.tier,
@@ -423,6 +426,10 @@ mod tests {
             parse_role_args("migrate --force").unwrap(),
             ParsedRoleCmd::Mutate { canonical_args, .. } if canonical_args == "migrate --force"
         ));
+
+        assert!(parse_role_args("user add claude/opus-high").is_ok());
+        assert!(parse_role_args("user add agy/sonnet").is_err());
+        assert!(parse_role_args("user add claude@work/opus").is_err());
 
         // Reject unknown roles, bad candidates, 0-based indices.
         assert!(parse_role_args("custom add agy/sonnet").is_err());

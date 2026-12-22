@@ -10,21 +10,27 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
+use harness_agent::accounts::CandidateQuotaEval;
+use harness_agent::settings::{HarnessSettings, user_role_candidates};
+use harness_agent::tools::roles::{RoleCandidate, rank_role_candidates};
 use harness_core::fleet::proto::ProbeOutcome;
 use harness_core::net_policy::NetPolicy;
 use harness_core::permission::PermissionMode;
 use serde_json::json;
 
+use crate::admin::rmm_api::server_role_candidates_path;
+use crate::fleet::audit::AuditActor;
 use crate::fleet::tokens::AdminLevel;
-use crate::projects::{Project, ProjectPermission, ProjectSpec};
+use crate::projects::{ManagerSpec, Project, ProjectPermission, ProjectSpec};
 use crate::telegram::TelegramHub;
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::interact::InteractionKind;
 
 const USERS_DIR: &str = "mini_harness/users";
-const BACKEND: &str = "claude";
+pub(crate) const BACKEND: &str = "claude";
 
 /// Serializes check-then-create, so concurrent first messages make one project.
 static ENSURE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
@@ -172,13 +178,122 @@ fn pick_worker(hub: &TelegramHub) -> Option<String> {
     candidates.into_iter().next().map(|(_, id)| id)
 }
 
-/// Returns `principal`'s workspace project, creating the directory and project on first use.
+/// Where a personal turn's model comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AgentOrigin {
+    /// Set for this user (`/user_agent`).
+    Own,
+    /// Best-ranked `user` role candidate.
+    Default,
+    /// Nothing configured: the worker's default.
+    #[default]
+    Unset,
+}
+
+/// Model and reasoning of a personal turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UserAgent {
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning: Option<String>,
+    pub(crate) origin: AgentOrigin,
+}
+
+/// The user's own override, else the best-ranked default candidate, else nothing.
+pub(crate) fn choose_user_agent<F>(
+    own: &ManagerSpec,
+    defaults: &[RoleCandidate],
+    eval: F,
+) -> UserAgent
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> CandidateQuotaEval,
+{
+    if own.model.is_some() || own.reasoning.is_some() {
+        return UserAgent {
+            model: own.model.clone(),
+            reasoning: own.reasoning.clone(),
+            origin: AgentOrigin::Own,
+        };
+    }
+    rank_role_candidates(defaults, eval)
+        .first()
+        .and_then(|top| defaults.get(top.pool_index))
+        .map(|cand| UserAgent {
+            model: Some(cand.model.clone()),
+            reasoning: cand.reasoning.clone(),
+            origin: AgentOrigin::Default,
+        })
+        .unwrap_or_default()
+}
+
+/// Reads the candidate file and account state, so it must run off the async runtime.
+fn choose_from_disk(rc_path: Option<&Path>, owns: &[ManagerSpec]) -> Vec<UserAgent> {
+    // Tests never read the developer's settings or accounts.
+    let settings = if cfg!(test) {
+        HarnessSettings::default()
+    } else {
+        harness_agent::settings::load_settings()
+    };
+    let loaded = if cfg!(test) {
+        harness_agent::settings::load_role_candidates_from(rc_path, &settings)
+    } else {
+        harness_agent::settings::load_effective_role_candidates_with_override(rc_path, &settings)
+    };
+    if let Some(warning) = &loaded.warning {
+        eprintln!(
+            "[telegram] role_candidates warning: {}",
+            harness_core::fleet::redact::redact_secrets(warning)
+        );
+    }
+    let defaults = user_role_candidates(&loaded);
+    owns.iter()
+        .map(|own| {
+            choose_user_agent(own, &defaults, |backend, model, account| {
+                if cfg!(test) {
+                    harness_agent::tools::roles::eval_from_backend_health(
+                        backend,
+                        model,
+                        harness_agent::tools::roles::BackendHealth::Ready,
+                    )
+                } else {
+                    harness_agent::tools::roles::local_candidate_eval(
+                        &settings, backend, model, account,
+                    )
+                }
+            })
+        })
+        .collect()
+}
+
+/// [`choose_user_agent`] for each of `owns`, in order. A failed lookup keeps the overrides.
+pub(crate) async fn user_agents(hub: &TelegramHub, owns: Vec<ManagerSpec>) -> Vec<UserAgent> {
+    let rc_path = server_role_candidates_path(&hub.core.fleet);
+    let input = owns.clone();
+    match tokio::task::spawn_blocking(move || choose_from_disk(rc_path.as_deref(), &input)).await {
+        Ok(agents) => agents,
+        Err(err) => {
+            eprintln!("[telegram] user agent lookup failed: {err}");
+            owns.iter()
+                .map(|own| {
+                    choose_user_agent(own, &[], |backend, model, _| {
+                        harness_agent::tools::roles::eval_from_backend_health(
+                            backend,
+                            model,
+                            harness_agent::tools::roles::BackendHealth::Ready,
+                        )
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
+/// Returns the workspace project of `user_id`, creating the directory and project on first use.
 pub(crate) async fn ensure_user_project(
     hub: &Arc<TelegramHub>,
-    principal: &TgPrincipal,
+    user_id: i64,
+    actor: AuditActor,
 ) -> Result<Project, String> {
     let _lock = ENSURE_LOCK.lock().await;
-    let user_id = principal.user_id;
     let id = project_id(user_id);
     let dir = subdir(user_id);
     let projects = &hub.core.fleet.projects;
@@ -239,7 +354,7 @@ pub(crate) async fn ensure_user_project(
     };
     hub.core.audit.ok(
         "tg.user_workspace.create",
-        principal.audit_actor(),
+        actor,
         Some(id),
         json!({ "worker_id": worker_id, "subdir": dir }),
     );
@@ -256,6 +371,35 @@ mod tests {
         assert_eq!(year_of(1_767_225_599), 2025);
         assert_eq!(year_of(1_767_225_600), 2026);
         assert_eq!(year_of(1_709_164_800), 2024);
+    }
+
+    #[test]
+    fn override_beats_default_beats_unset() {
+        let cand = harness_agent::tools::roles::parse_role_candidate("claude/sonnet-low").unwrap();
+        let eval = |backend: &str, model: Option<&str>, _: Option<&str>| {
+            harness_agent::tools::roles::eval_from_backend_health(
+                backend,
+                model,
+                harness_agent::tools::roles::BackendHealth::Ready,
+            )
+        };
+        let none = ManagerSpec::default();
+        assert_eq!(choose_user_agent(&none, &[], eval), UserAgent::default());
+
+        let fallback = choose_user_agent(&none, std::slice::from_ref(&cand), eval);
+        assert_eq!(fallback.origin, AgentOrigin::Default);
+        assert_eq!(fallback.model.as_deref(), Some("sonnet"));
+        assert_eq!(fallback.reasoning.as_deref(), Some("low"));
+
+        let own = ManagerSpec {
+            model: Some("opus".into()),
+            ..ManagerSpec::default()
+        };
+        let chosen = choose_user_agent(&own, &[cand], eval);
+        assert_eq!(chosen.origin, AgentOrigin::Own);
+        assert_eq!(chosen.model.as_deref(), Some("opus"));
+        // The default's effort never leaks into an override.
+        assert_eq!(chosen.reasoning, None);
     }
 
     #[test]

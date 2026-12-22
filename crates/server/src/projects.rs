@@ -546,6 +546,19 @@ impl ProjectRegistry {
         Ok((project, previous))
     }
 
+    /// Changes only the manager's model and reasoning. Human-initiated only.
+    pub fn set_manager_model(
+        &self,
+        id: &str,
+        model: Option<String>,
+        reasoning: Option<String>,
+    ) -> Result<Project, ProjectError> {
+        self.modify(id, |p| {
+            p.manager.model = model;
+            p.manager.reasoning = reasoning;
+        })
+    }
+
     pub fn set_manager_session(&self, id: &str, session_id: &str) -> Result<(), ProjectError> {
         self.modify(id, |p| p.manager_session_id = Some(session_id.to_string()))
             .map(drop)
@@ -700,6 +713,31 @@ mod tests {
             worker_id: "w-1".into(),
             subdir: "projA".into(),
             ..ProjectSpec::default()
+        }
+    }
+
+    #[test]
+    fn set_manager_model_persists_and_changes_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        let reg = ProjectRegistry::open(Some(path.clone())).unwrap();
+        let mut confined = ProjectSpec::confined("u1", "U", "w-1", "users/1", "claude");
+        confined.permission.mode = PermissionMode::AutoAll;
+        reg.create(confined, "me").unwrap();
+        reg.set_net_policy("u1", NetPolicy::On).unwrap();
+        reg.set_manager_session("u1", "sess").unwrap();
+        let before = reg.get("u1").unwrap();
+
+        for (model, reasoning) in [(Some("opus"), Some("high")), (None, None)] {
+            let model = model.map(String::from);
+            let reasoning = reasoning.map(String::from);
+            reg.set_manager_model("u1", model.clone(), reasoning.clone())
+                .unwrap();
+            let mut expected = before.clone();
+            expected.manager.model = model;
+            expected.manager.reasoning = reasoning;
+            let reloaded = ProjectRegistry::open(Some(path.clone())).unwrap();
+            assert_eq!(reloaded.get("u1").unwrap(), expected);
         }
     }
 

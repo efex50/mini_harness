@@ -16,17 +16,59 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
+use harness_core::fleet::redact::redact_secrets;
 
 use super::{
-    CONFIGURABLE_ROLE_CANDIDATES, HarnessSettings, MAIN_ROLE, TEMP_FILE_COUNTER, default_role_model,
+    CONFIGURABLE_ROLE_CANDIDATES, HarnessSettings, MAIN_ROLE, TEMP_FILE_COUNTER, USER_ROLE,
+    default_role_model,
 };
-use crate::backends::role_id;
+use crate::backends::{preset_id, role_id};
 use crate::config::BackendPreset;
+use crate::tools::roles::{RoleCandidate, parse_role_candidate};
 
 /// Returns `true` when `role` is a configurable key in `role_candidates.json`
-/// (`main`, `coder`, `designer`, `fast`, `advisor`, `research`).
+/// (`main`, `coder`, `designer`, `fast`, `advisor`, `research`, `user`).
 pub fn is_configurable_role_candidate(role: &str) -> bool {
     CONFIGURABLE_ROLE_CANDIDATES.contains(&role)
+}
+
+/// Parses a candidate of `role`: the one validator of every write path. The `user` role
+/// (personal workspaces) takes only the `claude` backend, without an account pin.
+pub fn parse_role_candidate_for(role: &str, raw: &str) -> Result<RoleCandidate> {
+    let cand = parse_role_candidate(raw)?;
+    if role == USER_ROLE {
+        let claude = preset_id(BackendPreset::Claude);
+        if cand.backend != claude {
+            bail!(
+                "role `{USER_ROLE}` accepts only the `{claude}` backend (personal workspaces need its disabled native tools)"
+            );
+        }
+        if cand.account.is_some() {
+            bail!("role `{USER_ROLE}` does not accept an account pin");
+        }
+    }
+    Ok(cand)
+}
+
+/// Valid configured `user` entries. There is no built-in pool, and hand-edited entries the
+/// validator refuses are skipped with a redacted warning.
+pub fn user_role_candidates(loaded: &LoadedRoleCandidates) -> Vec<RoleCandidate> {
+    loaded
+        .for_role(USER_ROLE)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|raw| match parse_role_candidate_for(USER_ROLE, raw) {
+            Ok(cand) => Some(cand),
+            Err(err) => {
+                eprintln!(
+                    "[roles] ignoring invalid `{USER_ROLE}` candidate `{}`: {}",
+                    redact_secrets(raw),
+                    redact_secrets(&format!("{err:#}"))
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 /// Returns the default `role_candidates.json` entry (`<backend>/<model>[-<level>]`) for the
@@ -92,7 +134,7 @@ pub fn ensure_main_role_candidate_persisted(
                 }
                 let valid: Vec<String> = entries
                     .iter()
-                    .filter_map(|e| crate::tools::roles::parse_role_candidate(e).ok())
+                    .filter_map(|e| parse_role_candidate_for(&key, e).ok())
                     .map(|c| c.to_string())
                     .collect();
                 if !valid.is_empty() {
@@ -424,7 +466,7 @@ pub fn apply_role_candidates_file_command(
     settings: &HarnessSettings,
     args: &str,
 ) -> Result<(String, bool)> {
-    const USAGE: &str = "Usage: role <main|coder|designer|fast|advisor|research> <list|add <entry> [--at N]|remove <N|entry>|move <from> <to>|clear> | role migrate [--force]";
+    const USAGE: &str = "Usage: role <main|coder|designer|fast|advisor|research|user> <list|add <entry> [--at N]|remove <N|entry>|move <from> <to>|clear> | role migrate [--force]";
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.is_empty() {
         bail!(USAGE);
@@ -468,6 +510,9 @@ pub fn apply_role_candidates_file_command(
             for (idx, c) in cands.iter().enumerate() {
                 lines.push(format!("  {}. {c}", idx + 1));
             }
+            if cands.is_empty() && role == USER_ROLE {
+                lines.push("  not set, worker default".to_string());
+            }
             if loaded.should_suggest_migration(settings) {
                 lines.push(format!(
                     "  hint: run `mini_harness role migrate` to move role_candidates to {}",
@@ -483,9 +528,14 @@ pub fn apply_role_candidates_file_command(
             let mut map = load_role_candidates_file_map(path)?;
             map.remove(&role);
             save_role_candidates_to(path, &map)?;
+            let fallback = if role == USER_ROLE {
+                "not set, worker default"
+            } else {
+                "using defaults"
+            };
             Ok((
                 format!(
-                    "{role} candidate list cleared in {} (using defaults)",
+                    "{role} candidate list cleared in {} ({fallback})",
                     path.display()
                 ),
                 true,
@@ -495,7 +545,7 @@ pub fn apply_role_candidates_file_command(
             if parts.len() != 3 && !(parts.len() == 5 && parts[3] == "--at") {
                 bail!("Usage: role {role} add <backend[/model[-level]]> [--at N]");
             }
-            let parsed = crate::tools::roles::parse_role_candidate(parts[2])?;
+            let parsed = parse_role_candidate_for(&role, parts[2])?;
             let canonical = parsed.to_string();
             let mut map = load_role_candidates_file_map(path)?;
             let list = map.entry(role.clone()).or_default();
@@ -606,7 +656,7 @@ pub fn migrate_role_candidates_to_file(
             bail!("settings.json contains unsupported role `{role}` in `role_candidates`");
         }
         for entry in entries {
-            crate::tools::roles::parse_role_candidate(entry)?;
+            parse_role_candidate_for(&role_key, entry)?;
         }
     }
     save_role_candidates_to(target_path, &settings.role_candidates)?;
@@ -663,6 +713,80 @@ fn normalize_map(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_role_validator_guards_every_write_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("role_candidates.json");
+        let settings = HarnessSettings::default();
+        for bad in ["agy/sonnet", "codex/sol-high", "claude@work/opus"] {
+            let add = format!("user add {bad}");
+            assert!(apply_role_candidates_file_command(&path, &settings, &add).is_err());
+            let mut s = HarnessSettings::default();
+            assert!(crate::settings::apply_role_command(&mut s, &add).is_err());
+            assert!(s.role_candidates.get(USER_ROLE).is_none_or(Vec::is_empty));
+            let mut legacy = HarnessSettings::default();
+            legacy
+                .role_candidates
+                .insert(USER_ROLE.into(), vec![bad.to_string()]);
+            assert!(migrate_role_candidates_to_file(&legacy, &path, false).is_err());
+        }
+        assert!(
+            crate::settings::apply_role_command(&mut settings.clone(), "user claude opus").is_err()
+        );
+        assert!(!path.exists());
+        apply_role_candidates_file_command(&path, &settings, "user add claude/opus-high").unwrap();
+        assert_eq!(
+            load_role_candidates_file_map(&path).unwrap()[USER_ROLE],
+            ["claude/opus-high"]
+        );
+    }
+
+    #[test]
+    fn user_role_has_no_default_pool_and_ignores_hand_edited_entries() {
+        let settings = HarnessSettings::default();
+        let resolve = |loaded: &LoadedRoleCandidates| {
+            crate::tools::roles::role_candidates_for_with_source(USER_ROLE, &settings, loaded)
+                .unwrap()
+        };
+        let mut loaded = LoadedRoleCandidates::default();
+        assert!(resolve(&loaded).is_empty());
+        let report =
+            crate::tools::roles::format_role_candidates_report(&settings, &loaded, |_, _, _| {
+                crate::tools::roles::BackendHealth::Ready
+            });
+        assert!(report.contains("not set, worker default"), "{report}");
+
+        loaded.map.insert(
+            USER_ROLE.into(),
+            vec![
+                "agy/sonnet".into(),
+                "garbage".into(),
+                "claude@work/opus".into(),
+                "claude/sonnet".into(),
+            ],
+        );
+        let cands = resolve(&loaded);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].to_string(), "claude/sonnet");
+    }
+
+    #[test]
+    fn user_is_not_a_subagent_role() {
+        assert!(!crate::settings::SUBAGENT_ROLES.contains(&USER_ROLE));
+        assert!(crate::tools::roles::SubagentRole::parse(USER_ROLE).is_err());
+        let err = crate::tools::roles::resolve_role_with(
+            Some(USER_ROLE),
+            None,
+            None,
+            None,
+            false,
+            &HarnessSettings::default(),
+            |_| crate::tools::roles::BackendHealth::Ready,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown subagent role"), "{err}");
+    }
 
     #[test]
     fn precedence_main_agent_json_over_settings_over_default() {

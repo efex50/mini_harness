@@ -47,6 +47,7 @@ use crate::telegram::settings_cmd;
 use crate::telegram::targets::ChatTarget;
 use crate::telegram::types::{BotCommand, CallbackQuery, InlineKeyboardMarkup, Message, Update};
 use crate::telegram::update_cmd;
+use crate::telegram::user_agent_cmd;
 use crate::telegram::user_workspace;
 use crate::telegram::yolo_cmd;
 
@@ -118,6 +119,9 @@ pub enum ParsedCommand {
     UserToken {
         args: String,
     },
+    UserAgent {
+        args: String,
+    },
     Run {
         worker_id: String,
         task: String,
@@ -171,6 +175,7 @@ impl TelegramCommand for ParsedCommand {
             ParsedCommand::RevokeUser { .. } => CommandKind::RevokeUser,
             ParsedCommand::Users => CommandKind::Users,
             ParsedCommand::UserToken { .. } => CommandKind::UserToken,
+            ParsedCommand::UserAgent { .. } => CommandKind::UserAgent,
             ParsedCommand::Run { .. } => CommandKind::Run,
             ParsedCommand::Exec { .. } => CommandKind::Exec,
             ParsedCommand::Ask { .. } => CommandKind::Ask,
@@ -466,6 +471,9 @@ pub fn parse_message_command(
             Some(CommandKind::UserToken) => ParsedCommand::UserToken {
                 args: rest.to_string(),
             },
+            Some(CommandKind::UserAgent) => ParsedCommand::UserAgent {
+                args: rest.to_string(),
+            },
             Some(CommandKind::Run) => {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let worker_id = parts.next().unwrap_or("").trim().to_string();
@@ -617,6 +625,10 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
         }
         ParsedCommand::UserToken { args } => {
             boxed(|| acl_cmd::handle_user_token(hub, &principal, msg.message_id, &args)).await;
+        }
+        ParsedCommand::UserAgent { args } => {
+            boxed(|| user_agent_cmd::handle_user_agent(hub, &principal, msg.message_id, &args))
+                .await;
         }
         ParsedCommand::Status => {
             let overview = hub.core.overview();
@@ -1033,7 +1045,9 @@ pub(crate) async fn run_turn(
 ) {
     // Before the chat target, which never applies to a personal principal.
     if user_workspace::is_personal(&principal) {
-        match user_workspace::ensure_user_project(&hub, &principal).await {
+        match user_workspace::ensure_user_project(&hub, principal.user_id, principal.audit_actor())
+            .await
+        {
             Ok(project) => {
                 project_route::route(&hub, principal, msgs, prompt, project.id).await;
             }
@@ -1985,7 +1999,13 @@ async fn try_steer_project_route(
             let msg_clone = msg.clone();
             let prompt_owned = trimmed.to_string();
             tokio::spawn(async move {
-                match user_workspace::ensure_user_project(&hub_clone, &principal_clone).await {
+                match user_workspace::ensure_user_project(
+                    &hub_clone,
+                    principal_clone.user_id,
+                    principal_clone.audit_actor(),
+                )
+                .await
+                {
                     Ok(project) => {
                         project_route::route(
                             &hub_clone,
@@ -4017,6 +4037,7 @@ mod tests {
             "/channel-token",
             "/allow-user 5",
             "/user_token",
+            "/user_agent",
         ] {
             assert_eq!(level(admin), AdminLevel::Admin, "{admin}");
         }

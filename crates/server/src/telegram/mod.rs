@@ -35,6 +35,7 @@ pub mod targets;
 mod tests;
 pub mod types;
 mod update_cmd;
+mod user_agent_cmd;
 pub(crate) mod user_workspace;
 pub mod yolo_cmd;
 

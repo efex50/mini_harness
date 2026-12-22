@@ -521,6 +521,8 @@ impl LoadedRoleCandidates {
     pub fn should_suggest_migration(&self, settings: &HarnessSettings) -> bool;
 }
 pub fn is_configurable_role_candidate(role: &str) -> bool;
+pub fn parse_role_candidate_for(role: &str, raw: &str) -> Result<RoleCandidate>; // shared write-path validator
+pub fn user_role_candidates(loaded: &LoadedRoleCandidates) -> Vec<RoleCandidate>;
 pub fn default_main_candidate_for_backend(backend: BackendPreset) -> Option<String>;
 pub fn default_main_candidates_for_backend(backend: BackendPreset, settings: &HarnessSettings) -> Vec<String>;
 pub fn ensure_main_role_candidate_persisted(path: &Path, settings: &HarnessSettings, fallback_backend: BackendPreset) -> Result<bool>;
@@ -536,6 +538,8 @@ pub fn apply_role_candidates_file_command(path: &Path, settings: &HarnessSetting
 pub fn migrate_role_candidates_to_file(settings: &HarnessSettings, target_path: &Path, force: bool) -> Result<String>;
 ```
 Precedence: Main Agent JSON → `settings.role_candidates` → defaults; a malformed/symlinked file yields a visible `warning` and fails open.
+
+`user` (`USER_ROLE`) is the model default of Telegram personal workspaces, not a subagent role. It takes only `claude` candidates without an account pin, has no built-in pool (unset = worker default) and no per-backend `subagent_roles` form; invalid hand-edited entries are skipped with a warning.
 
 ### settings::schema
 Private module `schema`, glob re-exported (`pub use schema::*`); single source of truth for per-key metadata, surface allowlists and validation. Option lists come from `backends::selection::{settings_ids, settings_levels}`.

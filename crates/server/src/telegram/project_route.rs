@@ -697,12 +697,25 @@ pub(crate) async fn route(
                 .and_then(|m| m.configured_manager_timeout_secs())
         })
         .unwrap_or(TURN_TIMEOUT_SECS);
+    // A personal turn without its own override takes the `user` role default.
+    let (model, reasoning) = if personal {
+        let agent = user_workspace::user_agents(hub, vec![project.manager.clone()])
+            .await
+            .pop()
+            .unwrap_or_default();
+        (agent.model, agent.reasoning)
+    } else {
+        (
+            project.manager.model.clone(),
+            project.manager.reasoning.clone(),
+        )
+    };
     let request = PromptRequest {
         selector: project.worker_id.clone(),
         prompt: wrapped_prompt,
         backend: project.manager.backend.clone(),
-        model: project.manager.model.clone(),
-        reasoning: project.manager.reasoning.clone(),
+        model,
+        reasoning,
         timeout_secs,
         queue_secs: 60,
         show_thoughts: false,

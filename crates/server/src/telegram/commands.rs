@@ -189,6 +189,12 @@ define_commands! {
         menu: true,
         description: "Kullanici davet tokeni uret/listele/iptal (Admin DM)",
     },
+    UserAgent => {
+        name: "user_agent",
+        aliases: ["user-agent"],
+        menu: true,
+        description: "Kisisel kullanicinin modelini listele/ayarla (Admin DM)",
+    },
     Workers => {
         name: "workers",
         menu: false,
@@ -306,7 +312,7 @@ mod tests {
     #[test]
     fn menu_commands_pass_bot_command_validation() {
         let menu = menu_commands();
-        assert_eq!(menu.len(), 23);
+        assert_eq!(menu.len(), 24);
         BotCommand::validate_list(&menu).unwrap();
 
         let names: Vec<&str> = menu.iter().map(|c| c.command.as_str()).collect();
@@ -336,6 +342,7 @@ mod tests {
                 "revoke_user",
                 "users",
                 "user_token",
+                "user_agent",
             ]
         );
     }
@@ -385,6 +392,8 @@ mod tests {
         assert_eq!(lookup_command("tokens"), Some(CommandKind::Token));
         assert_eq!(lookup_command("user_token"), Some(CommandKind::UserToken));
         assert_eq!(lookup_command("user-token"), Some(CommandKind::UserToken));
+        assert_eq!(lookup_command("user_agent"), Some(CommandKind::UserAgent));
+        assert_eq!(lookup_command("user-agent"), Some(CommandKind::UserAgent));
         assert_eq!(lookup_command("activate"), Some(CommandKind::Activate));
         assert_eq!(lookup_command("run"), Some(CommandKind::Run));
         assert_eq!(lookup_command("exec"), Some(CommandKind::Exec));

@@ -229,6 +229,7 @@ impl ProjectRegistry {
     pub fn set_git_policy( &self, id: &str, policy: GitPolicy, ) -> Result<(Project, GitPolicy), ProjectError>;
     pub fn set_podman_limits( &self, id: &str, limits: &PodmanLimits, ) -> Result<Project, ProjectError>;
     pub fn set_allow_outside_workspace( &self, id: &str, allow: bool, ) -> Result<(Project, bool), ProjectError>;
+    pub fn set_manager_model( &self, id: &str, model: Option<String>, reasoning: Option<String>, ) -> Result<Project, ProjectError>;
     pub fn set_manager_session(&self, id: &str, session_id: &str) -> Result<(), ProjectError>;
     pub fn clear_manager_session(&self, id: &str) -> Result<(), ProjectError>;
     pub fn set_manager_timeout( &self, id: &str, timeout_secs: Option<u64>, ) -> Result<(Project, Option<u64>), ProjectError>;
@@ -247,6 +248,7 @@ impl ProjectRegistry {
 - `set_git_policy` — Human-initiated only; never call this with model arguments. Returns the previous value.
 - `set_podman_limits` — Human-initiated only; the limits are clamped to the server-side bounds.
 - `set_allow_outside_workspace` — Human-initiated only; never call this with model arguments. Returns the previous value.
+- `set_manager_model` — Human-initiated only; changes only `manager.model` and `manager.reasoning`.
 - `set_manager_timeout` — Sets or clears a project's Middle Manager timeout in seconds (`Some(0)` = unlimited, `None` = fall back to server default). Returns the updated project and previous value.
 - `enable_yolo` — Enables an in-memory-only YOLO override (`AutoAll` + `NetPolicy::On` + `PodmanPolicy::On` + `GitPolicy::On`) for `ttl_secs` (`60..=14400`), returning `expires_at`.
 - `yolo_expires_at` — Returns the active YOLO expiration timestamp if not yet expired (`> now`), pruning stale entries.

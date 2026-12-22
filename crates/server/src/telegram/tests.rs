@@ -5459,6 +5459,107 @@ mod personal {
     }
 
     #[tokio::test]
+    async fn user_agent_sets_and_resets_the_model_of_one_personal_workspace() {
+        let fx = fixture(true).await;
+        fx.text(1, ADMIN, ADMIN, "/user_agent 7001 opus-high").await;
+        wait_for("the confirmation", || fx.sent("kişiye özel") == 1).await;
+        let project = fx.state.projects.get("u7001").unwrap();
+        assert!(project.confined);
+        assert_eq!(project.manager.backend.as_deref(), Some("claude"));
+        assert_eq!(project.manager.model.as_deref(), Some("opus"));
+        assert_eq!(project.manager.reasoning.as_deref(), Some("high"));
+        assert!(fx.state.projects.get("u7002").is_none());
+
+        fx.text(2, VIEWER, VIEWER, "own-model").await;
+        wait_for("the turn", || fx.seen.runs.lock().unwrap().len() == 1).await;
+        let run = fx.seen.runs.lock().unwrap()[0].clone();
+        assert_eq!(run.model.as_deref(), Some("opus"));
+        assert_eq!(run.reasoning.as_deref(), Some("high"));
+
+        fx.state
+            .projects
+            .set_manager_session("u7001", "sess-1")
+            .unwrap();
+        let before = fx.state.projects.get("u7001").unwrap();
+        fx.text(3, ADMIN, ADMIN, "/user_agent u7001 reset").await;
+        wait_for("the reset", || fx.sent("ayarlanmamış") == 1).await;
+        let mut expected = before;
+        expected.manager.model = None;
+        expected.manager.reasoning = None;
+        assert_eq!(fx.state.projects.get("u7001").unwrap(), expected);
+
+        // Another project keeps its own setting.
+        shared_project(&fx, "shared", "shared");
+        fx.state
+            .projects
+            .set_manager_model("shared", Some("shared-model".into()), None)
+            .unwrap();
+        fx.hub
+            .targets
+            .set(
+                ADMIN,
+                None,
+                ChatTarget::Project {
+                    project_id: "shared".into(),
+                },
+                ADMIN,
+            )
+            .unwrap();
+        fx.text(4, ADMIN, ADMIN, "shared-turn").await;
+        wait_for("the shared turn", || {
+            fx.seen.runs.lock().unwrap().len() == 2
+        })
+        .await;
+        assert_eq!(
+            fx.seen.runs.lock().unwrap()[1].model.as_deref(),
+            Some("shared-model")
+        );
+
+        let audit = fx.state.audit.recent(&AuditQuery {
+            action_prefix: Some("tg.user_agent".into()),
+            limit: 10,
+            ..Default::default()
+        });
+        let actions: Vec<&str> = audit.iter().map(|r| r.action.as_str()).collect();
+        assert!(actions.contains(&"tg.user_agent.set"), "{actions:?}");
+        assert!(actions.contains(&"tg.user_agent.reset"), "{actions:?}");
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn user_agent_refuses_unauthorized_callers_and_bad_targets() {
+        let fx = fixture(true).await;
+        fx.text(1, GROUP, ADMIN, "/user_agent 7001 opus").await;
+        fx.text(2, VIEWER, VIEWER, "/user_agent 7001 opus").await;
+        fx.text(3, OPERATOR, OPERATOR, "/user_agent").await;
+        assert_eq!(fx.sent(""), 0);
+        let denied = fx.state.audit.recent(&AuditQuery {
+            action_prefix: Some("tg.denied".into()),
+            limit: 100,
+            ..Default::default()
+        });
+        assert!(denied.len() >= 3, "{denied:?}");
+
+        fx.text(4, ADMIN, ADMIN, "/user_agent 1111 opus").await;
+        fx.text(5, ADMIN, ADMIN, "/user_agent 4242 opus").await;
+        wait_for("the refusals", || fx.sent("kişisel kullanıcı değil") == 2).await;
+        fx.text(6, ADMIN, ADMIN, "/user_agent 7001 agy/sonnet")
+            .await;
+        wait_for("the backend refusal", || fx.sent("claude") >= 1).await;
+        assert!(fx.state.projects.list().is_empty());
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn user_agent_changes_nothing_without_a_worker() {
+        let fx = fixture(false).await;
+        fx.text(1, ADMIN, ADMIN, "/user_agent 7001 opus").await;
+        wait_for("the error", || fx.sent("çevrimiçi worker yok") == 1).await;
+        assert!(fx.state.projects.get("u7001").is_none());
+        fx.done().await;
+    }
+
+    #[tokio::test]
     async fn personal_failure_never_falls_back_to_main_or_changes_targets() {
         let fx = fixture(false).await;
         let target = ChatTarget::Project {

@@ -20,7 +20,7 @@ use crate::backends::{account_family, all_backends, auto_backends, preset_id, ro
 use crate::config::{BackendPreset, parse_backend_name, resolve_backend_command};
 use crate::settings::{
     CONFIGURABLE_ROLE_CANDIDATES, HarnessSettings, LoadedRoleCandidates, MAIN_ROLE, ROLE_BACKENDS,
-    SUBAGENT_ROLES, default_role_model, load_effective_role_candidates,
+    SUBAGENT_ROLES, USER_ROLE, default_role_model, load_effective_role_candidates,
 };
 use crate::tools::browser::BROWSER_TOOL;
 use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
@@ -900,6 +900,9 @@ pub fn role_candidates_for_with_source(
     settings: &HarnessSettings,
     loaded: &LoadedRoleCandidates,
 ) -> anyhow::Result<Vec<RoleCandidate>> {
+    if role_name == USER_ROLE {
+        return Ok(crate::settings::user_role_candidates(loaded));
+    }
     if let Some(raw_list) = loaded.for_role(role_name) {
         let mut out = Vec::with_capacity(raw_list.len());
         for raw in raw_list {
@@ -1006,6 +1009,9 @@ where
             Ok(candidates) => {
                 let ranked = rank_role_candidates(&candidates, &candidate_eval);
                 out.push_str(&format!("  {role} ({role_tag}):\n"));
+                if ranked.is_empty() && *role == USER_ROLE {
+                    out.push_str("    not set, worker default\n");
+                }
                 for row in &ranked {
                     let tier_badge = format_candidate_tier_badge(row.tier, row.priority);
                     let score_str = if row.tier.is_usable() {

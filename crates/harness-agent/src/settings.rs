@@ -28,7 +28,8 @@ pub use role_candidates::{
     is_configurable_role_candidate, is_role_candidate_list_subcommand,
     load_effective_role_candidates, load_effective_role_candidates_with_override,
     load_role_candidates_file_map, load_role_candidates_from, migrate_role_candidates_to_file,
-    resolve_read_role_candidates_path, save_role_candidates_to,
+    parse_role_candidate_for, resolve_read_role_candidates_path, save_role_candidates_to,
+    user_role_candidates,
 };
 pub use schema::*;
 
@@ -286,9 +287,14 @@ pub struct RoleModel {
 pub const MAIN_ROLE: &str = "main";
 /// Subagent roles understood by the `subagent` tool.
 pub const SUBAGENT_ROLES: &[&str] = &["coder", "designer", "fast", "advisor", "research", "custom"];
-/// All roles configurable in `role_candidates.json` (Main Agent + subagent roles, excluding `custom`).
-pub const CONFIGURABLE_ROLE_CANDIDATES: &[&str] =
-    &["main", "coder", "designer", "fast", "advisor", "research"];
+/// Model choice of Telegram personal workspaces; not a subagent role. See
+/// [`parse_role_candidate_for`] for its restrictions.
+pub const USER_ROLE: &str = "user";
+/// All roles configurable in `role_candidates.json` (Main Agent, subagent roles excluding
+/// `custom`, and `user`).
+pub const CONFIGURABLE_ROLE_CANDIDATES: &[&str] = &[
+    "main", "coder", "designer", "fast", "advisor", "research", USER_ROLE,
+];
 /// Backends that role tables are keyed by.
 pub static ROLE_BACKENDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     primary_backends()
@@ -524,6 +530,9 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
             for (idx, c) in cands.iter().enumerate() {
                 lines.push(format!("  {}. {c}", idx + 1));
             }
+            if cands.is_empty() && role == USER_ROLE {
+                lines.push("  not set, worker default".to_string());
+            }
             return Ok(lines.join("\n"));
         }
         "clear" => {
@@ -531,13 +540,18 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
                 anyhow::bail!("Usage: /role {role} clear");
             }
             settings.role_candidates.remove(&role);
-            return Ok(format!("{role} candidate list cleared (using defaults)"));
+            let fallback = if role == USER_ROLE {
+                "not set, worker default"
+            } else {
+                "using defaults"
+            };
+            return Ok(format!("{role} candidate list cleared ({fallback})"));
         }
         "add" => {
             if parts.len() != 3 && !(parts.len() == 5 && parts[3] == "--at") {
                 anyhow::bail!("Usage: /role {role} add <backend[/model[-level]]> [--at N]");
             }
-            let parsed = crate::tools::roles::parse_role_candidate(parts[2])?;
+            let parsed = parse_role_candidate_for(&role, parts[2])?;
             let canonical = parsed.to_string();
             let list = settings.role_candidates.entry(role.clone()).or_default();
             if list.iter().any(|e| e.eq_ignore_ascii_case(&canonical)) {
@@ -608,6 +622,11 @@ pub fn apply_role_command(settings: &mut HarnessSettings, args: &str) -> Result<
             return Ok(format!("moved `{item}` in `{role}` from {from} to {to}"));
         }
         _ => {}
+    }
+    if role == USER_ROLE {
+        anyhow::bail!(
+            "role `{USER_ROLE}` only has a candidate list: /role {USER_ROLE} add claude/<model>[-<level>]"
+        );
     }
     if parts.len() < 3 || parts.len() > 4 {
         anyhow::bail!("{}", usage());

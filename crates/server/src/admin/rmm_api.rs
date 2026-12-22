@@ -563,7 +563,7 @@ fn update_role_candidates(
             if trimmed.is_empty() {
                 continue;
             }
-            if let Err(err) = harness_agent::tools::roles::parse_role_candidate(trimmed) {
+            if let Err(err) = harness_agent::settings::parse_role_candidate_for(&role, trimmed) {
                 return HttpResponse::error_json(
                     400,
                     &redact_secrets(&format!(
@@ -1168,6 +1168,24 @@ mod tests {
                 assert_eq!(bad_cand.status, 400);
                 let bad_txt = String::from_utf8_lossy(&bad_cand.body);
                 assert!(!bad_txt.contains("mht_0123456789abcdef"), "{bad_txt}");
+
+                // The `user` role takes only claude, without an account pin.
+                for bad in ["agy/sonnet", "claude@work/opus"] {
+                    let resp = dispatch(
+                        &app,
+                        &test_req(
+                            "PUT",
+                            "/api/roles",
+                            json!({ "candidates": { "user": [bad] } }),
+                        ),
+                        &admin,
+                        &admin_actor,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(resp.status, 400, "{bad}");
+                }
+                assert!(!rc_file.exists());
 
                 // Valid PUT writes role_candidates.json (including Main Agent `"main"`) and emits audit event.
                 let ok_put = dispatch(
