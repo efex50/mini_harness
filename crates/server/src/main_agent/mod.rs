@@ -2114,8 +2114,9 @@ mod tests {
             ),
             (
                 "telegram",
-                &["status", "get_commands", "list", "notify"][..],
+                &["status", "get_commands", "list", "notify", "send_document"][..],
             ),
+            ("tg_send", &["send"][..]),
         ] {
             for action in actions {
                 assert!(allows(safe, tool, action), "{tool} {action}");
@@ -2144,8 +2145,15 @@ mod tests {
         for (tool, actions) in [
             (
                 "telegram",
-                &["create", "notify", "set_commands", "force_sync_commands"][..],
+                &[
+                    "create",
+                    "notify",
+                    "send_document",
+                    "set_commands",
+                    "force_sync_commands",
+                ][..],
             ),
+            ("tg_send", &["send"][..]),
             ("handoff", &["start", "reply", "create"][..]),
             ("project", &["create", "pause", "archive"][..]),
             ("schedule", &["create", "cancel", "list"][..]),

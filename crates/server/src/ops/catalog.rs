@@ -5,12 +5,12 @@ use super::policy::{
     admin_tokens_approval, always_admin_approval, always_auto_safe, fleet_approval,
     handoff_auto_safe, is_fleet_read_only, is_inbox_read_only, is_list_action,
     is_telegram_read_only, never_auto_safe, never_read_only, no_approval, project_approval,
-    project_auto_safe, schedule_auto_safe, telegram_approval, telegram_auto_safe,
+    project_auto_safe, schedule_auto_safe, telegram_approval, telegram_auto_safe, tg_send_approval,
 };
 use super::registry::ServerOpDescriptor;
 use crate::admin::tools::{
     admin_ask_human_schema, admin_connections_schema, admin_tokens_schema, fleet_schema,
-    main_telegram_tool_schema, telegram_tool_schema,
+    main_telegram_tool_schema, telegram_tool_schema, tg_send_tool_schema,
 };
 use crate::main_agent::tools::{
     bug_report_schema, diagnostics_schema, handoff_schema, knowledge_schema,
@@ -313,6 +313,32 @@ server_ops! {
         is_main_orchestration: true,
         read_only: never_read_only,
         approval: no_approval,
+        auto_safe: always_auto_safe,
+    },
+    {
+        id: "server.tg_send",
+        name: "tg_send",
+        surfaces: &[
+            SurfaceExposure {
+                surface: ServerSurface::Main,
+                condition: OfferCondition::Always,
+                schema: tg_send_tool_schema,
+            },
+            SurfaceExposure {
+                surface: ServerSurface::AdminMcp,
+                condition: OfferCondition::Always,
+                schema: tg_send_tool_schema,
+            },
+            SurfaceExposure {
+                surface: ServerSurface::TelegramAdmin,
+                condition: OfferCondition::Always,
+                schema: tg_send_tool_schema,
+            },
+        ],
+        admin_base: false,
+        is_main_orchestration: true,
+        read_only: never_read_only,
+        approval: tg_send_approval,
         auto_safe: always_auto_safe,
     },
     {

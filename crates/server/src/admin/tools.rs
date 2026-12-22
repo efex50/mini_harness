@@ -1,7 +1,14 @@
+use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::bail;
 use serde_json::{Value, json};
+
+pub use super::tg_send::{TG_SEND_TOOL_NAME, tg_send_tool_schema};
+pub(crate) use super::tg_send::{
+    exec_tg_send, load_local_document_bytes, load_worker_document_bytes, telegram_audit_detail,
+    tg_send_audit_detail, validate_telegram_send_document_args, validate_tg_send_args,
+};
 
 pub const ADMIN_BRIDGE_SECRET_ENV: &str = "MINI_HARNESS_ADMIN_BRIDGE_SECRET";
 /// `main` selects the Main Agent schemas; an env var so the `admin-mcp` flags stay unchanged.
@@ -75,6 +82,7 @@ pub(crate) const TELEGRAM_ACTION_LIST: &str = "list";
 pub(crate) const TELEGRAM_ACTION_SET_COMMANDS: &str = "set_commands";
 pub(crate) const TELEGRAM_ACTION_FORCE_SYNC_COMMANDS: &str = "force_sync_commands";
 pub(crate) const TELEGRAM_ACTION_NOTIFY: &str = "notify";
+pub(crate) const TELEGRAM_ACTION_SEND_DOCUMENT: &str = "send_document";
 
 pub(crate) const TELEGRAM_READ_ACTIONS: &[&str] = &[
     TELEGRAM_ACTION_STATUS,
@@ -88,6 +96,7 @@ pub(crate) const TELEGRAM_ACTIONS: &[&str] = &[
     TELEGRAM_ACTION_SET_COMMANDS,
     TELEGRAM_ACTION_FORCE_SYNC_COMMANDS,
     TELEGRAM_ACTION_NOTIFY,
+    TELEGRAM_ACTION_SEND_DOCUMENT,
 ];
 
 fn format_joined_list(items: &[&str], quote: char, conjunction: &str) -> String {
@@ -351,7 +360,7 @@ fn build_telegram_tool_schema(surface: crate::ops::ServerSurface) -> Value {
     };
 
     let description = format!(
-        "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message to a configured chat. `{TELEGRAM_ACTION_LIST}` is an alias for `{TELEGRAM_ACTION_STATUS}`. `{TELEGRAM_ACTION_FORCE_SYNC_COMMANDS}` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. {approval_sentence}"
+        "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message or document to a configured chat. `{TELEGRAM_ACTION_LIST}` is an alias for `{TELEGRAM_ACTION_STATUS}`. `{TELEGRAM_ACTION_FORCE_SYNC_COMMANDS}` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. {approval_sentence}"
     );
 
     json!({
@@ -365,7 +374,7 @@ fn build_telegram_tool_schema(surface: crate::ops::ServerSurface) -> Value {
                     "type": "string",
                     "enum": TELEGRAM_ACTIONS,
                     "description": format!(
-                        "Telegram action: '{TELEGRAM_ACTION_STATUS}' (default; '{TELEGRAM_ACTION_LIST}' is an alias), '{TELEGRAM_ACTION_GET_COMMANDS}', '{TELEGRAM_ACTION_SET_COMMANDS}', '{TELEGRAM_ACTION_FORCE_SYNC_COMMANDS}', or '{TELEGRAM_ACTION_NOTIFY}'."
+                        "Telegram action: '{TELEGRAM_ACTION_STATUS}' (default; '{TELEGRAM_ACTION_LIST}' is an alias), '{TELEGRAM_ACTION_GET_COMMANDS}', '{TELEGRAM_ACTION_SET_COMMANDS}', '{TELEGRAM_ACTION_FORCE_SYNC_COMMANDS}', '{TELEGRAM_ACTION_NOTIFY}', or '{TELEGRAM_ACTION_SEND_DOCUMENT}'."
                     )
                 },
                 "commands": {
@@ -384,11 +393,27 @@ fn build_telegram_tool_schema(surface: crate::ops::ServerSurface) -> Value {
                 },
                 "chat_id": {
                     "type": "integer",
-                    "description": format!("Configured chat for '{TELEGRAM_ACTION_NOTIFY}'; defaults to the approval Admin chats.")
+                    "description": format!("Configured chat for '{TELEGRAM_ACTION_NOTIFY}' and '{TELEGRAM_ACTION_SEND_DOCUMENT}'; defaults to the approval Admin chats.")
                 },
                 "text": {
                     "type": "string",
                     "description": format!("Message for '{TELEGRAM_ACTION_NOTIFY}'.")
+                },
+                "path": {
+                    "type": "string",
+                    "description": format!("File path to send for '{TELEGRAM_ACTION_SEND_DOCUMENT}' (local server path, or worker path when `worker_id` is set).")
+                },
+                "worker_id": {
+                    "type": "string",
+                    "description": format!("Optional connected fleet worker ID to read `path` from via worker file read for '{TELEGRAM_ACTION_SEND_DOCUMENT}'.")
+                },
+                "caption": {
+                    "type": "string",
+                    "description": format!("Optional document caption for '{TELEGRAM_ACTION_SEND_DOCUMENT}' (max 1024 chars, secrets redacted).")
+                },
+                "filename": {
+                    "type": "string",
+                    "description": format!("Optional display filename override for '{TELEGRAM_ACTION_SEND_DOCUMENT}' (defaults to basename of `path`).")
                 }
             },
             "additionalProperties": false
@@ -470,6 +495,56 @@ pub(crate) async fn exec_telegram_tool(
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             json!({ "sent_to": sent_to }).to_string()
+        }
+        TELEGRAM_ACTION_SEND_DOCUMENT => {
+            validate_telegram_send_document_args(arguments)?;
+            let path = arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("`path` is required"))?;
+            let worker_id = arguments
+                .get("worker_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let chat_id = match arguments.get("chat_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| anyhow::anyhow!("`chat_id` must be an integer"))?,
+                ),
+            };
+            let caption = arguments.get("caption").and_then(Value::as_str);
+            let raw_filename = arguments
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("document");
+            let safe_filename = crate::telegram::client::sanitize_filename(raw_filename);
+            let bytes = match worker_id {
+                Some(wid) => load_worker_document_bytes(core, wid, path).await?,
+                None => load_local_document_bytes(core, path).await?,
+            };
+            let sent_to = hub
+                .notify_document(chat_id, &safe_filename, &bytes, caption, false)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            json!({
+                "ok": true,
+                "action": TELEGRAM_ACTION_SEND_DOCUMENT,
+                "filename": safe_filename,
+                "bytes": bytes.len(),
+                "sent_to": sent_to,
+                "worker_id": worker_id,
+            })
+            .to_string()
         }
         other => bail!("unknown telegram action `{other}`"),
     })
@@ -731,7 +806,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["admin_tokens", "admin_connections", "fleet", "inbox"]
+            vec![
+                "admin_tokens",
+                "admin_connections",
+                "fleet",
+                "inbox",
+                "tg_send"
+            ]
         );
         for forbidden in ["shell", "edit", "read", "ls", "search", "subagent"] {
             assert!(

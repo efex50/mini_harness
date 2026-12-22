@@ -113,6 +113,14 @@ pub(super) fn validate_admin_tool_args(name: &str, args: &Value) -> Result<()> {
                 _ => {}
             }
         }
+        "tg_send" => crate::admin::tools::validate_tg_send_args(args)?,
+        "telegram" => {
+            if let Ok(action) = normalized_action(args)
+                && action == crate::admin::tools::TELEGRAM_ACTION_SEND_DOCUMENT
+            {
+                crate::admin::tools::validate_telegram_send_document_args(args)?;
+            }
+        }
         _ => {}
     }
     Ok(())

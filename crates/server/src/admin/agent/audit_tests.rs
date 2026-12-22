@@ -947,7 +947,28 @@ fn validate_admin_tool_args_matrix() {
     // Tools not covered by the validator are left to their own guards.
     validate_ok("telegram", json!({}));
     validate_ok("telegram", json!({ "action": 5 }));
+    assert!(validate_err("telegram", json!({ "action": "send_document" })).contains("path"));
+    validate_ok(
+        "telegram",
+        json!({ "action": "send_document", "path": "/tmp/a.pdf" }),
+    );
     validate_ok("ask_human", json!({}));
+
+    // tg_send
+    assert!(validate_err("tg_send", json!({})).contains("message"));
+    assert!(validate_err("tg_send", json!({ "message": "-" })).contains("'-'"));
+    assert!(
+        validate_err(
+            "tg_send",
+            json!({ "to": "efe", "chat_id": 123, "message": "hi" })
+        )
+        .contains("mutually exclusive")
+    );
+    assert!(
+        validate_err("tg_send", json!({ "message": "hi", "token": "secret" }))
+            .contains("unknown field")
+    );
+    validate_ok("tg_send", json!({ "to": "efe", "message": "hi" }));
 }
 
 /// Main Agent fixture (same wiring as the existing Main-agent tests above).
@@ -2056,4 +2077,123 @@ async fn unknown_admin_tool_name_is_sanitized_in_output_and_event() {
         }
     }
     assert!(saw_tool_event);
+}
+
+#[tokio::test]
+async fn tg_send_malformed_never_creates_approval_and_audit_redacts_secrets() {
+    use crate::main_agent::MainApprovalMode;
+
+    // 1. Malformed tg_send & telegram.send_document never create an approval on Admin or Main.
+    let (state, admin_agent) = agent(false);
+    set_principal(&admin_agent, AdminLevel::Admin);
+    let (replay, mut rx) = admin_agent.subscribe(None);
+    for (tool, args) in [
+        ("tg_send", json!({})),
+        ("tg_send", json!({ "message": "-" })),
+        (
+            "tg_send",
+            json!({ "to": "efe", "chat_id": 1, "message": "hi" }),
+        ),
+        (
+            "tg_send",
+            json!({ "message": "hi", "config": "/etc/passwd" }),
+        ),
+        ("telegram", json!({ "action": "send_document" })),
+    ] {
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            admin_agent.handle_admin_tool_call_for_test(&json!({
+                "name": tool,
+                "arguments": args
+            })),
+        )
+        .await
+        .expect("malformed call must return immediately without approval wait")
+        .unwrap();
+        assert_eq!(out["isError"], true, "{tool} {args}: {out}");
+    }
+    assert!(admin_agent.pending_approvals.lock().unwrap().is_empty());
+    assert!(records(&state, "admin_agent.approval").is_empty());
+    assert_no_approval_request_event(&replay, &mut rx);
+
+    // 2. Valid tg_send on Admin requires Admin approval and redacts secret message in approval view/audit.
+    let secret = "mht_deadbeefcafe0123456789abcdef";
+    let a2 = Arc::clone(&admin_agent);
+    let pending_call = tokio::spawn(async move {
+        a2.handle_admin_tool_call_for_test(&json!({
+            "name": "tg_send",
+            "arguments": { "to": "efe", "message": format!("secret {secret}") }
+        }))
+        .await
+        .unwrap()
+    });
+    let req_id = wait_pending(&admin_agent).await;
+    let pending_view = admin_agent.status().pending_approvals.remove(0);
+    assert_eq!(pending_view.required_level, AdminLevel::Admin);
+    assert!(
+        !serde_json::to_string(&pending_view)
+            .unwrap()
+            .contains(secret)
+    );
+    assert_eq!(
+        admin_agent.approve(&req_id, false, &principal(AdminLevel::Operator)),
+        ApproveOutcome::Forbidden {
+            required: AdminLevel::Admin
+        }
+    );
+    assert_eq!(
+        admin_agent.approve(&req_id, false, &principal(AdminLevel::Admin)),
+        ApproveOutcome::Resolved
+    );
+    let denied = pending_call.await.unwrap();
+    assert_eq!(denied["isError"], true);
+
+    // 3. Main Agent `tg_send` & `telegram.send_document` are autonomous in AutoSafe and audit without secrets/message/caption.
+    let (_dir, main_state, hub) = main_hub_fixture();
+    hub.set_approval_mode(MainApprovalMode::AutoSafe).unwrap();
+    set_principal(hub.agent(), AdminLevel::Admin);
+
+    let msg_text = format!("do not log this message {secret}");
+    let _ = hub
+        .call_tool(
+            "tg_send",
+            &json!({
+                "to": "efe",
+                "message": msg_text,
+                "files": ["/nonexistent/missing.pdf"]
+            }),
+            Some(principal(AdminLevel::Admin)),
+        )
+        .await;
+    let tg_send_recs = records(&main_state, "tg_send.tool");
+    assert_eq!(tg_send_recs.len(), 1);
+    let raw_tg_send_rec = serde_json::to_string(&tg_send_recs[0]).unwrap();
+    assert!(!raw_tg_send_rec.contains(secret), "{raw_tg_send_rec}");
+    assert!(
+        !raw_tg_send_rec.contains("do not log this message"),
+        "{raw_tg_send_rec}"
+    );
+    assert_eq!(tg_send_recs[0].detail["file_count"], 1);
+    assert_eq!(tg_send_recs[0].detail["has_message"], true);
+
+    let cap_text = format!("secret caption {secret}");
+    let _ = hub
+        .call_tool(
+            "telegram",
+            &json!({
+                "action": "send_document",
+                "path": "/tmp/nonexistent-doc.pdf",
+                "caption": cap_text
+            }),
+            Some(principal(AdminLevel::Admin)),
+        )
+        .await;
+    let tg_recs = records(&main_state, "telegram.tool");
+    assert_eq!(tg_recs.len(), 1);
+    let raw_tg_rec = serde_json::to_string(&tg_recs[0]).unwrap();
+    assert!(!raw_tg_rec.contains(secret), "{raw_tg_rec}");
+    assert!(!raw_tg_rec.contains("secret caption"), "{raw_tg_rec}");
+    assert_eq!(tg_recs[0].detail["action"], "send_document");
+    assert_eq!(tg_recs[0].detail["filename"], "nonexistent-doc.pdf");
+    assert_eq!(tg_recs[0].detail["from_worker"], false);
 }

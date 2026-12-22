@@ -84,6 +84,8 @@ use crate::telegram::types::{BotCommand, InlineKeyboardMarkup, Message, Update};
 const UPDATE_CHANNEL_CAP: usize = 128;
 /// Largest free-form text accepted by [`TelegramHub::notify_text`].
 pub const MAX_NOTIFY_TEXT_BYTES: usize = 16 * 1024;
+/// Telegram Bot API document caption limit (in characters).
+const MAX_CAPTION_CHARS: usize = 1024;
 
 fn distinct_chat_ids(cfg: &TelegramConfig) -> Vec<i64> {
     let mut chat_ids = Vec::new();
@@ -1420,20 +1422,14 @@ impl TelegramHub {
         }
     }
 
-    /// Sends redacted free-form text to one configured chat, or to every approval Admin chat.
-    /// With `admin_only`, a chat without the Admin role is refused.
-    pub async fn notify_text(
+    fn resolve_notify_targets(
         &self,
         chat_id: Option<i64>,
-        text: &str,
         admin_only: bool,
-    ) -> Result<Vec<i64>, String> {
+    ) -> Result<Vec<TelegramChatRule>, String> {
         let cfg = self.config();
         if !cfg.enabled || self.client.is_none() {
             return Err("Telegram bridge is not enabled or configured".to_string());
-        }
-        if text.trim().is_empty() || text.len() > MAX_NOTIFY_TEXT_BYTES {
-            return Err(format!("text must be 1..={MAX_NOTIFY_TEXT_BYTES} bytes"));
         }
         let allowed = |c: &&TelegramChatRule| !admin_only || c.role == ChatRole::Admin;
         let targets: Vec<TelegramChatRule> = match chat_id {
@@ -1450,6 +1446,21 @@ impl TelegramHub {
         if targets.is_empty() {
             return Err("no authorized Telegram chat matched".to_string());
         }
+        Ok(targets)
+    }
+
+    /// Sends redacted free-form text to one configured chat, or to every approval Admin chat.
+    /// With `admin_only`, a chat without the Admin role is refused.
+    pub async fn notify_text(
+        &self,
+        chat_id: Option<i64>,
+        text: &str,
+        admin_only: bool,
+    ) -> Result<Vec<i64>, String> {
+        let targets = self.resolve_notify_targets(chat_id, admin_only)?;
+        if text.trim().is_empty() || text.len() > MAX_NOTIFY_TEXT_BYTES {
+            return Err(format!("text must be 1..={MAX_NOTIFY_TEXT_BYTES} bytes"));
+        }
         let text = render::redact_for_telegram(text, self.token_str());
         let mut sent_to = Vec::new();
         for chat in targets {
@@ -1464,6 +1475,48 @@ impl TelegramHub {
             )
             .await
             .map_err(|e| format!("failed to send to {}: {e}", chat.id))?;
+            sent_to.push(chat.id);
+        }
+        Ok(sent_to)
+    }
+
+    /// Sends a document attachment with an optional redacted, HTML-escaped caption (capped at
+    /// 1024 characters) to one configured chat or every approval Admin chat.
+    pub async fn notify_document(
+        &self,
+        chat_id: Option<i64>,
+        filename: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+        admin_only: bool,
+    ) -> Result<Vec<i64>, String> {
+        let targets = self.resolve_notify_targets(chat_id, admin_only)?;
+        if bytes.is_empty() || bytes.len() > client::MAX_DOCUMENT_BYTES {
+            return Err(format!(
+                "document must be 1..={} bytes",
+                client::MAX_DOCUMENT_BYTES
+            ));
+        }
+        let safe_filename = client::sanitize_filename(filename);
+        let caption_html = caption.and_then(|raw| cap_and_escape_caption(raw, self.token_str()));
+        let mut sent_to = Vec::new();
+        for chat in targets {
+            self.send_document(
+                chat.id,
+                chat.thread_id,
+                None,
+                caption_html.as_deref(),
+                &safe_filename,
+                bytes,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "failed to send to {}: {}",
+                    chat.id,
+                    render::redact_for_telegram(&e.to_string(), self.token_str())
+                )
+            })?;
             sent_to.push(chat.id);
         }
         Ok(sent_to)
@@ -2105,6 +2158,33 @@ impl TelegramHub {
         }
         Ok(())
     }
+}
+
+fn cap_and_escape_caption(raw: &str, bot_token: Option<&str>) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let redacted = render::redact_for_telegram(raw, bot_token);
+    let mut out = String::with_capacity(redacted.len().min(MAX_CAPTION_CHARS));
+    let mut chars_used = 0usize;
+    for ch in redacted.chars() {
+        let (piece, w) = match ch {
+            '&' => ("&amp;", 5),
+            '<' => ("&lt;", 4),
+            '>' => ("&gt;", 4),
+            _ => ("", 1),
+        };
+        if chars_used + w > MAX_CAPTION_CHARS {
+            break;
+        }
+        if piece.is_empty() {
+            out.push(ch);
+        } else {
+            out.push_str(piece);
+        }
+        chars_used += w;
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn select_target_chats(

@@ -2763,6 +2763,51 @@ async fn scoped_tool_rejects_project_replacement_during_approval() {
     task.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn scoped_tool_rejects_shell_target_replacement_during_approval() {
+    let work = tempfile::tempdir().unwrap();
+    let project = work.path().join("project");
+    let subdir = project.join("sub");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let cfg = test_worker_config(work.path().to_path_buf(), PermissionMode::Ask);
+    let (peer, mut requests, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+    let call = tokio::spawn(async move {
+        peer.request(
+            METHOD_TOOL_CALL_V1,
+            scoped_tool_request(
+                "shell",
+                "project",
+                json!({ "command": "pwd", "cwd": "sub" }),
+            ),
+        )
+        .await
+        .unwrap()
+    });
+    let approval = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(approval.method, "fleet/permission_request");
+    std::fs::rename(&subdir, project.join("original-sub")).unwrap();
+    std::fs::create_dir(&subdir).unwrap();
+    approval
+        .responder
+        .ok(json!({"decision": "allow"}))
+        .await
+        .unwrap();
+    let result = call.await.unwrap();
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("tool target changed"),
+        "{result}"
+    );
+    task.abort();
+}
+
 fn scoped_tool_request(name: &str, project_root: &str, arguments: Value) -> Value {
     json!({
         "name": name,
@@ -3144,6 +3189,224 @@ async fn scoped_shell_rejects_unsandboxed_and_empty_commands_and_enforces_local_
     let (_work, _state, cfg, _root) = policy_config(&denying);
     let (peer, task) = spawn_test_runtime(cfg).await;
     assert_scoped_denied_both(&peer, &shell, "local policy").await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn scoped_shell_home_root_allows_non_protected_subdir_and_denies_protected_overlaps() {
+    let work = tempfile::tempdir().unwrap();
+    let home = work.path().canonicalize().unwrap();
+    let identity_dir = home.join(".local/share/mini_harness");
+    let keys_dir = home.join(".config/mini_harness/keys");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    std::fs::create_dir_all(keys_dir.join("sub")).unwrap();
+    std::fs::create_dir_all(home.join("Belgeler/ders/differansiyel")).unwrap();
+    let identity_file = identity_dir.join("worker-identity.json");
+    private_write(&identity_file, "{}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&home, home.join("Belgeler/link-home")).unwrap();
+        symlink(&identity_dir, home.join("Belgeler/link-local")).unwrap();
+        symlink(&keys_dir, home.join("Belgeler/link-keys")).unwrap();
+    }
+
+    let make_req = |project_root: Option<&str>, arguments: Value, lease: Option<&Value>| {
+        let mut req = json!({
+            "name": "shell",
+            "arguments": arguments,
+            "exec_id": "scoped-shell-home",
+        });
+        if let Some(project_root) = project_root {
+            req["project_root"] = json!(project_root);
+        }
+        if let Some(lease) = lease {
+            req["lease"] = lease.clone();
+        }
+        req
+    };
+
+    let denied_cases = [
+        (json!({ "command": "pwd" }), "protected worker path"),
+        (
+            json!({ "command": "pwd", "cwd": "." }),
+            "protected worker path",
+        ),
+        (
+            json!({ "command": "pwd", "cwd": "" }),
+            "path cannot be empty",
+        ),
+        (
+            json!({ "command": "pwd", "cwd": ".local" }),
+            "protected worker path",
+        ),
+        (
+            json!({ "command": "pwd", "cwd": ".local/share" }),
+            "protected worker path",
+        ),
+        (
+            json!({ "command": "pwd", "cwd": ".config" }),
+            "protected worker path",
+        ),
+        (
+            json!({ "command": "pwd", "cwd": ".local/share/mini_harness" }),
+            "protected worker path",
+        ),
+        (
+            json!({ "command": "pwd", "cwd": ".config/mini_harness/keys" }),
+            "protected worker path",
+        ),
+        (
+            json!({ "command": "pwd", "cwd": ".config/mini_harness/keys/sub" }),
+            "protected worker path",
+        ),
+        #[cfg(unix)]
+        (
+            json!({ "command": "pwd", "cwd": "Belgeler/link-home" }),
+            "protected worker path",
+        ),
+        #[cfg(unix)]
+        (
+            json!({ "command": "pwd", "cwd": "Belgeler/link-local" }),
+            "protected worker path",
+        ),
+        #[cfg(unix)]
+        (
+            json!({ "command": "pwd", "cwd": "Belgeler/link-keys" }),
+            "protected worker path",
+        ),
+    ];
+
+    // 1. AutoAll without --policy-file.
+    let mut cfg = test_worker_config(home.clone(), PermissionMode::AutoAll);
+    cfg.identity_file = Some(identity_file.clone());
+    cfg.activation_token_file = Some(keys_dir.join("sub/activation.token"));
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    for (arguments, expected) in &denied_cases {
+        let req = make_req(None, arguments.clone(), None);
+        assert_scoped_denied_both(&peer, &req, expected).await;
+    }
+    for (project_root, cwd) in [
+        (None, Some("Belgeler/ders/differansiyel")),
+        (Some("Belgeler/ders"), Some("differansiyel")),
+        (Some("Belgeler/ders/differansiyel"), None),
+    ] {
+        let mut arguments = json!({ "command": "pwd" });
+        if let Some(cwd) = cwd {
+            arguments["cwd"] = json!(cwd);
+        }
+        let req = make_req(project_root, arguments, None);
+        let preflight = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &req).await;
+        assert_eq!(preflight, json!({"output": "", "isError": false}));
+    }
+    task.abort();
+
+    // 2. SCOPED_SHELL_POLICY with --policy-keys-dir and an exact shell lease.
+    let state = tempfile::tempdir().unwrap();
+    let policy_path = state.path().join("policy.toml");
+    private_write(&policy_path, SCOPED_SHELL_POLICY);
+    let mut cfg = test_worker_config(home.clone(), PermissionMode::AutoAll);
+    cfg.identity_file = Some(identity_file);
+    cfg.policy_file = Some(policy_path);
+    cfg.policy_keys_dir = Some(keys_dir);
+    cfg.audit_log_file = Some(state.path().join("audit.jsonl"));
+    let (peer, task) = spawn_test_runtime(cfg).await;
+    peer.request(
+        "worker/lease_grant",
+        test_lease("s-home", "t-home", "shell"),
+    )
+    .await
+    .unwrap();
+    let lease = scoped_lease_ref("t-home", "s-home");
+    for (arguments, expected) in &denied_cases {
+        let req = make_req(None, arguments.clone(), Some(&lease));
+        assert_scoped_denied_both(&peer, &req, expected).await;
+    }
+    let unleased = make_req(
+        None,
+        json!({ "command": "pwd", "cwd": "Belgeler/ders/differansiyel" }),
+        None,
+    );
+    assert_scoped_denied_both(&peer, &unleased, "exact lease reference is required").await;
+    for (project_root, cwd) in [
+        (None, Some("Belgeler/ders/differansiyel")),
+        (Some("Belgeler/ders"), Some("differansiyel")),
+        (Some("Belgeler/ders/differansiyel"), None),
+    ] {
+        let mut arguments = json!({ "command": "pwd" });
+        if let Some(cwd) = cwd {
+            arguments["cwd"] = json!(cwd);
+        }
+        let req = make_req(project_root, arguments, Some(&lease));
+        let preflight = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &req).await;
+        assert_eq!(preflight, json!({"output": "", "isError": false}));
+    }
+    task.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn scoped_shell_bwrap_confines_mount_root_to_target_subdir() {
+    if !harness_core::tools::shell::bwrap_caps().await.available {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let home = work.path().canonicalize().unwrap();
+    let identity_dir = home.join(".local/share/mini_harness");
+    let target = home.join("Belgeler/ders/differansiyel");
+    std::fs::create_dir_all(&identity_dir).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let identity_file = identity_dir.join("worker-identity.json");
+    private_write(&identity_file, "IDENTITY_SECRET_SENTINEL");
+    std::fs::write(home.join("sibling.txt"), "SIBLING_SECRET_SENTINEL").unwrap();
+    std::fs::write(target.join("ok.txt"), "TARGET_OK_SENTINEL").unwrap();
+    std::fs::write(
+        target.join(".git"),
+        format!("gitdir: {}\n", identity_dir.display()),
+    )
+    .unwrap();
+
+    let mut cfg = test_worker_config(home.clone(), PermissionMode::AutoAll);
+    cfg.identity_file = Some(identity_file);
+    let (peer, task) = spawn_test_runtime(cfg).await;
+
+    let command = format!(
+        "printf 'PWD=%s\\nHOME=%s\\n' \"$(pwd)\" \"$HOME\"; \
+         cat ./ok.txt; echo; \
+         cat ../../../.local/share/mini_harness/worker-identity.json 2>&1; echo id_rel=$?; \
+         cat {home_s}/sibling.txt 2>&1; echo sib=$?; \
+         cat ../../../sibling.txt 2>&1; echo sib_rel=$?; \
+         cat {home_s}/.local/share/mini_harness/worker-identity.json 2>&1; echo id_git=$?",
+        home_s = home.display(),
+    );
+    let req = json!({
+        "name": "shell",
+        "arguments": {
+            "command": command,
+            "cwd": "Belgeler/ders/differansiyel",
+        },
+        "exec_id": "scoped-shell-bwrap",
+    });
+    let result = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &req).await;
+    let out = scoped_output(&result);
+    assert!(
+        out.lines()
+            .any(|line| line == format!("PWD={}", target.display())),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|line| line == format!("HOME={}", target.display())),
+        "{out}"
+    );
+    assert!(out.contains("TARGET_OK_SENTINEL"), "{out}");
+    assert!(!out.contains("IDENTITY_SECRET_SENTINEL"), "{out}");
+    assert!(!out.contains("SIBLING_SECRET_SENTINEL"), "{out}");
+    assert!(out.contains("id_rel=1"), "{out}");
+    assert!(out.contains("sib=1"), "{out}");
+    assert!(out.contains("sib_rel=1"), "{out}");
+    assert!(out.contains("id_git=1"), "{out}");
     task.abort();
 }
 

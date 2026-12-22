@@ -17,7 +17,7 @@
 
 use harness_core::fleet::redact::redact_secrets_with_extra;
 
-use crate::telegram::client::{MAX_DOCUMENT_BYTES, sanitize_filename};
+use crate::telegram::client::sanitize_filename;
 
 mod markdown;
 mod markdown_inline;
@@ -26,6 +26,7 @@ pub use markdown::markdown_to_telegram_html;
 
 pub const MAX_CHUNK_CHARS: usize = 3900;
 pub const MAX_CHUNKS_BEFORE_DOCUMENT: usize = 5;
+pub const MAX_RENDER_DOCUMENT_BYTES: usize = 5 * 1024 * 1024;
 
 /// Rendered output ready to send to Telegram.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,8 +194,8 @@ pub fn render_text(
 
     if chunks.len() > MAX_CHUNKS_BEFORE_DOCUMENT {
         let mut bytes = redacted.into_bytes();
-        let truncated = if bytes.len() > MAX_DOCUMENT_BYTES {
-            bytes.truncate(MAX_DOCUMENT_BYTES);
+        let truncated = if bytes.len() > MAX_RENDER_DOCUMENT_BYTES {
+            bytes.truncate(MAX_RENDER_DOCUMENT_BYTES);
             // Keep UTF-8 valid when truncating.
             while !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
                 bytes.pop();

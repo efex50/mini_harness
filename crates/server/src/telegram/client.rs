@@ -4,7 +4,7 @@
 //! - [`BotToken`] redacts `Debug`/`Display` (`"bot***"`) and wipes its backing bytes on `Drop`.
 //! - No error message or log ever includes the bot token or request URL path.
 //! - Multipart uploads use a cryptographically random 16-byte hex boundary, strictly sanitized
-//!   `[A-Za-z0-9._-]` filenames, and a 5 MiB payload cap.
+//!   `[A-Za-z0-9._-]` filenames, and a 50 MiB payload cap.
 
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -26,7 +26,8 @@ use crate::telegram::types::{
 pub const POLL_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
 pub const SEND_RESPONSE_MAX_BYTES: usize = 256 * 1024;
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-pub const MAX_DOCUMENT_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
+const DOCUMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Largest inbound file (the Bot API's own `getFile` limit).
 pub const MAX_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -651,7 +652,7 @@ impl TelegramClient {
         Ok(resp.body)
     }
 
-    /// Uploads a text/log attachment via `multipart/form-data` (5 MiB cap).
+    /// Uploads an attachment via `multipart/form-data` (50 MiB cap).
     pub async fn send_document(
         &self,
         chat_id: i64,
@@ -691,7 +692,7 @@ impl TelegramClient {
         body.extend_from_slice(
             format!(
                 "Content-Disposition: form-data; name=\"document\"; filename=\"{safe_name}\"\r\n\
-                 Content-Type: text/plain; charset=utf-8\r\n\r\n"
+                 Content-Type: application/octet-stream\r\n\r\n"
             )
             .as_bytes(),
         );
@@ -708,7 +709,7 @@ impl TelegramClient {
             None,
             &headers,
             &body,
-            Duration::from_secs(30),
+            DOCUMENT_UPLOAD_TIMEOUT,
             SEND_RESPONSE_MAX_BYTES,
         )
         .await

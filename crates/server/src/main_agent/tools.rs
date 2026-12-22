@@ -21,7 +21,9 @@ use crate::admin::auth::AdminPrincipal;
 use crate::admin::tools::{
     ADMIN_TOKENS_DEFAULT_ACTION, ASK_HUMAN_DEFAULT_TIMEOUT_SECS, ASK_HUMAN_MAX_OPTIONS,
     ASK_HUMAN_MAX_TIMEOUT_SECS, ASK_HUMAN_MIN_OPTIONS, ASK_HUMAN_MIN_TIMEOUT_SECS,
-    ASK_HUMAN_TOOL_NAME, TELEGRAM_TOOL_NAME, exec_telegram_tool, is_telegram_read_action,
+    ASK_HUMAN_TOOL_NAME, TELEGRAM_ACTION_SEND_DOCUMENT, TELEGRAM_TOOL_NAME, TG_SEND_TOOL_NAME,
+    exec_telegram_tool, exec_tg_send, is_telegram_read_action, telegram_audit_detail,
+    tg_send_audit_detail, validate_telegram_send_document_args, validate_tg_send_args,
 };
 use crate::bugs::{
     BugKind, BugListFilter, BugReportInput, BugStatus, RealGhRunner, Severity, sync_pending_bug,
@@ -926,8 +928,33 @@ impl MainAgentHub {
             }
             TELEGRAM_TOOL_NAME => {
                 let result = exec_telegram_tool(&self.core, args).await;
-                if result.is_ok() && !is_telegram_read_action(args) {
-                    self.core.audit.ok("telegram.tool", actor, None, json!({}));
+                if !is_telegram_read_action(args) {
+                    let detail = telegram_audit_detail(args, &result);
+                    match &result {
+                        Ok(_) => self.core.audit.ok("telegram.tool", actor, None, detail),
+                        Err(err) => self.core.audit.error(
+                            "telegram.tool",
+                            actor,
+                            None,
+                            detail,
+                            redact_secrets(&format!("{err:#}")),
+                        ),
+                    }
+                }
+                result
+            }
+            TG_SEND_TOOL_NAME => {
+                let result = exec_tg_send(&self.core, args).await;
+                let detail = tg_send_audit_detail(args, &result);
+                match &result {
+                    Ok(_) => self.core.audit.ok("tg_send.tool", actor, None, detail),
+                    Err(err) => self.core.audit.error(
+                        "tg_send.tool",
+                        actor,
+                        None,
+                        detail,
+                        redact_secrets(&format!("{err:#}")),
+                    ),
                 }
                 result
             }
@@ -1120,6 +1147,19 @@ impl MainAgentHub {
                 let slug = need(&a.slug, "slug")?;
                 validate_project_id(project_id)?;
                 validate_slug(slug)?;
+            }
+            return Ok(());
+        }
+        if name == TG_SEND_TOOL_NAME {
+            return validate_tg_send_args(args);
+        }
+        if name == TELEGRAM_TOOL_NAME {
+            if args
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case(TELEGRAM_ACTION_SEND_DOCUMENT))
+            {
+                return validate_telegram_send_document_args(args);
             }
             return Ok(());
         }
@@ -3472,13 +3512,14 @@ mod tests {
                 "project {act}"
             );
         }
-        for act in ["status", "get_commands", "list", "notify"] {
+        for act in ["status", "get_commands", "list", "notify", "send_document"] {
             assert_eq!(
                 required_approval("telegram", &json!({ "action": act })),
                 None,
                 "telegram {act}"
             );
         }
+        assert_eq!(required_approval("tg_send", &json!({})), None);
         assert_eq!(
             required_approval("main_memory", &json!({ "action": "write" })),
             None

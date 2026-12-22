@@ -133,6 +133,71 @@
         "type": "object"
       },
       "name": "inbox"
+    },
+    {
+      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "chat_id": {
+            "description": "Target numeric Telegram chat ID (maps to --chat-id=<v>). Mutually exclusive with `to`.",
+            "type": "integer"
+          },
+          "dry_run": {
+            "description": "Validate sizes, targets, and plan without sending (--dry-run).",
+            "type": "boolean"
+          },
+          "files": {
+            "description": "Local server file paths (or worker paths when `worker_id` is set) to send as documents/media (max 10 files, 50 MiB each).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "message": {
+            "description": "Text message or caption to send (maps to --message=<v>).",
+            "type": "string"
+          },
+          "no_group": {
+            "description": "Send each file as a separate document instead of a grouped media album (--no-group).",
+            "type": "boolean"
+          },
+          "parse_mode": {
+            "description": "Formatting mode (--parse-mode=<v>): 'Markdown', 'MarkdownV2', or 'HTML'.",
+            "enum": [
+              "Markdown",
+              "MarkdownV2",
+              "HTML"
+            ],
+            "type": "string"
+          },
+          "separate_message": {
+            "description": "Send `message` separately from `files` (--separate-message).",
+            "type": "boolean"
+          },
+          "silent": {
+            "description": "Send silently without notification sound (--silent).",
+            "type": "boolean"
+          },
+          "timeout_secs": {
+            "description": "Timeout in seconds (5..=120, default 60; maps to --timeout=<v>).",
+            "maximum": 120,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "to": {
+            "description": "Target user alias (e.g. 'efe', '@username', comma-separated aliases, 'all', or numeric chat_id; maps to --user=<v>). Mutually exclusive with `chat_id`.",
+            "type": "string"
+          },
+          "worker_id": {
+            "description": "Optional connected fleet worker ID to download `files` from before sending.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "tg_send"
     }
   ],
   "admin_ask_telegram": [
@@ -308,24 +373,94 @@
       "name": "inbox"
     },
     {
-      "description": "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message to a configured chat. `list` is an alias for `status`. `force_sync_commands` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. `set_commands`, `force_sync_commands` and `notify` need Admin approval.",
+      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "chat_id": {
+            "description": "Target numeric Telegram chat ID (maps to --chat-id=<v>). Mutually exclusive with `to`.",
+            "type": "integer"
+          },
+          "dry_run": {
+            "description": "Validate sizes, targets, and plan without sending (--dry-run).",
+            "type": "boolean"
+          },
+          "files": {
+            "description": "Local server file paths (or worker paths when `worker_id` is set) to send as documents/media (max 10 files, 50 MiB each).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "message": {
+            "description": "Text message or caption to send (maps to --message=<v>).",
+            "type": "string"
+          },
+          "no_group": {
+            "description": "Send each file as a separate document instead of a grouped media album (--no-group).",
+            "type": "boolean"
+          },
+          "parse_mode": {
+            "description": "Formatting mode (--parse-mode=<v>): 'Markdown', 'MarkdownV2', or 'HTML'.",
+            "enum": [
+              "Markdown",
+              "MarkdownV2",
+              "HTML"
+            ],
+            "type": "string"
+          },
+          "separate_message": {
+            "description": "Send `message` separately from `files` (--separate-message).",
+            "type": "boolean"
+          },
+          "silent": {
+            "description": "Send silently without notification sound (--silent).",
+            "type": "boolean"
+          },
+          "timeout_secs": {
+            "description": "Timeout in seconds (5..=120, default 60; maps to --timeout=<v>).",
+            "maximum": 120,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "to": {
+            "description": "Target user alias (e.g. 'efe', '@username', comma-separated aliases, 'all', or numeric chat_id; maps to --user=<v>). Mutually exclusive with `chat_id`.",
+            "type": "string"
+          },
+          "worker_id": {
+            "description": "Optional connected fleet worker ID to download `files` from before sending.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "tg_send"
+    },
+    {
+      "description": "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message or document to a configured chat. `list` is an alias for `status`. `force_sync_commands` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. `set_commands`, `force_sync_commands`, `notify` and `send_document` need Admin approval.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "action": {
-            "description": "Telegram action: 'status' (default; 'list' is an alias), 'get_commands', 'set_commands', 'force_sync_commands', or 'notify'.",
+            "description": "Telegram action: 'status' (default; 'list' is an alias), 'get_commands', 'set_commands', 'force_sync_commands', 'notify', or 'send_document'.",
             "enum": [
               "status",
               "get_commands",
               "list",
               "set_commands",
               "force_sync_commands",
-              "notify"
+              "notify",
+              "send_document"
             ],
             "type": "string"
           },
+          "caption": {
+            "description": "Optional document caption for 'send_document' (max 1024 chars, secrets redacted).",
+            "type": "string"
+          },
           "chat_id": {
-            "description": "Configured chat for 'notify'; defaults to the approval Admin chats.",
+            "description": "Configured chat for 'notify' and 'send_document'; defaults to the approval Admin chats.",
             "type": "integer"
           },
           "commands": {
@@ -349,8 +484,20 @@
             "maxItems": 30,
             "type": "array"
           },
+          "filename": {
+            "description": "Optional display filename override for 'send_document' (defaults to basename of `path`).",
+            "type": "string"
+          },
+          "path": {
+            "description": "File path to send for 'send_document' (local server path, or worker path when `worker_id` is set).",
+            "type": "string"
+          },
           "text": {
             "description": "Message for 'notify'.",
+            "type": "string"
+          },
+          "worker_id": {
+            "description": "Optional connected fleet worker ID to read `path` from via worker file read for 'send_document'.",
             "type": "string"
           }
         },
@@ -1013,24 +1160,94 @@
       "name": "diagnostics"
     },
     {
-      "description": "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message to a configured chat. `list` is an alias for `status`. `force_sync_commands` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. `set_commands` and `force_sync_commands` need Admin approval; `notify` is autonomous (no Admin approval required).",
+      "description": "Send Telegram messages, files, media albums, or documents via the host `tg-send` CLI. Supports user aliases (`to`), numeric `chat_id`, formatting (`parse_mode`), and optional `worker_id` to download files from a connected fleet worker before sending.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "chat_id": {
+            "description": "Target numeric Telegram chat ID (maps to --chat-id=<v>). Mutually exclusive with `to`.",
+            "type": "integer"
+          },
+          "dry_run": {
+            "description": "Validate sizes, targets, and plan without sending (--dry-run).",
+            "type": "boolean"
+          },
+          "files": {
+            "description": "Local server file paths (or worker paths when `worker_id` is set) to send as documents/media (max 10 files, 50 MiB each).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "message": {
+            "description": "Text message or caption to send (maps to --message=<v>).",
+            "type": "string"
+          },
+          "no_group": {
+            "description": "Send each file as a separate document instead of a grouped media album (--no-group).",
+            "type": "boolean"
+          },
+          "parse_mode": {
+            "description": "Formatting mode (--parse-mode=<v>): 'Markdown', 'MarkdownV2', or 'HTML'.",
+            "enum": [
+              "Markdown",
+              "MarkdownV2",
+              "HTML"
+            ],
+            "type": "string"
+          },
+          "separate_message": {
+            "description": "Send `message` separately from `files` (--separate-message).",
+            "type": "boolean"
+          },
+          "silent": {
+            "description": "Send silently without notification sound (--silent).",
+            "type": "boolean"
+          },
+          "timeout_secs": {
+            "description": "Timeout in seconds (5..=120, default 60; maps to --timeout=<v>).",
+            "maximum": 120,
+            "minimum": 5,
+            "type": "integer"
+          },
+          "to": {
+            "description": "Target user alias (e.g. 'efe', '@username', comma-separated aliases, 'all', or numeric chat_id; maps to --user=<v>). Mutually exclusive with `chat_id`.",
+            "type": "string"
+          },
+          "worker_id": {
+            "description": "Optional connected fleet worker ID to download `files` from before sending.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "tg_send"
+    },
+    {
+      "description": "Inspect the Telegram bridge, read or replace the bot's command menu, or send a message or document to a configured chat. `list` is an alias for `status`. `force_sync_commands` force-resets and re-publishes the command menu across all scopes and sets the chat menu button to `commands`. `set_commands` and `force_sync_commands` need Admin approval; `notify` and `send_document` are autonomous (no Admin approval required).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "action": {
-            "description": "Telegram action: 'status' (default; 'list' is an alias), 'get_commands', 'set_commands', 'force_sync_commands', or 'notify'.",
+            "description": "Telegram action: 'status' (default; 'list' is an alias), 'get_commands', 'set_commands', 'force_sync_commands', 'notify', or 'send_document'.",
             "enum": [
               "status",
               "get_commands",
               "list",
               "set_commands",
               "force_sync_commands",
-              "notify"
+              "notify",
+              "send_document"
             ],
             "type": "string"
           },
+          "caption": {
+            "description": "Optional document caption for 'send_document' (max 1024 chars, secrets redacted).",
+            "type": "string"
+          },
           "chat_id": {
-            "description": "Configured chat for 'notify'; defaults to the approval Admin chats.",
+            "description": "Configured chat for 'notify' and 'send_document'; defaults to the approval Admin chats.",
             "type": "integer"
           },
           "commands": {
@@ -1054,8 +1271,20 @@
             "maxItems": 30,
             "type": "array"
           },
+          "filename": {
+            "description": "Optional display filename override for 'send_document' (defaults to basename of `path`).",
+            "type": "string"
+          },
+          "path": {
+            "description": "File path to send for 'send_document' (local server path, or worker path when `worker_id` is set).",
+            "type": "string"
+          },
           "text": {
             "description": "Message for 'notify'.",
+            "type": "string"
+          },
+          "worker_id": {
+            "description": "Optional connected fleet worker ID to read `path` from via worker file read for 'send_document'.",
             "type": "string"
           }
         },

@@ -50,7 +50,7 @@ impl WorkerRuntime {
         let mut guard = self.scoped_tool_guard(project_root)?;
         let mut target = scoped_tool_target(&guard, spec.rule, &args)?;
         if preflight || *permission == PermissionMode::Ask {
-            self.gate_scoped_tool(spec.rule, guard.root(), &target, reference, false)
+            self.gate_scoped_tool(spec.rule, &target, reference, false)
                 .map_err(|(_, msg)| anyhow!(msg))?;
         }
         if preflight {
@@ -59,6 +59,9 @@ impl WorkerRuntime {
 
         if *permission == PermissionMode::Ask {
             let root_metadata = guard.root().metadata()?;
+            let target_metadata = (spec.rule == WorkerRule::Shell)
+                .then(|| target.metadata())
+                .transpose()?;
             drop(permission);
             let summary = redact_secrets(
                 &json!({"project_root": project_root, "arguments": &args}).to_string(),
@@ -87,18 +90,25 @@ impl WorkerRuntime {
             if current_target != target {
                 bail!("tool target changed during approval");
             }
+            if let Some(before) = target_metadata.as_ref()
+                && !same_directory(before, &current_target.metadata()?)
+            {
+                bail!("tool target changed during approval");
+            }
             guard = current_guard;
             target = current_target;
         }
 
         // Pin the canonical path that passed the checks while keeping descriptor arguments
-        // relative to the confined guard.
-        let key = if spec.rule == WorkerRule::Shell {
-            "cwd"
-        } else {
-            "path"
-        };
-        if args.get(key).is_some_and(|path| !path.is_null()) {
+        // relative to the confined guard. For shell calls, narrow the sandbox root to `target`
+        // itself so ancestors and sibling directories remain unreachable.
+        if spec.rule == WorkerRule::Shell {
+            guard = guard.confined_child(&target)?;
+            guard.scope().set_confined();
+            args.as_object_mut()
+                .context("expected shell arguments object")?
+                .insert("cwd".to_string(), json!("."));
+        } else if args.get("path").is_some_and(|path| !path.is_null()) {
             let relative = target.strip_prefix(guard.root())?;
             let relative = if relative.as_os_str().is_empty() {
                 "."
@@ -107,11 +117,11 @@ impl WorkerRuntime {
                     .to_str()
                     .context("tool target is not valid UTF-8")?
             };
-            args[key] = json!(relative);
+            args["path"] = json!(relative);
         }
 
         if let Some(deadline) = self
-            .gate_scoped_tool(spec.rule, guard.root(), &target, reference, true)
+            .gate_scoped_tool(spec.rule, &target, reference, true)
             .map_err(|(_, msg)| anyhow!(msg))?
             && spec.rule == WorkerRule::Shell
         {

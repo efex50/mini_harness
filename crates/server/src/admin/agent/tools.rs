@@ -171,7 +171,7 @@ impl AdminAgent {
         }
         let gate = crate::ops::required_approval(surface, name, &args);
 
-        let summary = summarize_admin_call(name, &args);
+        let summary = summarize_admin_call(name, &workspace::redact_args(&args));
         let token_mutation = is_token_mutation(name, &args);
         if token_mutation && let Err(err) = self.guard_token_mutation(&args) {
             let msg = redact_secrets(&format!("{err:#}"));
@@ -199,7 +199,14 @@ impl AdminAgent {
         }
         if let Some(required_level) = gate
             && let Err(denied) = self
-                .run_approval_gate(name, &args, args.clone(), &summary, required_level, false)
+                .run_approval_gate(
+                    name,
+                    &args,
+                    workspace::redact_args(&args),
+                    &summary,
+                    required_level,
+                    false,
+                )
                 .await
         {
             return Ok(denied);
@@ -249,8 +256,15 @@ impl AdminAgent {
             TELEGRAM_TOOL_NAME => {
                 let res = exec_telegram_tool(&self.admin, &args).await;
                 if !is_admin_tool_read_only(name, &args) {
-                    self.audit_mutation("telegram.tool", None, json!({}), &res);
+                    let detail = telegram_audit_detail(&args, &res);
+                    self.audit_mutation("telegram.tool", None, detail, &res);
                 }
+                res
+            }
+            TG_SEND_TOOL_NAME => {
+                let res = exec_tg_send(&self.admin, &args).await;
+                let detail = tg_send_audit_detail(&args, &res);
+                self.audit_mutation("tg_send.tool", None, detail, &res);
                 res
             }
             ASK_HUMAN_TOOL_NAME if self.cfg.policy.enable_ask_human => {

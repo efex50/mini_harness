@@ -1,3 +1,5 @@
+use harness_core::fleet::redact::redact_secrets;
+
 use super::*;
 
 impl AdminAgent {
@@ -267,11 +269,13 @@ impl AdminAgent {
                 .admin
                 .audit
                 .ok(action, self.audit_actor(), target, detail),
-            Err(e) => {
-                self.admin
-                    .audit
-                    .error(action, self.audit_actor(), target, detail, format!("{e:#}"))
-            }
+            Err(e) => self.admin.audit.error(
+                action,
+                self.audit_actor(),
+                target,
+                detail,
+                redact_secrets(&format!("{e:#}")),
+            ),
         }
     }
 
@@ -443,5 +447,36 @@ mod tests {
         *agent.active_principal.lock().unwrap() = None;
         assert!(agent.worker_authority().is_err());
         assert!(agent.active_principal_snapshot().is_none());
+    }
+
+    #[test]
+    fn audit_mutation_redacts_secrets_in_error() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let agent = AdminAgent::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("cat".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                ..AdminAgentConfig::default()
+            },
+        );
+        let secret = "mht_deadbeefcafe0123456789abcdef";
+        agent.audit_mutation(
+            "tg_send.tool",
+            None,
+            json!({}),
+            &Err::<(), _>(anyhow!("command failed with token={secret}")),
+        );
+        let recs = state.audit.recent(&crate::fleet::audit::AuditQuery {
+            limit: 10,
+            action_prefix: Some("tg_send.tool".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(recs.len(), 1);
+        let err = recs[0].error.as_deref().unwrap();
+        assert!(!err.contains(secret), "{err}");
+        assert!(err.contains("[REDACTED]"), "{err}");
     }
 }

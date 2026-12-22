@@ -5620,4 +5620,217 @@ mod personal {
         let long = upload_file_name(&format!("{}.docx", "ş".repeat(400)));
         assert!(long.len() <= 105 && long.ends_with(".docx"), "{long}");
     }
+
+    async fn read_raw_bot_request(
+        stream: &mut TcpStream,
+    ) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let mut headers = Vec::new();
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                }
+            }
+            let length = headers
+                .iter()
+                .find(|(k, _)| k == "content-length")
+                .and_then(|(_, v)| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() < end + 4 + length {
+                continue;
+            }
+            let target = head.split_whitespace().nth(1)?;
+            let method = target.split('?').next()?.rsplit('/').next()?.to_string();
+            let body = buf[end + 4..end + 4 + length].to_vec();
+            return Some((method, headers, body));
+        }
+    }
+
+    #[tokio::test]
+    async fn send_document_uses_octet_stream_50mib_cap_and_notify_document_routes_and_redacts() {
+        use crate::telegram::client::MAX_DOCUMENT_BYTES;
+        use crate::telegram::render::MAX_RENDER_DOCUMENT_BYTES;
+
+        assert_eq!(MAX_DOCUMENT_BYTES, 50 * 1024 * 1024);
+        assert_eq!(MAX_RENDER_DOCUMENT_BYTES, 5 * 1024 * 1024);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        type CapturedMultipart = (String, Vec<(String, String)>, Vec<u8>);
+        let captured: Arc<Mutex<Vec<CapturedMultipart>>> = Arc::default();
+        let captured_srv = Arc::clone(&captured);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some((method, headers, body)) = read_raw_bot_request(&mut stream).await else {
+                    continue;
+                };
+                if method == "sendDocument" {
+                    captured_srv
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), headers, body));
+                }
+                let result = if method == "getMe" {
+                    json!({ "id": 123456789, "is_bot": true, "first_name": "MockBot", "username": "mock_bot" })
+                } else if method == "sendDocument" {
+                    json!({
+                        "message_id": 7,
+                        "chat": { "id": 1111, "type": "private" }
+                    })
+                } else {
+                    json!(true)
+                };
+                let payload = json!({
+                    "ok": true,
+                    "result": result
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let bot_secret = "123456789:AAFakeTestTokenForUnitTests0123456789";
+        let client =
+            TelegramClient::new(BotToken::new(bot_secret).unwrap(), Some(base.clone())).unwrap();
+        let pdf_bytes = b"%PDF-1.4\n\x00\x01\xffbinary-body";
+        client
+            .send_document(1111, None, None, Some("hi"), "report.pdf", pdf_bytes)
+            .await
+            .unwrap();
+
+        let err = client
+            .send_document(
+                1111,
+                None,
+                None,
+                None,
+                "huge.bin",
+                &vec![b'a'; MAX_DOCUMENT_BYTES + 1],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TelegramError::InvalidInput(_)), "{err:?}");
+
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let mut cfg = sample_config();
+        cfg.enabled = true;
+        cfg.mode = TelegramMode::Webhook;
+        cfg.webhook_secret = Some("whsec_test_secret_0123456789abcdef".to_string());
+        cfg.webhook_path_id = Some("path_test_1234".to_string());
+        cfg.api_base = base;
+        let hub =
+            TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+
+        // Empty or >50MiB rejected before sending.
+        assert!(
+            hub.notify_document(None, "a.pdf", b"", None, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            hub.notify_document(
+                None,
+                "huge.bin",
+                &vec![1u8; MAX_DOCUMENT_BYTES + 1],
+                None,
+                false
+            )
+            .await
+            .is_err()
+        );
+
+        // Default `None` routes only to ApprovalAdmins (`1111` and `-10012345`), NOT Notify `-10099999`.
+        let leak = "mht_deadbeefcafe0123456789abcdef";
+        let long_caption = format!(
+            "tok={bot_secret} secret={leak} <tag>& {}",
+            "🚀".repeat(1200)
+        );
+        let sent_default = hub
+            .notify_document(
+                None,
+                "../../evil name.pdf",
+                pdf_bytes,
+                Some(&long_caption),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent_default, vec![1111, -10012345]);
+
+        // Explicit Notify chat succeeds when `admin_only = false`, fails when `admin_only = true`.
+        assert!(
+            hub.notify_document(Some(-10099999), "note.txt", b"ok", None, true)
+                .await
+                .is_err()
+        );
+        let sent_notify = hub
+            .notify_document(Some(-10099999), "note.txt", b"ok", None, false)
+            .await
+            .unwrap();
+        assert_eq!(sent_notify, vec![-10099999]);
+
+        let calls = captured.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4);
+        let (_, headers0, body0) = &calls[0];
+        assert!(
+            headers0.iter().any(
+                |(k, v)| k == "content-type" && v.starts_with("multipart/form-data; boundary=")
+            )
+        );
+        let body0_lossy = String::from_utf8_lossy(body0);
+        assert!(body0_lossy.contains("Content-Type: application/octet-stream"));
+        assert!(!body0_lossy.contains("Content-Type: text/plain"));
+        assert!(body0.windows(pdf_bytes.len()).any(|w| w == pdf_bytes));
+
+        // Verify caption redaction, HTML escaping, filename sanitization, and <=1024-char cap on call 1.
+        let (_, _, body1) = &calls[1];
+        let body1_lossy = String::from_utf8_lossy(body1);
+        assert!(!body1_lossy.contains(bot_secret));
+        assert!(!body1_lossy.contains(leak));
+        assert!(body1_lossy.contains("filename=\"_.._evil_name.pdf\""));
+        assert!(body1_lossy.contains("&lt;tag&gt;&amp;"));
+        let cap_marker = "name=\"caption\"\r\n\r\n";
+        let cap_start = body1_lossy.find(cap_marker).unwrap() + cap_marker.len();
+        let cap_end = body1_lossy[cap_start..].find("\r\n--").unwrap() + cap_start;
+        let sent_cap = &body1_lossy[cap_start..cap_end];
+        assert!(
+            sent_cap.chars().count() <= 1024,
+            "len={}",
+            sent_cap.chars().count()
+        );
+
+        // Entity-boundary truncation check when caption consists of `&` / `<` near 1024 chars.
+        let ampersands = "&<".repeat(300);
+        hub.notify_document(Some(1111), "amp.txt", b"ok", Some(&ampersands), false)
+            .await
+            .unwrap();
+        let calls_after = captured.lock().unwrap().clone();
+        let body_amp = String::from_utf8_lossy(&calls_after.last().unwrap().2);
+        let amp_start = body_amp.find(cap_marker).unwrap() + cap_marker.len();
+        let amp_end = body_amp[amp_start..].find("\r\n--").unwrap() + amp_start;
+        let sent_amp = &body_amp[amp_start..amp_end];
+        assert!(sent_amp.chars().count() <= 1024);
+        assert!(
+            sent_amp.ends_with("&amp;") || sent_amp.ends_with("&lt;"),
+            "{sent_amp}"
+        );
+
+        hub.shutdown().await;
+    }
 }

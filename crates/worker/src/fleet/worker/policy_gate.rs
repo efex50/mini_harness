@@ -354,12 +354,11 @@ impl WorkerRuntime {
         Ok(())
     }
 
-    /// Applies the live local ceiling to paths already resolved by the confined guard.
+    /// Applies the live local ceiling to a canonical `target` already resolved by the confined guard.
     /// Policy updates, exact lease checks and consumption share the same lease lock.
     pub(super) fn gate_scoped_tool(
         &self,
         rule: WorkerRule,
-        root: &Path,
         target: &Path,
         reference: Option<&LeaseRef>,
         consume: bool,
@@ -378,8 +377,7 @@ impl WorkerRuntime {
                 .any(|p| p.starts_with(path) || path.starts_with(p))
         };
         let protected_target = match rule {
-            WorkerRule::Shell => overlaps(root),
-            WorkerRule::Traverse => overlaps(target),
+            WorkerRule::Shell | WorkerRule::Traverse => overlaps(target),
             _ => protected.iter().any(|p| target.starts_with(p)),
         };
         if protected_target {

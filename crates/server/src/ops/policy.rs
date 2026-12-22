@@ -193,7 +193,9 @@ pub(crate) fn project_approval(_surface: ServerSurface, args: &Value) -> Option<
 pub(crate) fn telegram_approval(surface: ServerSurface, args: &Value) -> Option<AdminLevel> {
     match surface {
         ServerSurface::Main => {
-            if !is_telegram_read_action(args) && main_raw_action(args) != "notify" {
+            if !is_telegram_read_action(args)
+                && !matches!(main_raw_action(args), "notify" | "send_document")
+            {
                 Some(AdminLevel::Admin)
             } else {
                 None
@@ -206,6 +208,13 @@ pub(crate) fn telegram_approval(surface: ServerSurface, args: &Value) -> Option<
                 Some(AdminLevel::Admin)
             }
         }
+    }
+}
+
+pub(crate) fn tg_send_approval(surface: ServerSurface, _args: &Value) -> Option<AdminLevel> {
+    match surface {
+        ServerSurface::Main => None,
+        ServerSurface::AdminMcp | ServerSurface::TelegramAdmin => Some(AdminLevel::Admin),
     }
 }
 
@@ -240,6 +249,6 @@ pub(crate) fn project_auto_safe(args: &Value) -> bool {
 pub(crate) fn telegram_auto_safe(args: &Value) -> bool {
     matches!(
         main_raw_action(args),
-        "status" | "get_commands" | "list" | "notify"
+        "status" | "get_commands" | "list" | "notify" | "send_document"
     )
 }

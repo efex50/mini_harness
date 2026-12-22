@@ -24,6 +24,7 @@ const FROZEN_MAIN_STATIC: &[&str] = &[
     "bug_report",
     "schedule",
     "diagnostics",
+    "tg_send",
     "telegram",
     "skill_read",
 ];
@@ -117,7 +118,13 @@ fn profile_names_parity() {
             ServerSurface::AdminMcp,
             SurfaceOffers::admin(admin_default, false)
         ),
-        vec!["admin_tokens", "admin_connections", "fleet", "inbox"]
+        vec![
+            "admin_tokens",
+            "admin_connections",
+            "fleet",
+            "inbox",
+            "tg_send"
+        ]
     );
     assert_eq!(
         profile_tool_names(
@@ -130,6 +137,7 @@ fn profile_names_parity() {
             "fleet",
             "ask_human",
             "inbox",
+            "tg_send",
         ]
     );
     assert_eq!(
@@ -142,6 +150,7 @@ fn profile_names_parity() {
             "admin_connections",
             "fleet",
             "inbox",
+            "tg_send",
             "telegram",
         ]
     );
@@ -156,6 +165,7 @@ fn profile_names_parity() {
             "fleet",
             "ask_human",
             "inbox",
+            "tg_send",
             "telegram",
         ]
     );
@@ -171,6 +181,7 @@ fn profile_names_parity() {
             "fleet",
             "ask_human",
             "inbox",
+            "tg_send",
         ]
     );
     assert_eq!(
@@ -184,6 +195,7 @@ fn profile_names_parity() {
             "fleet",
             "ask_human",
             "inbox",
+            "tg_send",
             "telegram",
         ]
     );
@@ -214,7 +226,13 @@ fn profile_names_parity() {
             AdminToolPolicy::default(),
             false,
             ServerSurface::AdminMcp,
-            vec!["admin_tokens", "admin_connections", "fleet", "inbox"],
+            vec![
+                "admin_tokens",
+                "admin_connections",
+                "fleet",
+                "inbox",
+                "tg_send",
+            ],
             vec!["ask_human", "telegram", "provision", "worker_read"],
         ),
         (
@@ -226,6 +244,7 @@ fn profile_names_parity() {
                 "admin_connections",
                 "fleet",
                 "inbox",
+                "tg_send",
                 "telegram",
             ],
             vec!["ask_human", "provision", "worker_read"],
@@ -240,6 +259,7 @@ fn profile_names_parity() {
                 "fleet",
                 "ask_human",
                 "inbox",
+                "tg_send",
             ],
             vec!["telegram", "provision", "worker_read"],
         ),
@@ -253,6 +273,7 @@ fn profile_names_parity() {
                 "fleet",
                 "ask_human",
                 "inbox",
+                "tg_send",
                 "telegram",
             ],
             vec!["provision", "worker_read"],
@@ -356,7 +377,7 @@ fn schemas_json_parity() {
     }
 
     let actual_main = schema_map(main_tool_schemas());
-    assert_eq!(actual_main.len(), 20);
+    assert_eq!(actual_main.len(), 21);
 
     let admin_map = schema_map(admin_tool_schemas_with_opts(ask_opts));
     assert_eq!(
@@ -413,6 +434,7 @@ fn read_only_classification_parity() {
         ("telegram", json!({ "action": "get_commands" }), true),
         ("telegram", json!({ "action": "list" }), true),
         ("telegram", json!({ "action": "notify" }), false),
+        ("telegram", json!({ "action": "send_document" }), false),
         ("telegram", json!({ "action": "set_commands" }), false),
         (
             "telegram",
@@ -490,6 +512,7 @@ fn read_only_classification_parity() {
         "bug_report",
         "schedule",
         "diagnostics",
+        "tg_send",
         "skill_read",
     ] {
         all_cases.push((tool, json!({}), false));
@@ -518,6 +541,7 @@ fn approval_classification_parity() {
         "bug_report",
         "schedule",
         "diagnostics",
+        "tg_send",
         "telegram",
         "skill_read",
     ] {
@@ -569,9 +593,15 @@ fn approval_classification_parity() {
         ("telegram", json!({ "action": "list" }), None),
         ("telegram", json!({}), None),
         ("telegram", json!({ "action": "notify" }), None),
+        ("telegram", json!({ "action": "send_document" }), None),
         (
             "telegram",
             json!({ "action": "NOTIFY" }),
+            Some(AdminLevel::Admin),
+        ),
+        (
+            "telegram",
+            json!({ "action": "SEND_DOCUMENT" }),
             Some(AdminLevel::Admin),
         ),
         (
@@ -601,6 +631,7 @@ fn approval_classification_parity() {
         "bug_report",
         "schedule",
         "diagnostics",
+        "tg_send",
         "skill_read",
         "ask_human",
         "fleet",
@@ -718,6 +749,17 @@ fn approval_classification_parity() {
         (
             "telegram",
             json!({ "action": "notify" }),
+            Some(AdminLevel::Admin),
+        ),
+        (
+            "telegram",
+            json!({ "action": "send_document" }),
+            Some(AdminLevel::Admin),
+        ),
+        ("tg_send", json!({}), Some(AdminLevel::Admin)),
+        (
+            "tg_send",
+            json!({ "dry_run": true }),
             Some(AdminLevel::Admin),
         ),
         (
@@ -894,6 +936,15 @@ fn main_approval_mode_parity_and_default_auto_all_coverage() {
         ),
         ("telegram", json!({ "action": "list" }), true, true, true),
         ("telegram", json!({ "action": "notify" }), true, true, true),
+        (
+            "telegram",
+            json!({ "action": "send_document" }),
+            true,
+            true,
+            true,
+        ),
+        ("tg_send", json!({}), true, true, true),
+        ("tg_send", json!({ "dry_run": true }), true, true, true),
         (
             "telegram",
             json!({ "action": "set_commands" }),
@@ -1486,6 +1537,71 @@ fn schema_action_enums_and_descriptions_match_registries() {
             assert_eq!(
                 listed_autonomous, expected_autonomous_writes,
                 "{surface:?} telegram autonomous clause: {desc}"
+            );
+        }
+    }
+
+    // tg_send
+    for (label, schema) in [
+        ("admin", &admin_map["tg_send"]),
+        ("tg_admin", &tg_admin_map["tg_send"]),
+        ("main", &main_map["tg_send"]),
+    ] {
+        let input = &schema["inputSchema"];
+        assert_eq!(
+            input["additionalProperties"],
+            json!(false),
+            "{label} tg_send"
+        );
+        let props = input["properties"].as_object().unwrap();
+        for expected_prop in [
+            "to",
+            "chat_id",
+            "message",
+            "files",
+            "worker_id",
+            "parse_mode",
+            "no_group",
+            "separate_message",
+            "silent",
+            "dry_run",
+            "timeout_secs",
+        ] {
+            assert!(
+                props.contains_key(expected_prop),
+                "{label} tg_send missing `{expected_prop}`"
+            );
+        }
+        for forbidden_prop in ["config", "env", "token", "api_url", "message_file"] {
+            assert!(
+                !props.contains_key(forbidden_prop),
+                "{label} tg_send must never expose `{forbidden_prop}`"
+            );
+        }
+        assert_eq!(
+            props["files"]["maxItems"],
+            json!(10),
+            "{label} tg_send files"
+        );
+        assert_eq!(
+            props["parse_mode"]["enum"],
+            json!(["Markdown", "MarkdownV2", "HTML"]),
+            "{label} tg_send parse_mode"
+        );
+        assert_eq!(props["timeout_secs"]["minimum"], json!(5));
+        assert_eq!(props["timeout_secs"]["maximum"], json!(120));
+    }
+
+    for (label, schema) in [
+        ("admin", &admin_map["telegram"]),
+        ("tg_admin", &tg_admin_map["telegram"]),
+        ("main", &main_map["telegram"]),
+    ] {
+        let props = schema["inputSchema"]["properties"].as_object().unwrap();
+        for expected_prop in ["path", "worker_id", "caption", "filename"] {
+            assert!(
+                props.contains_key(expected_prop),
+                "{label} telegram missing `{expected_prop}`"
             );
         }
     }

@@ -24,8 +24,9 @@ use crate::acp::types::{
 use crate::admin::auth::AdminPrincipal;
 use crate::admin::tools::{
     ADMIN_BRIDGE_SECRET_ENV, ADMIN_MCP_PROFILE_ENV, ADMIN_MCP_SERVER_NAME, ADMIN_MCP_TELEGRAM_ENV,
-    ASK_HUMAN_TOOL_NAME, AdminMcpOptions, TELEGRAM_TOOL_NAME, exec_telegram_tool,
-    is_admin_mcp_tool, is_admin_tool_read_only,
+    ASK_HUMAN_TOOL_NAME, AdminMcpOptions, TELEGRAM_TOOL_NAME, TG_SEND_TOOL_NAME,
+    exec_telegram_tool, exec_tg_send, is_admin_mcp_tool, is_admin_tool_read_only,
+    telegram_audit_detail, tg_send_audit_detail,
 };
 use crate::config::{BackendPreset, resolve_backend_command};
 use crate::fleet::ctl::{
