@@ -402,8 +402,12 @@ async fn control_drain_undrain_and_exit_codes() {
 }
 
 /// The ACP worker and the ACP-less worker word the AutoRead refusal differently.
-fn refused_by_permission(output: &str) -> bool {
-    output.contains("permission denied") || output.contains("denied in permission mode")
+fn auto_read_refusal(tool: &str) -> String {
+    if cfg!(feature = "acp") {
+        format!("permission denied for {tool} in non-interactive mode")
+    } else {
+        format!("tool '{tool}' requires approval; denied in permission mode 'auto-read'")
+    }
 }
 
 #[tokio::test]
@@ -418,7 +422,7 @@ async fn auto_read_worker_refuses_shell_and_edit_even_with_permission_override()
             json!({
                 "name": "shell",
                 "arguments": {
-                    "command": "echo pwned",
+                    "command": "echo pwned > marker.txt",
                     "permission": "auto-all"
                 }
             }),
@@ -426,7 +430,9 @@ async fn auto_read_worker_refuses_shell_and_edit_even_with_permission_override()
         .await
         .unwrap();
     assert_eq!(shell_res["isError"], true);
-    assert!(refused_by_permission(shell_res["output"].as_str().unwrap()));
+    let out = shell_res["output"].as_str().unwrap();
+    assert!(out.contains(&auto_read_refusal("shell")), "{out}");
+    assert!(!dir.path().join("marker.txt").exists());
 
     let edit_res = peer
         .request(
@@ -444,7 +450,8 @@ async fn auto_read_worker_refuses_shell_and_edit_even_with_permission_override()
         .await
         .unwrap();
     assert_eq!(edit_res["isError"], true);
-    assert!(refused_by_permission(edit_res["output"].as_str().unwrap()));
+    let out = edit_res["output"].as_str().unwrap();
+    assert!(out.contains(&auto_read_refusal("edit")), "{out}");
     assert!(!dir.path().join("evil.txt").exists());
 
     task.abort();
@@ -538,9 +545,9 @@ async fn injected_cwd_and_allow_outside_are_ignored() {
     std::fs::write(ws.join("ws.txt"), "inside\n").unwrap();
     std::fs::write(outside.join("secret.txt"), "outside\n").unwrap();
 
-    let mut cfg = test_worker_config(ws, PermissionMode::AutoRead);
+    let mut cfg = test_worker_config(ws.clone(), PermissionMode::AutoRead);
     cfg.allow_prompt = false;
-    let (peer, task) = spawn_test_runtime(cfg).await;
+    let (peer, task, rt) = spawn_test_runtime_rt(cfg).await;
 
     // Injected cwd/allow_outside on ToolCallParams must be ignored.
     let res = peer
@@ -621,6 +628,40 @@ async fn injected_cwd_and_allow_outside_are_ignored() {
     }))
     .unwrap();
     assert_eq!(parsed_run.task_id, "t1");
+    // The injected keys leave the worker root, and with it the task workspace, unchanged.
+    assert_eq!(rt.guard.root(), ws.canonicalize().unwrap());
+    // A run task may request outside access, but the local flag decides.
+    #[cfg(feature = "acp")]
+    {
+        assert!(parsed_run.allow_outside_workspace);
+        let (cwd, allow_outside) =
+            fleet_task::task_workspace(&rt.guard, &parsed_run, rt.cfg.allow_outside_workspace)
+                .unwrap();
+        assert_eq!(cwd, ws.canonicalize().unwrap());
+        assert!(!allow_outside);
+        // Control: the local flag opens it, but never for a confined project task.
+        std::fs::create_dir(ws.join("p")).unwrap();
+        let mut project_run = parsed_run;
+        project_run.subdir = Some("p".into());
+        let (cwd, open) = fleet_task::task_workspace(&rt.guard, &project_run, true).unwrap();
+        assert_eq!(cwd, ws.canonicalize().unwrap().join("p"));
+        assert!(open);
+        project_run.confined = true;
+        let (_, open) = fleet_task::task_workspace(&rt.guard, &project_run, true).unwrap();
+        assert!(!open);
+        let task_guard = WorkspaceGuard::with_scope(
+            rt.guard.root().to_path_buf(),
+            allow_outside,
+            ScopeSet::new(),
+        )
+        .unwrap();
+        assert!(task_guard.resolve_existing("ws.txt").is_ok());
+        assert!(
+            task_guard
+                .resolve_existing("../outside/secret.txt")
+                .is_err()
+        );
+    }
 
     task.abort();
 }
@@ -2218,25 +2259,34 @@ async fn ask_mode_exec_routes_to_remote_approval() {
 async fn exec_approval_times_out_to_deny() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Ask);
-    let (peer, mut peer_rx, task, _rt) = spawn_test_runtime_with_peer_requests(cfg).await;
-    // Hold the request without answering so the client-side timeout fires.
-    let holder = tokio::spawn(async move {
-        if let Some(req) = peer_rx.recv().await {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            drop(req);
-        }
-    });
-    let approved = WorkerRuntime::request_remote_exec_approval_with_timeout(
-        &peer,
-        "exec:timeout".to_string(),
-        "exec: sleep".to_string(),
-        "sleep 1".to_string(),
-        crate::fleet::proto::APPROVAL_MIN_TIMEOUT_SECS,
-        Duration::from_millis(100),
-    )
-    .await;
+    let (_peer, mut peer_rx, task, rt) = spawn_test_runtime_with_peer_requests(cfg).await;
+    let transport_timeout = Duration::from_millis(200);
+    let started = tokio::time::Instant::now();
+    // The request is received and held unanswered, so only the timeout can resolve it.
+    let (approved, req) = tokio::join!(
+        WorkerRuntime::request_remote_exec_approval_with_timeout(
+            &rt.rpc,
+            "exec:timeout".to_string(),
+            "exec: sleep".to_string(),
+            "sleep 1".to_string(),
+            crate::fleet::proto::APPROVAL_MIN_TIMEOUT_SECS,
+            transport_timeout,
+        ),
+        tokio::time::timeout(Duration::from_secs(2), peer_rx.recv()),
+    );
+    let req = req
+        .expect("approval request must arrive")
+        .expect("peer channel open");
+    assert_eq!(req.method, "fleet/permission_request");
+    assert_eq!(req.params["task_id"], "exec:timeout");
+    assert_eq!(req.params["kind"], "exec");
     assert!(!approved, "approval must default to deny on timeout");
-    let _ = tokio::time::timeout(Duration::from_secs(2), holder).await;
+    assert!(
+        started.elapsed() >= transport_timeout,
+        "denied before the deadline: {:?}",
+        started.elapsed()
+    );
+    drop(req);
     task.abort();
 }
 
@@ -2494,11 +2544,13 @@ async fn scoped_tool_rejects_invalid_frames_and_respects_allowlist() {
     cfg.allow_tools = Some(vec!["ls".into()]);
     let (peer, task) = spawn_test_runtime(cfg).await;
     let base = scoped_read(".", "file.txt");
-    let blocked = peer
-        .request(METHOD_TOOL_PREFLIGHT_V1, base.clone())
-        .await
-        .unwrap();
-    assert_eq!(blocked["isError"], true, "{blocked}");
+    assert_scoped_denied_both(&peer, &base, "tool 'read' is disabled on this worker").await;
+    // Control: the allowed tool passes the same gate.
+    let allowed = scoped_tool_request("ls", ".", json!({}));
+    let preflight = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &allowed).await;
+    assert_eq!(preflight, json!({"output": "", "isError": false}));
+    let listed = scoped_tool_result(&peer, METHOD_TOOL_CALL_V1, &allowed).await;
+    assert!(scoped_output(&listed).contains("file.txt"), "{listed}");
 
     for name in [
         "worker_read",
@@ -2562,7 +2614,7 @@ async fn scoped_tool_preflight_preserves_exact_lease_and_execution_spends_one_us
         .request(METHOD_TOOL_PREFLIGHT_V1, request.clone())
         .await
         .unwrap();
-    assert_eq!(result["isError"], true, "{result}");
+    assert_scoped_denied(&result, "no active lease for `files.read`");
 
     request["lease"]["task_id"] = json!("t1");
     let mut denied_path = request.clone();
@@ -2598,23 +2650,28 @@ async fn scoped_tool_preflight_preserves_exact_lease_and_execution_spends_one_us
             .count(),
         1
     );
-    assert!(
-        results
-            .iter()
-            .any(|result| result["output"].as_str().unwrap().contains("hello"))
-    );
+    for result in &results {
+        if result["isError"] == false {
+            assert!(scoped_output(result).contains("hello"), "{result}");
+        } else {
+            assert_scoped_denied(result, "no active lease for `files.read`");
+        }
+    }
 
     let exhausted = peer
         .request(METHOD_TOOL_PREFLIGHT_V1, request.clone())
         .await
         .unwrap();
-    assert_eq!(exhausted["isError"], true, "{exhausted}");
+    assert_scoped_denied(&exhausted, "no active lease for `files.read`");
     request["lease"] = json!({"task_id": "t2", "principal": "user:alice", "lease_id": "r2"});
+    // r2 is usable until it is revoked.
+    let live = scoped_tool_result(&peer, METHOD_TOOL_PREFLIGHT_V1, &request).await;
+    assert_eq!(live, json!({"output": "", "isError": false}));
     peer.request("worker/lease_revoke", json!({"lease_id": "r2"}))
         .await
         .unwrap();
     let revoked = peer.request(METHOD_TOOL_CALL_V1, request).await.unwrap();
-    assert_eq!(revoked["isError"], true, "{revoked}");
+    assert_scoped_denied(&revoked, "no active lease for `files.read`");
     let audit = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
     assert_eq!(audit.matches("\"lease_used\"").count(), 1);
     task.abort();
@@ -3117,8 +3174,17 @@ async fn policy_denies_free_access_and_gates_paths_with_leases() {
             .contains("allow_free_exec")
     );
     let search = json!({ "name": "search", "arguments": { "query": "s3cret" } });
-    rpc_err(&peer, "harness/tool_call", search).await;
-    rpc_err(&peer, "sessions/list", json!({})).await;
+    let err = rpc_err(&peer, "harness/tool_call", search).await;
+    assert!(
+        err.contains("denied by worker policy: recursive listing/search is not allowed"),
+        "{err}"
+    );
+    // The policy gate answers first, also where the ACP-less build lacks the method.
+    let err = rpc_err(&peer, "sessions/list", json!({})).await;
+    assert!(
+        err.contains("denied by worker policy: agent access is not allowed"),
+        "{err}"
+    );
 
     // U3 cannot lift the ceiling.
     let mut managed = test_worker_config(_work.path().to_path_buf(), PermissionMode::AutoRead);
@@ -3170,7 +3236,14 @@ async fn policy_denies_free_access_and_gates_paths_with_leases() {
     // A wrong owner cannot use it.
     let mut stolen = read.clone();
     stolen["lease"] = json!({ "task_id": "t1", "principal": "user:eve", "lease_id": "r1" });
-    rpc_err(&peer, "files/read", stolen).await;
+    let err = rpc_err(&peer, "files/read", stolen.clone()).await;
+    assert!(
+        err.contains("denied by worker policy: no active lease for `files.read`"),
+        "{err}"
+    );
+    // Control: the same request with the owner's reference is served.
+    stolen["lease"]["principal"] = json!("user:alice");
+    assert_eq!(peer.request("files/read", stolen).await.unwrap()["size"], 5);
 
     let ended = peer
         .request("worker/task_ended", json!({ "task_id": "t1" }))
@@ -3320,7 +3393,7 @@ async fn named_actions_leases_revocation_and_disconnect() {
 
 #[tokio::test]
 async fn signed_policy_updates_only() {
-    let (_work, state, mut cfg, _root) = policy_config(BASE_POLICY);
+    let (_work, state, mut cfg, root) = policy_config(BASE_POLICY);
     let keys = state.path().join("keys");
     std::fs::create_dir(&keys).unwrap();
     let (pkcs8, public) = generate_ed25519_keypair().unwrap();
@@ -3332,23 +3405,49 @@ async fn signed_policy_updates_only() {
         .await
         .unwrap();
 
-    let new_policy = "serial = 2\nallow_scope_leases = true\n";
-    rpc_err(
-        &peer,
-        "worker/policy_update",
-        json!({ "payload": b64_encode(new_policy.as_bytes()) }),
-    )
-    .await;
-    let envelope = harness_core::policy::sign_policy_envelope(
-        &pkcs8,
-        "ops",
-        "test-worker",
-        new_policy,
-        now_ms() / 1000,
-        600,
-    )
-    .unwrap();
-    let envelope = serde_json::to_value(envelope).unwrap();
+    // Same paths and leases, without the actions: only revocation can block the read below.
+    let new_policy = BASE_POLICY
+        .split("[actions")
+        .next()
+        .unwrap()
+        .replace("serial = 1", "serial = 2\nallow_scope_leases = true")
+        .replace("ROOT", root.to_str().unwrap());
+    let new_policy = new_policy.as_str();
+    let old_policy = std::fs::read_to_string(&policy_path).unwrap();
+    let sign = |key: &[u8]| {
+        let envelope = harness_core::policy::sign_policy_envelope(
+            key,
+            "ops",
+            "test-worker",
+            new_policy,
+            now_ms() / 1000,
+            600,
+        )
+        .unwrap();
+        serde_json::to_value(envelope).unwrap()
+    };
+    let (foreign_pkcs8, _) = generate_ed25519_keypair().unwrap();
+    for (update, expected) in [
+        (
+            json!({ "payload": b64_encode(new_policy.as_bytes()) }),
+            "unsigned or malformed policy envelope",
+        ),
+        (sign(&foreign_pkcs8), "policy signature verification failed"),
+    ] {
+        let err = rpc_err(&peer, "worker/policy_update", update).await;
+        assert!(err.contains(expected), "{err}");
+        let active = rt.host.as_deref().unwrap().policy();
+        assert_eq!(active.serial, 1);
+        assert!(!active.allow_scope_leases);
+        assert_eq!(std::fs::read_to_string(&policy_path).unwrap(), old_policy);
+    }
+    let read = json!({ "path": "pub/a.txt", "offset": 0, "len": 5 });
+    assert_eq!(
+        peer.request("files/read", read.clone()).await.unwrap()["size"],
+        5
+    );
+
+    let envelope = sign(&pkcs8);
     let applied = peer
         .request("worker/policy_update", envelope.clone())
         .await
@@ -3359,20 +3458,21 @@ async fn signed_policy_updates_only() {
     let err = rpc_err(&peer, "worker/policy_update", envelope).await;
     assert!(err.contains("replay"), "{err}");
     // The new policy is in force and old leases are gone.
-    rpc_err(
-        &peer,
-        "files/read",
-        json!({ "path": "pub/a.txt", "offset": 0, "len": 5 }),
-    )
-    .await;
-    rpc_err(
+    let err = rpc_err(&peer, "files/read", read.clone()).await;
+    assert!(err.contains("no active lease for `files.read`"), "{err}");
+    peer.request("worker/lease_grant", test_lease("r2", "t2", "files.read"))
+        .await
+        .unwrap();
+    assert_eq!(peer.request("files/read", read).await.unwrap()["size"], 5);
+    let err = rpc_err(
         &peer,
         "worker/action",
         json!({ "action": "greet", "params": { "who": "x" } }),
     )
     .await;
+    assert!(err.contains("unknown action `greet`"), "{err}");
     let log = std::fs::read_to_string(state.path().join("audit.jsonl")).unwrap();
-    assert!(log.contains("policy_rejected"));
+    assert_eq!(log.matches("\"policy_rejected\"").count(), 3);
     task.abort();
 }
 
@@ -3381,9 +3481,36 @@ async fn without_policy_actions_and_leases_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::AutoAll);
     let (peer, task) = spawn_test_runtime(cfg).await;
-    rpc_err(&peer, "worker/action", json!({ "action": "x" })).await;
-    rpc_err(&peer, "worker/lease_grant", test_lease("l", "t", "shell")).await;
-    rpc_err(&peer, "worker/policy_update", json!({})).await;
+    let (pkcs8, _) = generate_ed25519_keypair().unwrap();
+    let envelope = harness_core::policy::sign_policy_envelope(
+        &pkcs8,
+        "ops",
+        "test-worker",
+        "serial = 2\n",
+        now_ms() / 1000,
+        600,
+    )
+    .unwrap();
+    for (method, params, expected) in [
+        (
+            "worker/action",
+            json!({ "action": "x" }),
+            "named actions need a local policy (--policy-file)",
+        ),
+        (
+            "worker/lease_grant",
+            test_lease("l", "t", "shell"),
+            "leases need a local policy (--policy-file)",
+        ),
+        (
+            "worker/policy_update",
+            serde_json::to_value(envelope).unwrap(),
+            "this worker has no local policy (--policy-file)",
+        ),
+    ] {
+        let err = rpc_err(&peer, method, params).await;
+        assert!(err.contains(expected), "{method}: {err}");
+    }
     task.abort();
 }
 
@@ -3412,6 +3539,14 @@ fn grant_params(id: &str, path: &Path, access: &str, origin: &str) -> Value {
     }})
 }
 
+fn audit_details<'a>(entries: &'a [Value], event: &str) -> Vec<&'a Value> {
+    entries
+        .iter()
+        .filter(|e| e["event"] == event)
+        .map(|e| &e["detail"])
+        .collect()
+}
+
 #[tokio::test]
 async fn scope_grant_respects_local_ceiling_and_is_audited() {
     let base = tempfile::tempdir().unwrap();
@@ -3433,20 +3568,50 @@ async fn scope_grant_respects_local_ceiling_and_is_audited() {
             .contains("not active")
     );
     let (scope, _rx) = insert_active_task(&rt, "t1").await;
-    for bad in [
-        grant_params("w", &projb, "write", "human"),
-        grant_params("o", &outside, "read", "human"),
-        grant_params("r", &ws, "read", "human"),
-        grant_params("p", &ws.join("state"), "read", "human"),
-        grant_params("x", &projb, "read", "parent"),
-    ] {
-        rpc_err(&peer, "scope/grant", bad).await;
+    let denials = [
+        (
+            grant_params("w", &projb, "write", "human"),
+            "access exceeds this worker's --max-project-escape",
+        ),
+        (
+            grant_params("o", &outside, "read", "human"),
+            "path must be strictly inside the worker root",
+        ),
+        (
+            grant_params("r", &ws, "read", "human"),
+            "path must be strictly inside the worker root",
+        ),
+        (
+            grant_params("p", &ws.join("state"), "read", "human"),
+            "path overlaps a protected worker file",
+        ),
+        (
+            grant_params("x", &projb, "read", "parent"),
+            "grant origin must be `project` or `human`",
+        ),
+    ];
+    for (bad, reason) in &denials {
+        let err = rpc_err(&peer, "scope/grant", bad.clone()).await;
+        assert!(err.contains(reason), "{err}");
     }
     assert!(scope.active_grants().is_empty());
     peer.request("scope/grant", ok).await.unwrap();
     assert_eq!(scope.active_grants().len(), 1);
     let log = std::fs::read_to_string(outside.join("audit.jsonl")).unwrap();
-    assert!(log.contains("scope_granted") && log.contains("scope_denied"));
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let denied = audit_details(&entries, "scope_denied");
+    assert_eq!(denied.len(), denials.len(), "{log}");
+    for ((bad, reason), detail) in denials.iter().zip(denied) {
+        assert_eq!(detail["grant_id"], bad["grant"]["grant_id"], "{log}");
+        assert_eq!(detail["path"], bad["grant"]["path"], "{log}");
+        assert_eq!(detail["reason"], *reason, "{log}");
+    }
+    let granted = audit_details(&entries, "scope_granted");
+    assert_eq!(granted.len(), 1, "{log}");
+    assert_eq!(granted[0]["grant_id"], "g1");
     task.abort();
 }
 
@@ -3516,14 +3681,22 @@ async fn escalation_stays_below_the_local_ceiling() {
     cfg.identity_file = Some(outside.join("identity.json"));
     let (_peer, mut peer_rx, task, rt) = spawn_test_runtime_with_peer_requests(cfg).await;
     let (scope, _rx) = insert_active_task(&rt, "t1").await;
+    // Records and allows everything, so a leaked request would show up below.
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        while let Some(req) = peer_rx.recv().await {
-            // Only the one request within the ceiling may reach the server.
-            assert_eq!(req.params["kind"], "scope");
-            assert_eq!(req.params["access"], "read");
-            assert_eq!(req.params["level"], "L2");
-            let _ = req.responder.ok(json!({ "decision": "allow" })).await;
+        let mut seen = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                maybe_req = peer_rx.recv() => {
+                    let Some(req) = maybe_req else { break };
+                    seen.push((req.method.clone(), req.params.clone()));
+                    let _ = req.responder.ok(json!({ "decision": "allow" })).await;
+                }
+                _ = &mut stop_rx => break,
+            }
         }
+        seen
     });
     let escalator = escalation::FleetEscalator {
         rt: Arc::clone(&rt),
@@ -3566,10 +3739,21 @@ async fn escalation_stays_below_the_local_ceiling() {
         .await;
     assert!(matches!(refused, EscalationDecision::Deny { .. }));
 
-    drop(escalator);
+    // Every escalation has resolved, so all of its requests have already been received.
+    let _ = stop_tx.send(());
+    let seen = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("responder must stop")
+        .unwrap();
+    // Only the one request within the ceiling may reach the server.
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let (method, params) = &seen[0];
+    assert_eq!(method, "fleet/permission_request");
+    assert_eq!(params["kind"], "scope");
+    assert_eq!(params["access"], "read");
+    assert_eq!(params["level"], "L2");
+    assert_eq!(params["path_canon"], projb.display().to_string());
     task.abort();
-    drop(rt);
-    server.abort();
     let log = std::fs::read_to_string(outside.join("audit.jsonl")).unwrap();
     assert!(log.contains("scope_granted"));
 }
@@ -3766,7 +3950,7 @@ fn worker_rule_and_read_classification_derive_from_descriptors() {
 async fn worker_lite_rejects_acp_tools_and_enforces_read_policy() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("ok.txt"), "hello\n").unwrap();
-    std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(dir.path().join(".env"), "SECRET=env-sentinel-value\n").unwrap();
 
     // Even when allow_tools lists ACP tools, worker-lite rejects them and allows descriptor read.
     let mut cfg = test_worker_config(dir.path().to_path_buf(), PermissionMode::Plan);
@@ -3811,8 +3995,15 @@ async fn worker_lite_rejects_acp_tools_and_enforces_read_policy() {
         .await
         .unwrap();
     assert_eq!(secret["isError"], true);
-    let out = secret["output"].as_str().unwrap().to_ascii_lowercase();
-    assert!(out.contains("secret"));
+    let out = secret["output"].as_str().unwrap();
+    assert!(
+        out.contains("refusing access to secret file `.env`"),
+        "{out}"
+    );
+    assert!(
+        !secret.to_string().contains("env-sentinel-value"),
+        "{secret}"
+    );
     task.abort();
 
     // In lite Ask mode, non-shell calls (including read) are denied; only exec approvals forward.
@@ -4134,15 +4325,27 @@ async fn worker_tg_sink_sends_resolves_times_out_and_cleans_up() {
     );
     assert!(lock_or_recover(&pending, "test").is_empty());
 
-    // Dropping an in-flight future cleans up its pending entry.
-    let sink_arc = Arc::new(sink);
-    let sink_task = Arc::clone(&sink_arc);
+    // Dropping an in-flight future cleans up its pending entry. The long timeout ensures
+    // that only the abort can end this send.
+    let sink_task = tg_relay::WorkerTgSink::new(
+        OriginRef::generate().unwrap(),
+        tx.clone(),
+        Arc::clone(&pending),
+        Arc::clone(&next_req_id),
+    )
+    .with_timeout(Duration::from_secs(30));
     let handle = tokio::spawn(async move {
-        let _ = TgReplySink::send(sink_task.as_ref(), "aborted".to_string()).await;
+        let _ = TgReplySink::send(&sink_task, "aborted".to_string()).await;
     });
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !lock_or_recover(&pending, "test").contains_key(&4) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request 4 must become pending");
     handle.abort();
-    let _ = handle.await;
+    assert!(handle.await.unwrap_err().is_cancelled());
     assert!(lock_or_recover(&pending, "test").is_empty());
 
     responder.await.unwrap();

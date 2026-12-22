@@ -205,6 +205,30 @@ pub(super) fn build_task_scope(params: &RunTaskParams) -> ScopeSet {
     scope
 }
 
+/// Directory of a task and whether it may leave it. A project (subdir) task stays confined unless
+/// both project policy and worker flag opt in; a `confined` task never leaves its directory.
+#[cfg(feature = "acp")]
+pub(super) fn task_workspace(
+    root: &WorkspaceGuard,
+    params: &RunTaskParams,
+    worker_allows_outside: bool,
+) -> Result<(PathBuf, bool), String> {
+    let cwd = match params.subdir.as_deref() {
+        Some(rel) => {
+            scope::resolve_subdir(root, rel).map_err(|err| format!("invalid subdir: {err:#}"))?
+        }
+        None => root.root().to_path_buf(),
+    };
+    let in_subdir = params.subdir.is_some();
+    let allow_outside = !(in_subdir && params.confined)
+        && scope::task_allow_outside(
+            in_subdir,
+            params.allow_outside_workspace,
+            worker_allows_outside,
+        );
+    Ok((cwd, allow_outside))
+}
+
 /// Preconditions of a confined task: a project directory and a working sandbox.
 #[cfg(feature = "acp")]
 pub(super) fn check_confined_task(params: &RunTaskParams, bwrap: bool) -> Result<(), String> {
@@ -537,30 +561,11 @@ async fn execute_fleet_task_inner(
         .get(&params.task_id)
         .map(|e| e.scope.clone())
         .unwrap_or_default();
-    // A project (subdir) task stays confined unless both project policy and worker flag opt in.
-    // A `confined` task never leaves its directory, whatever the flags say.
-    let (cwd, allow_outside) = match params.subdir.as_deref() {
-        Some(rel) => match scope::resolve_subdir(&rt.guard, rel) {
-            Ok(dir) => (
-                dir,
-                !params.confined
-                    && scope::task_allow_outside(
-                        true,
-                        params.allow_outside_workspace,
-                        rt.cfg.allow_outside_workspace,
-                    ),
-            ),
-            Err(err) => return (None, Some(format!("invalid subdir: {err:#}"))),
-        },
-        None => (
-            rt.guard.root().to_path_buf(),
-            scope::task_allow_outside(
-                false,
-                params.allow_outside_workspace,
-                rt.cfg.allow_outside_workspace,
-            ),
-        ),
-    };
+    let (cwd, allow_outside) =
+        match task_workspace(&rt.guard, &params, rt.cfg.allow_outside_workspace) {
+            Ok(workspace) => workspace,
+            Err(err) => return (None, Some(err)),
+        };
     let task_guard =
         match WorkspaceGuard::with_scope(cwd.clone(), allow_outside, task_scope.clone()) {
             Ok(guard) => guard,
