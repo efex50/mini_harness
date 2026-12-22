@@ -835,55 +835,50 @@ fn append_stream_sections(
     }
 }
 
-/// Resolve the git directories a linked worktree needs inside a sandbox.
+/// Resolve the git directories a linked worktree needs inside a sandbox: its private gitdir and
+/// the main repository's `.git`.
 ///
-/// A worktree's .git is a regular file containing "gitdir: <path>"; the linked gitdir
-/// often lives under the main repository's .git/worktrees/<name>, and its commondir
-/// file points back at the main .git directory. Both must be visible for git to work.
+/// The workspace's `.git` file is agent-writable, so its `gitdir:` line proves nothing. The
+/// directories are returned only for a worktree the main repository itself registered:
+/// `<common>/worktrees/<name>` whose own `gitdir` file points back at this workspace. Anything
+/// inside the workspace is already visible and is never returned, because binding it again would
+/// lift the read-only protections below it.
 pub fn resolve_worktree_git_dirs(workspace_root: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let dot_git = workspace_root.join(".git");
-    let Ok(metadata) = std::fs::symlink_metadata(&dot_git) else {
-        return dirs;
-    };
-    if !metadata.is_file() {
-        return dirs;
-    }
-    let Ok(contents) = std::fs::read_to_string(&dot_git) else {
-        return dirs;
-    };
-    let Some(raw_gitdir) = contents.trim().strip_prefix("gitdir:") else {
-        return dirs;
-    };
-    let raw_gitdir = raw_gitdir.trim();
-    if raw_gitdir.is_empty() {
-        return dirs;
-    }
-
-    let gitdir = resolve_git_path(workspace_root, raw_gitdir);
-    dirs.push(gitdir.clone());
-
-    let commondir_file = gitdir.join("commondir");
-    if let Ok(contents) = std::fs::read_to_string(&commondir_file) {
-        let raw_common = contents.trim();
-        if !raw_common.is_empty() {
-            let common = resolve_git_path(&gitdir, raw_common);
-            if !dirs.contains(&common) {
-                dirs.push(common);
-            }
-        }
-    }
-    dirs
+    registered_worktree(workspace_root)
+        .map(|(gitdir, common)| vec![gitdir, common])
+        .unwrap_or_default()
 }
 
-fn resolve_git_path(base: &Path, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    std::fs::canonicalize(&joined).unwrap_or(joined)
+fn registered_worktree(workspace_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let root = std::fs::canonicalize(workspace_root).ok()?;
+    let dot_git = root.join(".git");
+    if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let contents = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = canonical_git_path(&root, contents.trim().strip_prefix("gitdir:")?)?;
+    let common = canonical_git_path(
+        &gitdir,
+        &std::fs::read_to_string(gitdir.join("commondir")).ok()?,
+    )?;
+    let back = canonical_git_path(
+        &gitdir,
+        &std::fs::read_to_string(gitdir.join("gitdir")).ok()?,
+    )?;
+    let registered = back == dot_git
+        && gitdir.parent()? == common.join("worktrees")
+        && common.join("HEAD").is_file()
+        && common.join("objects").is_dir();
+    let overlaps = common.starts_with(&root) || root.starts_with(&common);
+    (registered && !overlaps).then_some((gitdir, common))
+}
+
+fn canonical_git_path(base: &Path, raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(base.join(raw)).ok()
 }
 
 fn worktree_git_bind_args(workspace_root: &Path) -> Vec<OsString> {
@@ -891,9 +886,33 @@ fn worktree_git_bind_args(workspace_root: &Path) -> Vec<OsString> {
     for dir in resolve_worktree_git_dirs(workspace_root) {
         args.push(OsString::from("--bind"));
         args.push(dir.clone().into_os_string());
-        args.push(dir.into_os_string());
+        args.push(dir.clone().into_os_string());
+        // A hook or config written here would run with the next git command on the host.
+        args.extend(git_exec_path_bind_args(&dir, ["hooks", "config"]));
     }
     args
+}
+
+/// Read-only binds for the existing `rels` below `base`. A symlink is skipped: its target may lie
+/// anywhere on the host and must not be mounted into the sandbox.
+fn git_exec_path_bind_args(base: &Path, rels: [&str; 2]) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for rel in rels {
+        if exists_without_symlinks(base, Path::new(rel)) {
+            let path = base.join(rel).into_os_string();
+            args.extend([OsString::from("--ro-bind"), path.clone(), path]);
+        }
+    }
+    args
+}
+
+/// Whether `base/rel` exists and no component below `base` is a symlink.
+fn exists_without_symlinks(base: &Path, rel: &Path) -> bool {
+    let mut path = base.to_path_buf();
+    rel.components().all(|part| {
+        path.push(part);
+        std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink())
+    })
 }
 
 const PROTECTED_SKILL_DIRS: &[&str] = &[".mini_harness/skills", ".mini_harness/manager/skills"];
@@ -954,7 +973,7 @@ fn protected_skill_bind_args(workspace_root: &Path, protect_absent: bool) -> Vec
     let mut empty_src: Option<Option<PathBuf>> = None;
     for rel in PROTECTED_SKILL_DIRS {
         let protected = workspace_root.join(rel);
-        if protected.exists() {
+        if exists_without_symlinks(workspace_root, Path::new(rel)) {
             args.push(OsString::from("--ro-bind"));
             args.push(protected.as_os_str().to_owned());
             args.push(protected.into_os_string());
@@ -1161,6 +1180,18 @@ fn resolv_conf_source(etc: &Path) -> PathBuf {
         .unwrap_or_else(|| etc.to_path_buf())
 }
 
+/// Public system data that common tools need (TLS trust store on RPM-based hosts, library cache,
+/// fonts, time zone). Never credentials or private keys.
+const PUBLIC_ETC_PATHS: &[&str] = &[
+    "/etc/pki/tls/certs",
+    "/etc/pki/tls/openssl.cnf",
+    "/etc/pki/ca-trust",
+    "/etc/crypto-policies",
+    "/etc/ld.so.cache",
+    "/etc/fonts",
+    "/etc/localtime",
+];
+
 /// Read-only system directories and the private `/dev`, `/proc` and `/tmp` of every sandbox.
 fn system_bind_args() -> Vec<OsString> {
     let mut args = vec![
@@ -1206,20 +1237,11 @@ fn system_bind_args() -> Vec<OsString> {
         "/tmp",
     ];
     args.extend(fixed.iter().map(OsString::from));
+    for path in PUBLIC_ETC_PATHS {
+        args.extend(["--ro-bind-try", path, path].map(OsString::from));
+    }
     args
 }
-
-/// Public system data that common tools need in a confined sandbox (TLS trust store on
-/// RPM-based hosts, library cache, fonts, time zone). Never credentials or private keys.
-const CONFINED_ETC_PATHS: &[&str] = &[
-    "/etc/pki/tls/certs",
-    "/etc/pki/tls/openssl.cnf",
-    "/etc/pki/ca-trust",
-    "/etc/crypto-policies",
-    "/etc/ld.so.cache",
-    "/etc/fonts",
-    "/etc/localtime",
-];
 
 fn require_bwrap_for_confined(confined: bool, bwrap: bool) -> anyhow::Result<()> {
     if confined && !bwrap {
@@ -1238,9 +1260,6 @@ fn build_confined_bwrap_fs_args(
     masked_files: &[PathBuf],
 ) -> anyhow::Result<Vec<OsString>> {
     let mut args = system_bind_args();
-    for path in CONFINED_ETC_PATHS {
-        args.extend(["--ro-bind-try", path, path].map(OsString::from));
-    }
     args.push(OsString::from("--bind"));
     args.push(root.as_os_str().to_owned());
     args.push(root.as_os_str().to_owned());
@@ -1321,14 +1340,7 @@ fn workspace_bind_args(root: &Path, writable: bool) -> Vec<OsString> {
         root.as_os_str().to_owned(),
         root.as_os_str().to_owned(),
     ];
-    for rel in [".git/hooks", ".git/config"] {
-        let protected = root.join(rel);
-        if protected.exists() {
-            args.push(OsString::from("--ro-bind"));
-            args.push(protected.as_os_str().to_owned());
-            args.push(protected.into_os_string());
-        }
-    }
+    args.extend(git_exec_path_bind_args(root, [".git/hooks", ".git/config"]));
     args
 }
 
@@ -2684,8 +2696,12 @@ mod tests {
         let linked = common.join("worktrees/wt");
         std::fs::create_dir_all(&linked).unwrap();
         std::fs::create_dir_all(root).unwrap();
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(linked.join("commondir"), "../..\n").unwrap();
         std::fs::write(root.join(".git"), format!("gitdir: {}\n", linked.display())).unwrap();
+        let back = root.canonicalize().unwrap().join(".git");
+        std::fs::write(linked.join("gitdir"), format!("{}\n", back.display())).unwrap();
         (
             std::fs::canonicalize(linked).unwrap(),
             std::fs::canonicalize(common).unwrap(),
@@ -2707,8 +2723,11 @@ mod tests {
         let common = dir.path().join("main/.git");
         let linked = common.join("worktrees/wt2");
         std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(common.join("objects")).unwrap();
         std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(linked.join("commondir"), "../..\n").unwrap();
+        std::fs::write(linked.join("gitdir"), "../../../../trees/wt/.git\n").unwrap();
         std::fs::write(root.join(".git"), "gitdir: ../../main/.git/worktrees/wt2\n").unwrap();
 
         assert_eq!(
@@ -2722,6 +2741,114 @@ mod tests {
         let plain = dir.path().join("plain");
         std::fs::create_dir_all(plain.join(".git")).unwrap();
         assert!(resolve_worktree_git_dirs(&plain).is_empty());
+    }
+
+    #[test]
+    fn unregistered_gitdirs_are_never_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let point = |target: &Path| {
+            std::fs::write(ws.join(".git"), format!("gitdir: {}\n", target.display())).unwrap();
+        };
+
+        // An arbitrary host directory.
+        point(&base);
+        assert!(resolve_worktree_git_dirs(&ws).is_empty());
+
+        // A real worktree registration that belongs to another workspace.
+        let other = base.join("other");
+        let (linked, _) = setup_worktree(&other, &base);
+        assert_eq!(resolve_worktree_git_dirs(&other).len(), 2);
+        point(&linked);
+        assert!(resolve_worktree_git_dirs(&ws).is_empty());
+
+        // A forged repository inside the workspace whose commondir points outside, then at itself.
+        let fake = ws.join("repo/worktrees/x");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::create_dir_all(ws.join("repo/objects")).unwrap();
+        std::fs::write(ws.join("repo/HEAD"), "x").unwrap();
+        std::fs::write(fake.join("gitdir"), ws.join(".git").display().to_string()).unwrap();
+        point(&fake);
+        for common in [base.join("main/.git"), ws.join("repo")] {
+            std::fs::write(fake.join("commondir"), common.display().to_string()).unwrap();
+            assert!(resolve_worktree_git_dirs(&ws).is_empty(), "{common:?}");
+        }
+    }
+
+    #[test]
+    fn protected_paths_that_are_symlinks_are_not_mounted() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (ws, secret) = (base.join("ws"), base.join("secret"));
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join(".mini_harness")).unwrap();
+        std::fs::create_dir_all(secret.join("skills")).unwrap();
+        std::fs::write(secret.join("key"), "k").unwrap();
+        symlink(&secret, ws.join(".git/hooks")).unwrap();
+        symlink(secret.join("key"), ws.join(".git/config")).unwrap();
+        symlink(&secret, ws.join(".mini_harness/skills")).unwrap();
+        symlink(&secret, ws.join(".mini_harness/manager")).unwrap();
+        assert_eq!(workspace_bind_args(&ws, true).len(), 3);
+        assert!(protected_skill_bind_args(&ws, true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sandboxed_git_escape_attempts_fail_and_real_worktrees_work() {
+        if !bwrap_caps().await.available {
+            return;
+        }
+        // Outside `/tmp`, which is private in the sandbox.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let sh = |guard: WorkspaceGuard, command: String| async move {
+            run_shell(
+                &guard,
+                ShellArgs {
+                    command,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        };
+
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(base.join("host.txt"), "host-data").unwrap();
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", base.display())).unwrap();
+        let guard = WorkspaceGuard::new(ws, false).unwrap();
+        let out = sh(guard, format!("cat {}/host.txt 2>&1", base.display())).await;
+        assert!(out.contains("No such file"), "{out}");
+
+        let (main, tree) = (base.join("main"), base.join("tree"));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&base)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        let (main_s, tree_s) = (main.to_str().unwrap(), tree.to_str().unwrap());
+        git(&["init", "-q", main_s]);
+        std::fs::create_dir_all(main.join(".git/hooks")).unwrap();
+        git(&["-C", main_s, "commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&["-C", main_s, "worktree", "add", "-q", tree_s]);
+        let guard = WorkspaceGuard::new(tree, false).unwrap();
+        let command = format!(
+            "touch f && git add f && echo added=$?; \
+             echo x > {main_s}/.git/hooks/pre-commit; echo hook=$?; \
+             echo x >> {main_s}/.git/config; echo config=$?"
+        );
+        let out = sh(guard, command).await;
+        assert!(out.contains("added=0"), "{out}");
+        assert!(!out.contains("hook=0"), "{out}");
+        assert!(!out.contains("config=0"), "{out}");
+        assert!(!main.join(".git/hooks/pre-commit").exists());
     }
 
     #[test]
@@ -3350,7 +3477,10 @@ mod tests {
         let (_dir, base, ws, _) = confined_layout();
         let outside = base.join("users");
         std::fs::write(ws.join(".git"), format!("gitdir: {}\n", outside.display())).unwrap();
-        assert!(mentions(&build_bwrap_fs_args(&ws, &[], &[], &[]), &outside));
+        assert!(!mentions(
+            &build_bwrap_fs_args(&ws, &[], &[], &[]),
+            &outside
+        ));
         let args = build_confined_bwrap_fs_args(&ws, &[], &[]).unwrap();
         assert!(!mentions(&args, &outside), "{args:?}");
     }
