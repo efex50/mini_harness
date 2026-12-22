@@ -70,8 +70,9 @@ budget.
   `pasta`.
 - A confined guard always sandboxes and fails closed without bwrap. Its view
   binds nothing below the root except the root itself, covers skill
-  directories with an empty one and applies secret masks; it does not add the
-  read-only Git or project secret-policy binds. The environment is cleared,
+  directories and `.git/hooks` with an empty one, mounts private read-only
+  snapshots over `.git/config` and the project secret policy, and applies
+  secret masks. The agent can still replace a whole `.git`. The environment is cleared,
   rtk is not applied and `TerminalManager` refuses to start a terminal.
 - With bwrap unavailable, ordinary confined shell execution can fall back to
   an explicitly labelled env-only mode with host filesystem access. A

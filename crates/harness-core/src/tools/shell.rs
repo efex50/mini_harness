@@ -918,7 +918,16 @@ fn exists_without_symlinks(base: &Path, rel: &Path) -> bool {
 const PROTECTED_SKILL_DIRS: &[&str] = &[".mini_harness/skills", ".mini_harness/manager/skills"];
 
 fn empty_ro_mount_source() -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("mini-harness-empty-ro-{}", std::process::id()));
+    let dir = private_temp_dir(format!("mini-harness-empty-ro-{}", std::process::id()))?;
+    std::fs::read_dir(&dir)
+        .ok()
+        .is_some_and(|mut it| it.next().is_none())
+        .then_some(dir)
+}
+
+/// A 0700 directory of this user in the host temp dir, created if needed.
+fn private_temp_dir(name: String) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(name);
     let create = {
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -943,10 +952,7 @@ fn empty_ro_mount_source() -> Option<PathBuf> {
                     return None;
                 }
             }
-            std::fs::read_dir(&dir)
-                .ok()
-                .is_some_and(|mut it| it.next().is_none())
-                .then_some(dir)
+            Some(dir)
         }
         Err(_) => None,
     }
@@ -1252,6 +1258,196 @@ fn require_bwrap_for_confined(confined: bool, bwrap: bool) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Snapshots are only needed until bwrap has mounted them; a mount outlives its unlinked source.
+#[cfg(target_os = "linux")]
+const SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+#[cfg(target_os = "linux")]
+const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+/// A read-only copy of `bytes` in a private host directory, for use as a bind source.
+fn snapshot_mount_source(root: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: geteuid is always safe to call.
+    let uid = unsafe { libc::geteuid() };
+    let dir = private_temp_dir(format!("mini-harness-snap-{uid}"))
+        .context("could not create the snapshot directory")?;
+    let dir = host_only_source(root, &dir)?;
+    for entry in std::fs::read_dir(&dir)?.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > SNAPSHOT_TTL));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o400);
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{}-{seq}", std::process::id()));
+        match options.open(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).context("could not write a protection snapshot"),
+        }
+    }
+}
+
+/// Canonical form of a bind source, refused when the workspace (hence the agent) can reach it.
+fn host_only_source(root: &Path, source: &Path) -> anyhow::Result<PathBuf> {
+    let source = std::fs::canonicalize(source).context("resolve protection source")?;
+    if source.starts_with(root) {
+        bail!("shell refused: the temporary directory is inside the workspace");
+    }
+    Ok(source)
+}
+
+/// Opens the real directory `root/name` without following symlinks. `None` when it is absent or
+/// anything else.
+#[cfg(target_os = "linux")]
+fn open_workspace_dir(
+    root: &Path,
+    name: &std::ffi::CStr,
+) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let root = std::ffi::CString::new(root.as_os_str().as_bytes())?;
+    // SAFETY: `root` is a NUL-terminated string that outlives the call.
+    let fd = unsafe { libc::open(root.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let root = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `root` is open and `name` is NUL-terminated.
+    let fd = unsafe { libc::openat(root.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => Ok(None),
+            _ => Err(err),
+        };
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// The `S_IFMT` type of `dir/name` itself (a symlink is not followed), `None` when absent.
+#[cfg(target_os = "linux")]
+fn entry_type(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<Option<libc::mode_t>> {
+    use std::os::fd::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir` is open, `name` is NUL-terminated and `stat` is a valid out-pointer.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            _ => Err(err),
+        };
+    }
+    // SAFETY: fstatat succeeded, so `stat` is initialised.
+    Ok(Some(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT))
+}
+
+/// The contents of the regular file `dir/name`; `None` if unreadable or too large.
+#[cfg(target_os = "linux")]
+fn read_entry(dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // O_NONBLOCK: a FIFO swapped in after the type check must not hang the launch.
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `dir` is open and `name` is NUL-terminated.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_SNAPSHOT_BYTES).then_some(bytes)
+}
+
+/// Read-only mounts over git hooks, git config and the project secret policy, all from host-only
+/// sources. A symlink or unexpected type gets no mount: nothing of its target is exposed, and
+/// refusing instead would let one `ln -s` disable the project's shell for good.
+#[cfg(target_os = "linux")]
+fn confined_protection_args(root: &Path, empty: &Path) -> anyhow::Result<Vec<OsString>> {
+    let inspect = || {
+        format!(
+            "shell refused: inspect protection paths in {}",
+            root.display()
+        )
+    };
+    let mut args = Vec::new();
+    let mut ro_bind = |source: PathBuf, rel: &str| {
+        args.push(OsString::from("--ro-bind"));
+        args.push(source.into_os_string());
+        args.push(root.join(rel).into_os_string());
+    };
+    let mut files = Vec::new();
+    // A linked worktree's `.git` is a file: there is nothing below it to protect.
+    if let Some(git) = open_workspace_dir(root, c".git").with_context(inspect)? {
+        // Mounted even when absent, so hooks cannot be added to an existing repository.
+        if matches!(
+            entry_type(&git, c"hooks").with_context(inspect)?,
+            None | Some(libc::S_IFDIR)
+        ) {
+            ro_bind(empty.to_path_buf(), ".git/hooks");
+        }
+        files.push((git, c"config", ".git/config"));
+    }
+    if let Some(dir) = open_workspace_dir(root, c".mini_harness").with_context(inspect)? {
+        files.push((dir, c"secrets.json", super::secrets::PROJECT_SECRETS_REL));
+    }
+    for (dir, name, rel) in files {
+        if entry_type(&dir, name).with_context(inspect)? != Some(libc::S_IFREG) {
+            continue;
+        }
+        let source = match read_entry(&dir, name) {
+            Some(bytes) => snapshot_mount_source(root, &bytes)?,
+            // Still unwritable, just not readable.
+            None => PathBuf::from("/dev/null"),
+        };
+        ro_bind(source, rel);
+    }
+    Ok(args)
+}
+
+/// Confined shells need bwrap, so there is nothing to mount elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn confined_protection_args(_root: &Path, _empty: &Path) -> anyhow::Result<Vec<OsString>> {
+    Ok(Vec::new())
+}
+
 /// Filesystem view of a confined sandbox. No bind *source* below the workspace root other than
 /// the root itself: nothing the agent writes (a `.git` file, a symlink) can widen the view.
 fn build_confined_bwrap_fs_args(
@@ -1265,6 +1461,7 @@ fn build_confined_bwrap_fs_args(
     args.push(root.as_os_str().to_owned());
     // Skills stay unwritable: an empty host directory is mounted over them.
     let empty = empty_ro_mount_source().context("could not protect workspace skill directories")?;
+    let empty = host_only_source(root, &empty)?;
     for rel in PROTECTED_SKILL_DIRS {
         if !ancestors_are_dirs_or_absent(root, Path::new(rel)) {
             bail!(
@@ -1276,6 +1473,7 @@ fn build_confined_bwrap_fs_args(
         args.push(empty.clone().into_os_string());
         args.push(root.join(rel).into_os_string());
     }
+    args.extend(confined_protection_args(root, &empty)?);
     append_mask_args(&mut args, masked_dirs, masked_files);
     Ok(args)
 }
@@ -3595,5 +3793,117 @@ mod tests {
             std::fs::read_to_string(ws.join("mine.txt")).unwrap(),
             "ws-data\n"
         );
+    }
+
+    /// `ws` with a git directory, a hook and a project secret policy.
+    fn write_protected_files(ws: &Path) -> [(PathBuf, &'static str); 3] {
+        let files = [
+            (ws.join(".git/config"), "[core]\n\tbare = false\n"),
+            (ws.join(".git/hooks/pre-commit"), "#!/bin/sh\n"),
+            (ws.join(".mini_harness/secrets.json"), r#"{"deny":[]}"#),
+        ];
+        for (path, content) in &files {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        files
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confined_args_take_no_bind_source_from_below_the_workspace() {
+        let (_dir, _, ws, _) = confined_layout();
+        write_protected_files(&ws);
+        let args = build_confined_bwrap_fs_args(&ws, &[], &[]).unwrap();
+        for w in args.windows(3) {
+            let flag = w[0].to_string_lossy();
+            if flag.starts_with("--") && flag.contains("bind") && Path::new(&w[1]).starts_with(&ws)
+            {
+                assert_eq!(w[1], ws.as_os_str(), "{args:?}");
+            }
+        }
+        for rel in [".git/hooks", ".git/config", ".mini_harness/secrets.json"] {
+            let dest = ws.join(rel);
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == *"--ro-bind" && w[2] == dest.as_os_str()),
+                "missing --ro-bind over {rel}: {args:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn confined_shell_cannot_rewrite_git_config_hooks_or_secret_policy() {
+        if !bwrap_caps().await.available {
+            return;
+        }
+        let (_dir, _, ws, _) = confined_layout();
+        let files = write_protected_files(&ws);
+        let command = "cat .git/config; \
+                       echo x >> .git/config; echo config=$?; \
+                       echo x > .git/hooks/pre-commit; echo hook=$?; \
+                       echo x > .git/hooks/post-commit; echo new_hook=$?; \
+                       echo x > .mini_harness/secrets.json; echo policy=$?; \
+                       rm -f .git/config; mv .mini_harness/secrets.json moved; \
+                       echo ws-data > mine.txt; cat mine.txt";
+        let out = run_shell(
+            &confined_guard(&ws),
+            ShellArgs {
+                command: command.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("bare = false"), "{out}");
+        assert!(out.contains("ws-data"), "{out}");
+        for name in ["config", "hook", "new_hook", "policy"] {
+            assert!(out.contains(&format!("{name}=")), "{out}");
+            assert!(!out.contains(&format!("{name}=0")), "{out}");
+        }
+        for (path, content) in files {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), content, "{out}");
+        }
+        assert!(!ws.join(".git/hooks/post-commit").exists());
+        assert!(!ws.join("moved").exists());
+    }
+
+    async fn cat_protected(ws: &Path) -> String {
+        let command = "cat .git/config .mini_harness/secrets.json .git/hooks/host.txt; echo alive";
+        run_shell(
+            &confined_guard(ws),
+            ShellArgs {
+                command: command.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn confined_shell_never_reveals_symlinked_protection_targets() {
+        if !bwrap_caps().await.available {
+            return;
+        }
+        let (_dir, base, ws, _) = confined_layout();
+        let host = base.join("host.txt");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join(".mini_harness")).unwrap();
+        std::os::unix::fs::symlink(&host, ws.join(".git/config")).unwrap();
+        std::os::unix::fs::symlink(&host, ws.join(".mini_harness/secrets.json")).unwrap();
+        std::os::unix::fs::symlink(&base, ws.join(".git/hooks")).unwrap();
+        let out = cat_protected(&ws).await;
+        assert!(!out.contains("host-data"), "{out}");
+        assert!(out.contains("alive"), "{out}");
+
+        // A symlinked `.git` itself does not disable the shell either.
+        std::fs::rename(ws.join(".git"), ws.join("real-git")).unwrap();
+        std::os::unix::fs::symlink(&base, ws.join(".git")).unwrap();
+        let out = cat_protected(&ws).await;
+        assert!(!out.contains("host-data"), "{out}");
+        assert!(out.contains("alive"), "{out}");
+        assert_eq!(std::fs::read_to_string(&host).unwrap(), "host-data");
     }
 }
