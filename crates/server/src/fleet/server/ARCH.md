@@ -1,4 +1,4 @@
-<!-- synced_at: 9b87114 -->
+<!-- synced_at: ed2d2e9 -->
 # Fleet server internals
 
 [Server architecture](../../../ARCHITECTURE.md) · [Fleet API](../../../API.md#fleet-and-acp-rpc)
