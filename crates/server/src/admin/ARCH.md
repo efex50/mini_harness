@@ -1,4 +1,4 @@
-<!-- synced_at: ed2d2e9 -->
+<!-- synced_at: 9c906f2 -->
 # Admin server internals
 
 [Server architecture](../../ARCHITECTURE.md) · [Admin HTTP contract](../../API.md#admin-http)

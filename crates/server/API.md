@@ -1,4 +1,4 @@
-<!-- synced_at: ed2d2e9 -->
+<!-- synced_at: 9c906f2 -->
 # server API
 
 [Architecture](ARCHITECTURE.md) · [CLI](#cli) · [Admin HTTP](#admin-http) · [Fleet and ACP RPC](#fleet-and-acp-rpc) · [MCP](#mcp) · [Rust library](#rust-library)
