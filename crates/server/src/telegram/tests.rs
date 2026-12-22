@@ -3649,20 +3649,7 @@ async fn bug005_fixture(chats: Option<Vec<TelegramChatRule>>) -> Bug005Fixture {
     .unwrap();
     state.set_main_hub(Arc::clone(&main));
 
-    let mut cfg = sample_config();
-    if let Some(chats) = chats {
-        cfg.chats = chats;
-    }
-    cfg.enabled = true;
-    cfg.mode = TelegramMode::Webhook;
-    cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
-    cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
-    cfg.api_base = base;
-    cfg.data_dir = Some(dir.path().to_path_buf());
-    let hub =
-        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
-    hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
-    hub.attach_main_agent(Arc::clone(&main));
+    let hub = bug005_hub(state.admin_core(), &main, chats, base, dir.path());
 
     main.agent()
         .set_active_principal_for_test(bug005_principal(AdminLevel::Operator, "bug005-operator"));
@@ -3672,6 +3659,30 @@ async fn bug005_fixture(chats: Option<Vec<TelegramChatRule>>) -> Bug005Fixture {
         main,
         hub,
     }
+}
+
+/// Spawns a webhook-mode Telegram hub on `api_base` and attaches it to `main`.
+fn bug005_hub(
+    core: crate::fleet::AdminCore,
+    main: &Arc<MainAgentHub>,
+    chats: Option<Vec<TelegramChatRule>>,
+    api_base: String,
+    data_dir: &std::path::Path,
+) -> Arc<TelegramHub> {
+    let mut cfg = sample_config();
+    if let Some(chats) = chats {
+        cfg.chats = chats;
+    }
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+    cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+    cfg.api_base = api_base;
+    cfg.data_dir = Some(data_dir.to_path_buf());
+    let hub = TelegramHub::spawn(cfg, core, AdminAgentConfig::default(), None).unwrap();
+    hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
+    hub.attach_main_agent(Arc::clone(main));
+    hub
 }
 
 /// Starts a Main Agent `fleet` tool call in a task; the task stays blocked until resolved.
@@ -3797,8 +3808,21 @@ async fn invalid_fleet_args_create_no_approval_and_no_card() {
         );
     }
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let cards = fx
+    // Barrier: a later valid approval reaching both admin chats proves the forwarder
+    // has handled everything the invalid calls could have emitted before it.
+    let task = bug005_fleet_call(
+        &fx.main,
+        json!({ "action": "prompt", "selector": "w1", "prompt": "status" }),
+    );
+    let req_id = bug005_wait_pending(&fx.main).await;
+    tokio::time::timeout(BUG005_TIMEOUT, async {
+        while bug005_cards(&fx.calls, &req_id).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sentinel card must reach both admin chats");
+    let stray: Vec<Value> = fx
         .calls
         .lock()
         .unwrap()
@@ -3807,10 +3831,28 @@ async fn invalid_fleet_args_create_no_approval_and_no_card() {
             m == "sendMessage"
                 && b["text"]
                     .as_str()
-                    .is_some_and(|t| t.contains("Agent Approval Needed"))
+                    .is_some_and(|t| t.contains("Agent Approval Needed") && !t.contains(&req_id))
         })
-        .count();
-    assert_eq!(cards, 0, "invalid args must never produce an approval card");
+        .map(|(_, b)| b.clone())
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "invalid args must never produce an approval card: {stray:?}"
+    );
+
+    assert_eq!(
+        fx.main.approve(
+            &req_id,
+            false,
+            &bug005_principal(AdminLevel::Admin, "bug005-admin"),
+            "test"
+        ),
+        ApproveOutcome::Resolved
+    );
+    tokio::time::timeout(BUG005_TIMEOUT, task)
+        .await
+        .expect("tool call must finish after the approval is resolved")
+        .unwrap();
 
     fx.hub.shutdown().await;
 }
@@ -3828,39 +3870,64 @@ async fn forwarder_never_posts_buttons_to_notify_chats() {
         approvals: true,
     }]))
     .await;
+    // Witness hub with admin chats (and the same Notify chat) on the same event stream.
+    let (witness_base, witness_calls) = start_recording_mock().await;
+    let witness_dir = tempfile::tempdir().unwrap();
+    let witness_state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let witness = bug005_hub(
+        witness_state.admin_core(),
+        &fx.main,
+        None,
+        witness_base,
+        witness_dir.path(),
+    );
     let admin = bug005_principal(AdminLevel::Admin, "bug005-admin");
 
-    let task = bug005_fleet_call(
-        &fx.main,
-        json!({ "action": "prompt", "selector": "w1", "prompt": "status" }),
-    );
-    let req_id = bug005_wait_pending(&fx.main).await;
-    // Give the forwarder time to (wrongly) post, then check nothing reached the Notify chat.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The second approval is the sentinel: once its card is out, both forwarders have
+    // handled the first one (posted while it was still pending).
+    for _ in 0..2 {
+        let task = bug005_fleet_call(
+            &fx.main,
+            json!({ "action": "prompt", "selector": "w1", "prompt": "status" }),
+        );
+        let req_id = bug005_wait_pending(&fx.main).await;
+        bug005_wait_card(&witness_calls, &req_id).await;
+        assert!(
+            bug005_cards(&fx.calls, &req_id).is_empty(),
+            "no approval-capable admin chat exists, so no card may be posted at all"
+        );
+        assert_eq!(
+            fx.main.approve(&req_id, false, &admin, "test"),
+            ApproveOutcome::Resolved
+        );
+        tokio::time::timeout(BUG005_TIMEOUT, task)
+            .await
+            .expect("tool call must finish after the approval is resolved")
+            .unwrap();
+    }
 
-    let to_notify_with_buttons = fx.calls.lock().unwrap().iter().any(|(m, b)| {
-        m == "sendMessage"
-            && b["chat_id"] == json!(notify_chat_id)
-            && b.get("reply_markup").is_some()
-    });
+    for calls in [&fx.calls, &witness_calls] {
+        let to_notify_with_buttons = calls.lock().unwrap().iter().any(|(m, b)| {
+            m == "sendMessage"
+                && b["chat_id"] == json!(notify_chat_id)
+                && b.get("reply_markup").is_some()
+        });
+        assert!(
+            !to_notify_with_buttons,
+            "Notify chats must never receive inline approval buttons"
+        );
+    }
     assert!(
-        !to_notify_with_buttons,
-        "Notify chats must never receive inline approval buttons"
-    );
-    assert!(
-        bug005_cards(&fx.calls, &req_id).is_empty(),
-        "no approval-capable admin chat exists, so no card may be posted at all"
+        !fx.calls.lock().unwrap().iter().any(|(m, b)| {
+            m == "sendMessage"
+                && b["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Agent Approval Needed"))
+        }),
+        "no card may be posted at all without an approval-capable admin chat"
     );
 
-    assert_eq!(
-        fx.main.approve(&req_id, false, &admin, "test"),
-        ApproveOutcome::Resolved
-    );
-    tokio::time::timeout(BUG005_TIMEOUT, task)
-        .await
-        .expect("tool call must finish after the approval is resolved")
-        .unwrap();
-
+    witness.shutdown().await;
     fx.hub.shutdown().await;
 }
 
@@ -3918,12 +3985,51 @@ async fn forwarder_dedups_card_per_chat() {
         "a second card for the same chat/req_id must be skipped"
     );
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Barrier: a later approval's card in the same chat proves the forwarder is past the
+    // first request (still pending), so a delayed duplicate would have been recorded.
+    let sentinel = bug005_fleet_call(
+        &fx.main,
+        json!({ "action": "prompt", "selector": "w1", "prompt": "sentinel" }),
+    );
+    let sentinel_id = tokio::time::timeout(BUG005_TIMEOUT, async {
+        loop {
+            let pending = fx.main.agent().status().pending_approvals;
+            if let Some(view) = pending.into_iter().find(|v| v.req_id != req_id) {
+                return view.req_id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sentinel approval must become pending");
+    tokio::time::timeout(BUG005_TIMEOUT, async {
+        while !bug005_cards(&fx.calls, &sentinel_id)
+            .iter()
+            .any(|b| b["chat_id"] == json!(chat_id))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sentinel card must reach the same chat");
     assert_eq!(
         chat_cards(&fx.calls),
         before,
         "no duplicate card may be sent"
     );
+    assert_eq!(
+        fx.main.approve(
+            &sentinel_id,
+            false,
+            &bug005_principal(AdminLevel::Admin, "bug005-admin"),
+            "test"
+        ),
+        ApproveOutcome::Resolved
+    );
+    tokio::time::timeout(BUG005_TIMEOUT, sentinel)
+        .await
+        .expect("sentinel call must finish after the approval is resolved")
+        .unwrap();
 
     assert_eq!(
         fx.main.approve(
