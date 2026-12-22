@@ -396,7 +396,7 @@ impl AcpSession {
         let process = match AcpProcess::spawn(
             plan,
             guard.root(),
-            extra_env,
+            &agent_process_env(config, extra_env),
             config.allow_agent_tools,
             confines_codex(config.backend),
             &events,
@@ -469,11 +469,8 @@ impl AcpSession {
         }
         // A pooled process outlives the task that spawned it, so the per-task id must not be
         // baked into its environment (nor split the pool). Sessions still get it via MCP env.
-        let process_env: Vec<(String, String)> = extra_env
-            .iter()
-            .filter(|(k, _)| k != crate::tools::subagent_broker::PARENT_TASK_ENV)
-            .cloned()
-            .collect();
+        let mut process_env = agent_process_env(config, extra_env);
+        process_env.retain(|(k, _)| k != crate::tools::subagent_broker::PARENT_TASK_ENV);
         let (account_config, plan, mut account_lease) =
             account_launch(config, &guard, program, args, &events).await?;
         let config = &account_config;
@@ -2499,6 +2496,34 @@ fn note_account_failure(account: Option<&str>, err: &anyhow::Error) {
 }
 
 /// Everything fixed when an ACP process is spawned or that must not differ between its sessions.
+/// Process-level environment of a local agent CLI. In strict mode OpenCode's own tools are denied:
+/// they run inside the CLI without a permission request, outside our guard and sandbox.
+/// Project config is skipped because a repository's `opencode.json` could allow them again.
+fn agent_process_env(
+    config: &HarnessConfig,
+    extra_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut env = extra_env.to_vec();
+    if config.backend == BackendPreset::OpenCode && !config.allow_agent_tools {
+        // Later rules win. Agent rules outrank the global ones, so both modes are pinned too.
+        const RULES: &str = r#"{"*":"deny","mini-harness_*":"allow"}"#;
+        env.retain(|(k, _)| {
+            k != "OPENCODE_CONFIG_CONTENT" && k != "OPENCODE_DISABLE_PROJECT_CONFIG"
+        });
+        env.push((
+            "OPENCODE_CONFIG_CONTENT".to_string(),
+            format!(
+                r#"{{"permission":{RULES},"default_agent":"build","agent":{{"build":{{"permission":{RULES}}},"plan":{{"permission":{RULES}}}}}}}"#
+            ),
+        ));
+        env.push((
+            "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+            "1".to_string(),
+        ));
+    }
+    env
+}
+
 fn pool_key_for(
     config: &HarnessConfig,
     cwd: &std::path::Path,
@@ -3196,6 +3221,51 @@ mod plan_tests {
             k_ro,
             pool_key_for(&ro_unordered, dir.path(), "agy", &[], &[])
         );
+    }
+
+    #[test]
+    fn opencode_builtins_are_denied_only_in_strict_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = [
+            ("KEEP".to_string(), "1".to_string()),
+            ("OPENCODE_CONFIG_CONTENT".to_string(), "{}".to_string()),
+        ];
+        let strict = HarnessConfig {
+            cwd: dir.path().to_path_buf(),
+            backend: BackendPreset::OpenCode,
+            allow_agent_tools: false,
+            ..Default::default()
+        };
+        let env = agent_process_env(&strict, &extra);
+        let values = |key: &str| -> Vec<&str> {
+            env.iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(values("KEEP"), ["1"]);
+        assert_eq!(values("OPENCODE_DISABLE_PROJECT_CONFIG"), ["1"]);
+        let content = values("OPENCODE_CONFIG_CONTENT");
+        assert_eq!(content.len(), 1, "a caller value must not survive");
+        // Compared as text: the order of the rules decides which one wins.
+        let rules = r#""permission":{"*":"deny","mini-harness_*":"allow"}"#;
+        assert_eq!(content[0].matches(rules).count(), 3);
+        let parsed: Value = serde_json::from_str(content[0]).unwrap();
+        assert_eq!(parsed["default_agent"], "build");
+        for scope in [&parsed, &parsed["agent"]["build"], &parsed["agent"]["plan"]] {
+            assert_eq!(scope["permission"]["*"], "deny");
+        }
+
+        let permissive = HarnessConfig {
+            allow_agent_tools: true,
+            ..strict.clone()
+        };
+        assert_eq!(agent_process_env(&permissive, &extra), extra);
+        let claude = HarnessConfig {
+            backend: BackendPreset::Claude,
+            ..strict
+        };
+        assert_eq!(agent_process_env(&claude, &extra), extra);
     }
 
     #[test]
