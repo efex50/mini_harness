@@ -74,7 +74,7 @@ local function change_mode(ctx)
   elseif mode == 'auto-all' then
     confirm_msg = string.format(
       'WARNING: Change Main approval mode %s -> auto-all?\n'
-        .. 'Approves tool calls automatically (never skips provision); reverts to ask on restart.',
+        .. 'Approves tool calls automatically (never skips provision); stays active across server restarts.',
       current
     )
   end

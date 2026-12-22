@@ -648,9 +648,9 @@ impl MainAgentHub {
             Some(db) => workflow::load_all_with_db(&store, db),
             None => workflow::load_all(&store),
         };
-        // Missing or unreadable state falls back to `ask`. `auto-all` and `full-auto` never
-        // persist across restarts so an unattended restart cannot leave the server in full
-        // auto-approve mode.
+        // Missing or unreadable state falls back to `ask`. `auto-all` is kept: a human
+        // chose it. `full-auto` never persists across restarts, so an unattended restart cannot
+        // leave the server without any human gate.
         let approval_mode = match store
             .read(MODE_FILE)
             .ok()
@@ -658,7 +658,7 @@ impl MainAgentHub {
             .and_then(|bytes| serde_json::from_slice::<MainApprovalMode>(&bytes).ok())
             .unwrap_or_default()
         {
-            mode @ (MainApprovalMode::AutoAll | MainApprovalMode::FullAuto) => {
+            mode @ MainApprovalMode::FullAuto => {
                 eprintln!("[main] persisted approval mode `{mode}` downgraded to `ask` on restart");
                 MainApprovalMode::Ask
             }
@@ -838,6 +838,22 @@ impl MainAgentHub {
         mode: MainApprovalMode,
         principal: Option<AdminPrincipal>,
     ) -> anyhow::Result<()> {
+        self.apply_approval_mode(mode, mode, principal)
+    }
+
+    /// Activates `auto-all` for a caller that reverts it on a timer. `ask` is persisted, so a
+    /// restart that loses the timer cannot make it permanent.
+    pub(crate) fn set_temporary_auto_all(&self) -> anyhow::Result<()> {
+        self.apply_approval_mode(MainApprovalMode::AutoAll, MainApprovalMode::Ask, None)
+    }
+
+    /// `persisted` is the mode the next start loads.
+    fn apply_approval_mode(
+        &self,
+        mode: MainApprovalMode,
+        persisted: MainApprovalMode,
+        principal: Option<AdminPrincipal>,
+    ) -> anyhow::Result<()> {
         let enabled_by = if mode == MainApprovalMode::FullAuto {
             let p = principal
                 .filter(|p| p.level >= AdminLevel::Admin)
@@ -852,7 +868,8 @@ impl MainAgentHub {
                 .lock()
                 .expect("approval mode lock poisoned");
             let prev = current.mode;
-            self.store.write(MODE_FILE, &serde_json::to_vec(&mode)?)?;
+            self.store
+                .write(MODE_FILE, &serde_json::to_vec(&persisted)?)?;
             current.mode = mode;
             current.enabled_by = enabled_by.clone();
             prev
@@ -930,18 +947,15 @@ impl MainAgentHub {
         self.update.lock().expect("update lock poisoned").clone()
     }
 
-    /// A dropped agent session never keeps `auto-all` or `full-auto`. The active mode changes even
-    /// when persisting fails (restart downgrades both anyway).
+    /// A dropped agent session never keeps `full-auto`; the other modes stay. The active mode
+    /// changes even when persisting fails (restart downgrades `full-auto` anyway).
     pub(crate) fn downgrade_approval_mode_after_failure(&self) {
         let from = {
             let mut current = self
                 .approval_mode
                 .lock()
                 .expect("approval mode lock poisoned");
-            if !matches!(
-                current.mode,
-                MainApprovalMode::AutoAll | MainApprovalMode::FullAuto
-            ) {
+            if current.mode != MainApprovalMode::FullAuto {
                 return;
             }
             let prev = current.mode;
@@ -2558,7 +2572,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broken_session_drops_auto_all_to_ask() {
+    async fn broken_session_keeps_auto_all() {
         let dir = tempfile::tempdir().unwrap();
         let (_state, hub) = hub_with_ttl(dir.path(), Some(0));
         hub.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
@@ -2571,11 +2585,11 @@ mod tests {
         })
         .await
         .expect("recovery must terminate");
-        assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
+        assert_eq!(hub.approval_mode(), MainApprovalMode::AutoAll);
     }
 
     #[tokio::test]
-    async fn auto_all_downgrades_to_ask_on_restart_while_auto_safe_persists() {
+    async fn auto_all_and_auto_safe_persist_while_temporary_auto_all_does_not() {
         let dir = tempfile::tempdir().unwrap();
         {
             let (_state, hub) = hub_with_ttl(dir.path(), Some(0));
@@ -2584,13 +2598,19 @@ mod tests {
         }
         {
             let (_state, hub) = hub_with_ttl(dir.path(), Some(0));
-            assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
+            assert_eq!(hub.approval_mode(), MainApprovalMode::AutoAll);
             hub.set_approval_mode(MainApprovalMode::AutoSafe).unwrap();
             assert_eq!(hub.approval_mode(), MainApprovalMode::AutoSafe);
         }
         {
             let (_state, hub) = hub_with_ttl(dir.path(), Some(0));
             assert_eq!(hub.approval_mode(), MainApprovalMode::AutoSafe);
+            hub.set_temporary_auto_all().unwrap();
+            assert_eq!(hub.approval_mode(), MainApprovalMode::AutoAll);
+        }
+        {
+            let (_state, hub) = hub_with_ttl(dir.path(), Some(0));
+            assert_eq!(hub.approval_mode(), MainApprovalMode::Ask);
         }
     }
 

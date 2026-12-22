@@ -303,7 +303,7 @@ pub(crate) fn execute_yolo_enable(
             let Some(main) = hub.core.fleet.main_hub() else {
                 return Some("❌ The Main Agent is not running.".to_string());
             };
-            if let Err(err) = main.set_approval_mode(MainApprovalMode::AutoAll) {
+            if let Err(err) = main.set_temporary_auto_all() {
                 return Some(format!(
                     "❌ Could not set Main Agent mode: {}",
                     hub.safe_html(&format!("{err:#}"))
