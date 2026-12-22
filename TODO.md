@@ -59,3 +59,4 @@
 - [Worker Ayar Profili: Kısıtlamasız VM Worker (root + saf bash + dnf)](todo/fikir/worker-ayar-profili-kisitlamasiz-vm-worker.md)
 - [Canlı Ses / Mikrofon Desteği (agy + MCP köprüsü, Discord ses odası)](todo/fikir/canli-ses.md) — **ONAYSIZ BAŞLAMA**
 - [Uzak Masaüstü & PTY: RDP/VNC + RustDesk Desteği](todo/fikir/uzak-masaustu-rdp-pty-rustdesk.md) — **ONAYSIZ BAŞLAMA**
+- [API Backend: Modele Doğrudan HTTP API ile Bağlanma](todo/fikir/api-backend-dogrudan-model-ucu.md) — **ONAYSIZ BAŞLAMA**
