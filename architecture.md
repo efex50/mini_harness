@@ -1,4 +1,4 @@
-<!-- synced_at: c44f4f4 -->
+<!-- synced_at: ea902ee -->
 # mini_harness Workspace Architecture
 
 > Scope: root `Cargo.toml`, `src/lib.rs`, `src/main.rs`, and the per-crate documents under
