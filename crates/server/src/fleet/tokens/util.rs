@@ -3,25 +3,31 @@ use super::*;
 /// CLI-provided shared secrets shorter than this are flagged as weak at startup (G8).
 pub const MIN_RECOMMENDED_SECRET_LEN: usize = 32;
 
-/// Warns (never logs the secret itself) when a CLI-provided shared secret looks weak:
-/// shorter than [`MIN_RECOMMENDED_SECRET_LEN`] characters, or with very little character
-/// diversity. Called when the server builds its token store / admin credentials (G8).
+/// Warns (never logs the secret itself) when a CLI-provided shared secret looks weak.
+/// Called when the server builds its token store / admin credentials (G8).
 pub fn warn_if_weak_secret(label: &str, secret: &str) {
+    if let Some(warning) = weak_secret_warning(label, secret) {
+        eprintln!("{warning}");
+    }
+}
+
+/// Warning for a secret shorter than [`MIN_RECOMMENDED_SECRET_LEN`] characters or with very
+/// little character diversity. Never contains the secret.
+pub(super) fn weak_secret_warning(label: &str, secret: &str) -> Option<String> {
     let len = secret.trim().chars().count();
     let distinct = secret
         .trim()
         .chars()
         .collect::<std::collections::HashSet<_>>()
         .len();
-    let weak_len = len < MIN_RECOMMENDED_SECRET_LEN;
-    let weak_entropy = len >= MIN_RECOMMENDED_SECRET_LEN && distinct < 8;
-    if weak_len || weak_entropy {
-        eprintln!(
+    let weak = len < MIN_RECOMMENDED_SECRET_LEN || distinct < 8;
+    weak.then(|| {
+        format!(
             "[security] warning: {label} looks weak (length {len}, {distinct} distinct characters; \
              recommend >= {MIN_RECOMMENDED_SECRET_LEN} random characters). \
              The value itself is not logged."
-        );
-    }
+        )
+    })
 }
 
 pub(super) fn record_to_view(rec: &TokenRecord) -> TokenView {

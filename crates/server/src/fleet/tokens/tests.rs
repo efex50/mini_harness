@@ -273,7 +273,16 @@ fn atomic_save_reload_and_unix_permissions_enforcement() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(TokenStore::new(Some(path.clone()), None, None, None).is_err());
+        let err = TokenStore::new(Some(path.clone()), None, None, None)
+            .err()
+            .expect("0644 token store must be refused")
+            .to_string();
+        assert!(err.starts_with("refusing to load token store "), "{err}");
+        assert!(err.contains("insecure permissions 0644"), "{err}");
+
+        // Control: the mode was the only cause.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(TokenStore::new(Some(path.clone()), None, None, None).is_ok());
     }
 }
 
@@ -714,8 +723,15 @@ fn empty_cli_secrets_are_rejected_and_weak_ones_warned_g8() {
         TokenStore::new(None, Some("   ".into()), None, None).is_err(),
         "empty CLI secret must be rejected"
     );
-    // Weak-secret warning must not panic and must not contain the secret itself.
-    crate::fleet::tokens::warn_if_weak_secret("CLI --token", "short");
+    use super::util::weak_secret_warning;
+    let low_diversity = "xyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxy";
+    for secret in ["zq7short", low_diversity] {
+        let warning = weak_secret_warning("CLI --token", secret).expect("weak secret is flagged");
+        assert!(warning.contains("CLI --token looks weak"));
+        assert!(!warning.contains(secret), "the warning leaks the secret");
+    }
+    let strong = "0123456789abcdefghijklmnopqrstuvwxyz";
+    assert!(weak_secret_warning("CLI --token", strong).is_none());
     assert_eq!(MIN_RECOMMENDED_SECRET_LEN, 32);
 }
 #[test]
@@ -962,7 +978,7 @@ fn activation_token_creation_requires_bounds_unless_debug_unlimited() {
     let t0 = 1_000_000u64;
 
     // Omitting ttl_secs or max_uses without debug_unlimited=true fails.
-    assert!(
+    assert_eq!(
         store
             .create_activation_at(
                 "no-ttl",
@@ -974,9 +990,14 @@ fn activation_token_creation_requires_bounds_unless_debug_unlimited() {
                 },
                 t0,
             )
-            .is_err()
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some(
+            "unlimited activation tokens (no expiry or unlimited uses) require debug_unlimited=true"
+        )
     );
-    assert!(
+    assert_eq!(
         store
             .create_activation_at(
                 "no-uses",
@@ -988,9 +1009,14 @@ fn activation_token_creation_requires_bounds_unless_debug_unlimited() {
                 },
                 t0,
             )
-            .is_err()
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some(
+            "unlimited activation tokens (no expiry or unlimited uses) require debug_unlimited=true"
+        )
     );
-    assert!(
+    assert_eq!(
         store
             .create_activation_at(
                 "zero-uses",
@@ -1002,10 +1028,13 @@ fn activation_token_creation_requires_bounds_unless_debug_unlimited() {
                 },
                 t0,
             )
-            .is_err()
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("max_uses must be at least 1 (or omitted with debug_unlimited=true for unlimited)")
     );
     // Invalid tag rejected.
-    assert!(
+    assert_eq!(
         store
             .create_activation_at(
                 "bad-tag",
@@ -1017,8 +1046,26 @@ fn activation_token_creation_requires_bounds_unless_debug_unlimited() {
                 },
                 t0,
             )
-            .is_err()
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("tag `bad tag` may only contain [A-Za-z0-9._:/-]")
     );
+
+    // Control: with both bounds and a valid tag creation succeeds; refusals stored nothing.
+    assert!(store.list().is_empty());
+    store
+        .create_activation_at(
+            "bounded",
+            ActivationTokenOpts {
+                ttl_secs: Some(300),
+                max_uses: Some(1),
+                allowed_tags: vec!["good-tag".to_string()],
+                ..Default::default()
+            },
+            t0,
+        )
+        .unwrap();
 
     // Debug unlimited token works and persists.
     let dbg = store
@@ -1124,7 +1171,7 @@ fn reactivation_token_and_frozen_revoked_and_legacy_enroll_checks() {
     let t0 = 1_000_000u64;
 
     // Reactivation token cannot be debug_unlimited, multi-use, or missing TTL.
-    assert!(
+    assert_eq!(
         store
             .create_activation_at(
                 "bad-re-1",
@@ -1137,9 +1184,12 @@ fn reactivation_token_and_frozen_revoked_and_legacy_enroll_checks() {
                 },
                 t0,
             )
-            .is_err()
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("reactivation tokens cannot have debug_unlimited=true")
     );
-    assert!(
+    assert_eq!(
         store
             .create_activation_at(
                 "bad-re-2",
@@ -1151,9 +1201,12 @@ fn reactivation_token_and_frozen_revoked_and_legacy_enroll_checks() {
                 },
                 t0,
             )
-            .is_err()
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("reactivation tokens must have max_uses=1")
     );
-    assert!(
+    assert_eq!(
         store
             .create_activation_at(
                 "bad-re-3",
@@ -1165,9 +1218,15 @@ fn reactivation_token_and_frozen_revoked_and_legacy_enroll_checks() {
                 },
                 t0,
             )
-            .is_err()
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("reactivation tokens require a finite ttl_secs (never unlimited)")
     );
 
+    assert!(store.list().is_empty());
+
+    // Control: same worker id with bounded TTL and default uses succeeds.
     let react = store
         .create_activation_at(
             "react-w1",
@@ -1184,7 +1243,14 @@ fn reactivation_token_and_frozen_revoked_and_legacy_enroll_checks() {
     assert_eq!(react.view.max_uses, Some(1));
     assert_eq!(react.view.reactivate_worker_id.as_deref(), Some("w-1"));
     assert!(!react.view.debug_unlimited);
-    assert!(store.set_debug_unlimited(&react.view.id).is_err());
+    assert_eq!(
+        store
+            .set_debug_unlimited(&react.view.id)
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("reactivation tokens cannot be marked debug_unlimited")
+    );
 
     // Freeze/unfreeze/revoke checks.
     store
