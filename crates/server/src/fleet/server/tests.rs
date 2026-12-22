@@ -203,6 +203,8 @@ fn test_worker_hello(id: &str, nonce: &str, token: Option<&str>) -> WorkerHello 
             probe_subdir: false,
             confined: false,
             scoped_tool_call: true,
+            pre_approved_exec: false,
+            task_steer: false,
         },
         auth_mode: None,
         pubkey: None,

@@ -41,7 +41,7 @@ use crate::fleet::proto::{
     ExecCancelParams, ExecStreamParams, FILE_CHUNK_BYTES, FILE_DOWNLOAD_MAX_BYTES,
     FILE_LIST_MAX_ENTRIES, FILE_UPLOAD_IDLE_SECS, FILE_UPLOAD_MAX_BYTES,
     FILE_UPLOADS_MAX_CONCURRENT, FLEET_PROTO_VERSION, FileListParams, FileReadParams,
-    FileStatParams, FileWriteParams, FirstLine, LogLine, METHOD_TOOL_CALL_V1,
+    FileStatParams, FileWriteParams, FirstLine, LogLine, METHOD_STEER_TASK, METHOD_TOOL_CALL_V1,
     METHOD_TOOL_PREFLIGHT_V1, PAIR_AUTH_TRANSCRIPT_ID, PAIR_CODE_TTL_SECS, PAIR_READ_TIMEOUT_SECS,
     PROBE_SUBDIR, PairPending, PermissionRequestParams, ProbeOutcome, ProbeSubdirParams,
     ProbeSubdirResult, ShellCloseParams, ToolCallParams, WORKER_AUTH_ACTIVATE, WORKER_AUTH_ED25519,
@@ -52,8 +52,9 @@ use crate::fleet::proto::{
 };
 #[cfg(feature = "acp")]
 use crate::fleet::proto::{
-    FleetTicket, RunTaskParams, SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES,
-    SESSION_HISTORY_MAX_BYTES, SESSIONS_LIST_MAX, TgSendParams, validate_session_id,
+    ERR_TASK_NOT_FOUND, FleetSteerMode, FleetTicket, RunTaskParams,
+    SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES,
+    SESSIONS_LIST_MAX, SteerTaskParams, SteerTaskResult, TgSendParams, validate_session_id,
 };
 #[cfg(all(unix, feature = "shell-pty"))]
 use crate::fleet::proto::{
@@ -270,6 +271,13 @@ struct ActiveTaskEntry {
     scope: ScopeSet,
 }
 
+#[cfg(feature = "acp")]
+#[derive(Clone)]
+struct TaskInboxEntry {
+    inbox: Arc<harness_core::inbox::AgentInbox>,
+    active_handler: Arc<std::sync::Mutex<Option<std::sync::Weak<CallbackHandler>>>>,
+}
+
 #[derive(Clone)]
 struct ActiveExecEntry {
     cancel_tx: watch::Sender<bool>,
@@ -295,6 +303,8 @@ struct WorkerRuntime {
     draining: Arc<AtomicBool>,
     inflight_sem: Arc<Semaphore>,
     active_tasks: Arc<Mutex<HashMap<String, ActiveTaskEntry>>>,
+    #[cfg(feature = "acp")]
+    task_inboxes: Arc<std::sync::Mutex<HashMap<String, TaskInboxEntry>>>,
     /// Running `fleet/exec_stream` commands by exec id.
     active_execs: Arc<Mutex<HashMap<String, ActiveExecEntry>>>,
     #[cfg(all(unix, feature = "shell-pty"))]
@@ -555,6 +565,8 @@ impl WorkerRuntime {
             draining: Arc::new(AtomicBool::new(false)),
             inflight_sem: Arc::new(Semaphore::new(max_inflight)),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(feature = "acp")]
+            task_inboxes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_execs: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(all(unix, feature = "shell-pty"))]
             active_shells: Arc::new(Mutex::new(HashMap::new())),
@@ -707,6 +719,17 @@ impl WorkerRuntime {
             #[cfg(feature = "acp")]
             "fleet/run_task" => {
                 self.handle_run_task(req).await;
+            }
+            #[cfg(feature = "acp")]
+            METHOD_STEER_TASK => {
+                self.handle_steer_task(req).await;
+            }
+            #[cfg(not(feature = "acp"))]
+            METHOD_STEER_TASK => {
+                let _ = req
+                    .responder
+                    .err(ERR_METHOD_NOT_FOUND, "not supported by worker-lite")
+                    .await;
             }
             "fleet/cancel" => {
                 self.handle_cancel_task(req).await;

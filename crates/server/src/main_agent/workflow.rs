@@ -12,9 +12,12 @@ use harness_agent::oneshot::{self, CaptureSpec, FailureKind, OneshotRequest};
 use harness_agent::settings::{CustomBackendSpec, SUBAGENT_ROLES, TargetSpec, parse_target_spec};
 use harness_agent::tools::design::DesignTool;
 use harness_agent::tools::roles::{EXTERNAL_CLI_AGENT_POLICY, ROLE_CUSTOM};
+use harness_core::fleet::proto::{FleetSteerMode, SteerTaskResult};
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::inbox::DEFAULT_MAX_ITEM_BYTES;
 use harness_core::net_policy::{NetPolicy, PodmanLimits, PodmanPolicy};
 use harness_core::permission::PermissionMode;
+use harness_core::sync::lock_or_recover;
 use harness_core::tools::{ToolGroup, WorkspaceGuard};
 use harness_wire::main_events::{
     AskHumanPayload, AskResolvedPayload, AskView, HandoffDonePayload, HandoffErrorPayload,
@@ -29,13 +32,13 @@ use workflow_core::design_loop::{
 use workflow_core::direct::{DirectInput, OrchestrationPromptParams};
 use workflow_core::{
     AgentCall, AgentOutcome, AgentTarget, AgentUsage, ArtifactKey, FailKind, Outcome,
-    OutputContract, ToolGrant, WorkflowCtx, WorkflowEvent, WorkflowStep,
+    OutputContract, ToolGrant, Workflow, WorkflowCtx, WorkflowEvent, WorkflowStep,
 };
 
 use super::{MainAgentHub, MainAgentStore};
 use crate::fleet::audit::AuditActor;
 use crate::fleet::proto::{FileWriteParams, OriginRef, b64_decode, b64_encode, random_hex};
-use crate::fleet::server::{PromptRequest, TaskOwner, TaskProject};
+use crate::fleet::server::{CancelAuthority, PromptRequest, TaskOwner, TaskProject};
 use crate::fleet::store_util::now_unix;
 use crate::fleet::task_history::extract_agent_text;
 use crate::project_gate::GateHolder;
@@ -44,6 +47,38 @@ use crate::provision::Origin;
 
 const MANAGER_TIMEOUT_SECS: u64 = 3600;
 const MAX_REPORT_BYTES: usize = 32 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct HandoffSteerResult {
+    pub task_id: String,
+    pub steer: SteerTaskResult,
+}
+
+pub(crate) fn steer_mode_str(mode: FleetSteerMode) -> &'static str {
+    match mode {
+        FleetSteerMode::Steer => "steer",
+        FleetSteerMode::Queue => "queue",
+        FleetSteerMode::Interrupt => "interrupt",
+    }
+}
+
+struct HandoffTaskBindingGuard<'a> {
+    hub: &'a MainAgentHub,
+    handoff_id: String,
+    task_id: String,
+}
+
+impl Drop for HandoffTaskBindingGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = lock_or_recover(&self.hub.handoff_tasks, "handoff_tasks");
+        if map
+            .get(&self.handoff_id)
+            .is_some_and(|cur| cur.task_id == self.task_id)
+        {
+            map.remove(&self.handoff_id);
+        }
+    }
+}
 
 /// Resolves the Middle Manager timeout in seconds with precedence:
 /// per-handoff override -> per-project `manager.timeout_secs` -> server `manager_timeout_secs` -> default (`3600`s).
@@ -1328,6 +1363,98 @@ impl MainAgentHub {
         true
     }
 
+    /// Live steer/queue/interrupt delivery to a running `direct` Middle Manager worker task.
+    pub(crate) async fn steer_handoff(
+        &self,
+        handoff_id: &str,
+        mode: FleetSteerMode,
+        text: &str,
+        actor: AuditActor,
+    ) -> Result<HandoffSteerResult, String> {
+        let handoff = self
+            .handoff(handoff_id)
+            .ok_or_else(|| "unknown handoff".to_string())?;
+        if handoff.workflow != workflow_core::Direct.name() {
+            return Err(format!(
+                "only `{}` handoffs support live steering",
+                workflow_core::Direct.name()
+            ));
+        }
+        if handoff.state.is_terminal() {
+            return Err(format!("handoff `{handoff_id}` is already finished"));
+        }
+        if handoff.state == HandoffState::AwaitingHuman || !handoff.asks.is_empty() {
+            return Err(format!(
+                "handoff `{handoff_id}` is awaiting a human reply; use action=\"reply\" instead of \"steer\""
+            ));
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("`text` must be non-empty".to_string());
+        }
+        if trimmed.len() > DEFAULT_MAX_ITEM_BYTES {
+            return Err(format!(
+                "`text` exceeds max {DEFAULT_MAX_ITEM_BYTES} bytes ({} bytes)",
+                trimmed.len()
+            ));
+        }
+        let active = self.active_handoff_task(handoff_id).ok_or_else(|| {
+            format!(
+                "no active worker task for handoff `{handoff_id}` (try again once the manager task is active)"
+            )
+        })?;
+        let from = match actor
+            .token_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("main:{name}"),
+            None => "main_agent".to_string(),
+        };
+        let steer = self
+            .core
+            .fleet
+            .steer_task(
+                &active.task_id,
+                mode,
+                &from,
+                trimmed,
+                CancelAuthority::AdminFull,
+                None,
+                Some(&active.worker_id),
+                None,
+            )
+            .await
+            .map_err(|(_, msg)| redact_secrets(&msg))?;
+        let preview = redact_secrets(&super::clip(trimmed, 80));
+        let mode_str = steer_mode_str(mode);
+        let eff_str = steer_mode_str(steer.effective_mode);
+        self.core.audit.ok(
+            "main.handoff.steer",
+            actor,
+            Some(handoff_id.to_string()),
+            json!({
+                "handoff_id": handoff_id,
+                "task_id": active.task_id,
+                "worker_id": active.worker_id,
+                "mode": mode_str,
+                "effective_mode": eff_str,
+                "message_id": steer.message_id,
+                "queue_len": steer.queue_len,
+                "preview": preview,
+            }),
+        );
+        self.publish(MainEventBody::HandoffNote(HandoffNotePayload {
+            id: handoff_id.to_string(),
+            text: format!("[steer:{eff_str}] {preview}"),
+        }));
+        Ok(HandoffSteerResult {
+            task_id: active.task_id,
+            steer,
+        })
+    }
+
     /// A human's answer to a workflow `AskHuman`. Returns `false` when nothing was pending.
     pub fn answer_handoff_ask(
         self: &Arc<Self>,
@@ -1537,6 +1664,22 @@ impl MainAgentHub {
                 message: redact_secrets(&msg),
                 partial: ProjectTaskOutput::default(),
             })?;
+        let _task_binding = progress_id.map(|hid| {
+            let worker_id = task.worker_id.clone();
+            let task_id = task.task_id.clone();
+            lock_or_recover(&self.handoff_tasks, "handoff_tasks").insert(
+                hid.to_string(),
+                super::ActiveHandoffTask {
+                    worker_id,
+                    task_id: task_id.clone(),
+                },
+            );
+            HandoffTaskBindingGuard {
+                hub: self,
+                handoff_id: hid.to_string(),
+                task_id,
+            }
+        });
         let mut events = task.take_events();
         let mut out = ProjectTaskOutput::default();
         let mut last = tokio::time::Instant::now();
@@ -3237,5 +3380,308 @@ mod tests {
             assert!(prompt.contains(&format!("`{role}`")), "missing role {role}");
         }
         assert!(prompt.contains(EXTERNAL_CLI_AGENT_POLICY));
+    }
+
+    #[tokio::test]
+    async fn steer_handoff_validates_state_pending_ask_between_step_and_raii_guard() {
+        use crate::fleet::proto::{
+            FLEET_PROTO_VERSION, METHOD_STEER_TASK, SteerTaskParams, SteerTaskResult, WorkerCaps,
+            WorkerHello,
+        };
+        use crate::projects::ProjectSpec;
+        use crate::rpc::RpcClient;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::fleet::server::FleetState::new(
+            crate::fleet::proto::FleetServerConfig::default(),
+            None,
+        ));
+        let cfg = crate::admin::agent::AdminAgentConfig {
+            default_backend: crate::config::BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        };
+        let options = super::super::MainAgentOptions {
+            root: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+        state.set_main_hub(Arc::clone(&hub));
+
+        // Connect a mock worker supporting task_steer.
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let (cr, cw) = tokio::io::split(client_io);
+        let hello = WorkerHello {
+            msg_type: "worker_hello".into(),
+            proto: FLEET_PROTO_VERSION,
+            token: None,
+            id: "w-mm".into(),
+            nonce: "n-mm".into(),
+            version: "0.1.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "host".into(),
+            cwd: "/srv/work".into(),
+            tags: vec![],
+            permission: "ask".into(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps {
+                prompt: true,
+                max_tasks: 4,
+                subdir: true,
+                task_steer: true,
+                ..WorkerCaps::default()
+            },
+            auth_mode: None,
+            pubkey: None,
+            new_pubkey: None,
+            worker_name: None,
+        };
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let peer = "127.0.0.1:41002".parse().unwrap();
+            let _ = crate::fleet::server::handle_worker(sr, sw, peer, st, hello).await;
+        });
+        let mut br = tokio::io::BufReader::new(cr);
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut br, &mut line)
+            .await
+            .unwrap();
+        let (rpc, mut requests, notifs) = RpcClient::spawn(br, cw);
+        let seen_steers = Arc::new(tokio::sync::Mutex::new(Vec::<SteerTaskParams>::new()));
+        let seen_clone = Arc::clone(&seen_steers);
+        let rpc_task = tokio::spawn(async move {
+            let _rpc = rpc;
+            let _notifs = notifs;
+            while let Some(req) = requests.recv().await {
+                if req.method == METHOD_STEER_TASK {
+                    let p: SteerTaskParams = serde_json::from_value(req.params).unwrap();
+                    seen_clone.lock().await.push(p.clone());
+                    let _ = req
+                        .responder
+                        .ok(json!(SteerTaskResult {
+                            message_id: 7,
+                            queue_len: 1,
+                            effective_mode: p.mode,
+                        }))
+                        .await;
+                } else {
+                    let _ = req.responder.ok(json!({})).await;
+                }
+            }
+        });
+        for _ in 0..50 {
+            if state.worker("w-mm").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _proj = state
+            .projects
+            .create(
+                ProjectSpec {
+                    id: "proj-steer".into(),
+                    name: "Proj Steer".into(),
+                    worker_id: "w-mm".into(),
+                    subdir: "sub".into(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+
+        let insert_handoff =
+            |id: &str, workflow: &str, state_val: HandoffState, asks: Vec<PendingAsk>| {
+                hub.handoffs.lock().unwrap().insert(
+                    id.to_string(),
+                    Handoff {
+                        id: id.to_string(),
+                        workflow: workflow.to_string(),
+                        project_id: Some("proj-steer".into()),
+                        title: "T".into(),
+                        panel: None,
+                        state: state_val,
+                        workflow_state: Value::Null,
+                        outcome: None,
+                        asks,
+                        outstanding: Vec::new(),
+                        origin: Origin {
+                            frontend: "web".into(),
+                            principal_id: "p1".into(),
+                            level: crate::fleet::tokens::AdminLevel::Admin,
+                        },
+                        reply_chat_id: None,
+                        last_report_changed_files: Vec::new(),
+                        timeout_secs: None,
+                        created_at: 1,
+                        updated_at: 1,
+                    },
+                );
+            };
+
+        let actor = AuditActor::new("main").token("tok-1", "alice");
+
+        // Unknown, non-direct, terminal, and awaiting-human handoffs are rejected.
+        let err = hub
+            .steer_handoff("missing", FleetSteerMode::Steer, "hi", actor.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("unknown handoff"), "{err}");
+
+        insert_handoff(
+            "h-dl",
+            workflow_core::DesignLoop.name(),
+            HandoffState::Running,
+            vec![],
+        );
+        let err = hub
+            .steer_handoff("h-dl", FleetSteerMode::Steer, "hi", actor.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("direct"), "{err}");
+
+        insert_handoff(
+            "h-done",
+            workflow_core::Direct.name(),
+            HandoffState::Done,
+            vec![],
+        );
+        let err = hub
+            .steer_handoff("h-done", FleetSteerMode::Steer, "hi", actor.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("finished"), "{err}");
+
+        insert_handoff(
+            "h-ask",
+            workflow_core::Direct.name(),
+            HandoffState::AwaitingHuman,
+            vec![PendingAsk {
+                ask_id: "a1".into(),
+                question: "which?".into(),
+                options: vec!["a".into()],
+                expires_at: 9999999999,
+            }],
+        );
+        let err = hub
+            .steer_handoff("h-ask", FleetSteerMode::Steer, "hi", actor.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("action=\"reply\""), "{err}");
+
+        // Running direct handoff without an active task binding -> between-step retryable error.
+        insert_handoff(
+            "h-run",
+            workflow_core::Direct.name(),
+            HandoffState::Running,
+            vec![],
+        );
+        let err = hub
+            .steer_handoff("h-run", FleetSteerMode::Steer, "hi", actor.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("no active worker task for handoff"), "{err}");
+
+        // Oversized text rejected.
+        let huge = "x".repeat(DEFAULT_MAX_ITEM_BYTES + 1);
+        let err = hub
+            .steer_handoff("h-run", FleetSteerMode::Steer, &huge, actor.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("exceeds max"), "{err}");
+
+        // Active task + RAII guard preserves newer task_id across drop.
+        let task_handle = state
+            .start_prompt(
+                &PromptRequest {
+                    selector: "w-mm".into(),
+                    prompt: "work".into(),
+                    backend: None,
+                    model: None,
+                    reasoning: None,
+                    timeout_secs: 60,
+                    queue_secs: 10,
+                    show_thoughts: false,
+                    advisor: None,
+                    resume_session: None,
+                },
+                TaskOwner::Admin(0),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let real_task_id = task_handle.task_id.clone();
+
+        let old_guard = HandoffTaskBindingGuard {
+            hub: &hub,
+            handoff_id: "h-run".into(),
+            task_id: "t-stale-1".into(),
+        };
+        lock_or_recover(&hub.handoff_tasks, "handoff_tasks").insert(
+            "h-run".into(),
+            super::super::ActiveHandoffTask {
+                worker_id: "w-mm".into(),
+                task_id: real_task_id.clone(),
+            },
+        );
+        drop(old_guard);
+        assert_eq!(
+            hub.active_handoff_task("h-run").unwrap().task_id,
+            real_task_id,
+            "stale guard must not clobber newer task binding"
+        );
+
+        let (_sub_backlog, mut ev_rx) = hub.subscribe(None);
+        let secret = "mht_deadbeef0123456789abcdef";
+        let res = hub
+            .steer_handoff(
+                "h-run",
+                FleetSteerMode::Steer,
+                &format!("focus on tests token={secret}"),
+                actor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.task_id, real_task_id);
+        assert_eq!(res.steer.message_id, 7);
+
+        let recorded = seen_steers.lock().await.clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].task_id, real_task_id);
+
+        // Audit record and emitted HandoffNote redact secrets.
+        let audits = state.audit.recent(&crate::fleet::audit::AuditQuery {
+            action_prefix: Some("main.handoff.steer".into()),
+            limit: 10,
+            ..Default::default()
+        });
+        assert_eq!(audits.len(), 1);
+        let preview = audits[0].detail["preview"].as_str().unwrap();
+        assert!(!preview.contains(secret), "{preview}");
+        assert!(preview.contains("[REDACTED]"), "{preview}");
+
+        let note_ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(note_ev.kind, "handoff_note");
+        assert!(!note_ev.payload["text"].as_str().unwrap().contains(secret));
+
+        // Matching guard removes the entry on drop.
+        let new_guard = HandoffTaskBindingGuard {
+            hub: &hub,
+            handoff_id: "h-run".into(),
+            task_id: real_task_id,
+        };
+        drop(new_guard);
+        assert!(hub.active_handoff_task("h-run").is_none());
+
+        drop(task_handle);
+        rpc_task.abort();
     }
 }

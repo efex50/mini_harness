@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
-use harness_core::fleet::proto::{FILE_CHUNK_BYTES, ProbeOutcome, b64_decode};
+use harness_core::fleet::proto::{FILE_CHUNK_BYTES, FleetSteerMode, ProbeOutcome, b64_decode};
 use harness_core::fleet::redact::redact_secrets;
 use harness_core::tools::{RemoteSpec, remote_workspace_tools};
 use serde::Deserialize;
@@ -237,6 +237,7 @@ const HANDOFF_ACTION_START: &str = "start";
 const HANDOFF_ACTION_STATUS: &str = "status";
 const HANDOFF_ACTION_CANCEL: &str = "cancel";
 const HANDOFF_ACTION_REPLY: &str = "reply";
+const HANDOFF_ACTION_STEER: &str = "steer";
 const HANDOFF_ACTION_TRANSCRIPT: &str = "transcript";
 pub(crate) const HANDOFF_ACTIONS: &[&str] = &[
     HANDOFF_ACTION_LIST,
@@ -244,6 +245,7 @@ pub(crate) const HANDOFF_ACTIONS: &[&str] = &[
     HANDOFF_ACTION_STATUS,
     HANDOFF_ACTION_CANCEL,
     HANDOFF_ACTION_REPLY,
+    HANDOFF_ACTION_STEER,
     HANDOFF_ACTION_TRANSCRIPT,
 ];
 const HANDOFF_DEFAULT_LIST_LIMIT: u64 = 20;
@@ -526,6 +528,11 @@ pub(crate) fn handoff_schema() -> Value {
                     "workflow": { "type": "string", "enum": workflows },
                     "panel": json_string(),
                     "text": json_string(),
+                    "mode": {
+                        "type": "string",
+                        "enum": ["steer", "queue", "interrupt"],
+                        "description": format!("Optional delivery mode for action='{HANDOFF_ACTION_STEER}' (default 'steer').")
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -911,7 +918,7 @@ impl MainAgentHub {
             "provision" => self.provision_tool(args, principal, actor),
             "update_request" => self.update_request_tool(args, principal, actor),
             "project" => self.project_tool(args, principal, actor).await,
-            "handoff" => self.handoff_tool(args, principal, actor),
+            "handoff" => self.handoff_tool(args, principal, actor).await,
             "main_memory" => self.memory_tool(args),
             "knowledge" => self.knowledge_tool(args, actor).await,
             "bug_report" => self.bug_report_tool(args, actor),
@@ -1325,7 +1332,7 @@ impl MainAgentHub {
         Ok(out.to_string())
     }
 
-    fn handoff_tool(
+    async fn handoff_tool(
         self: &Arc<Self>,
         args: &Value,
         principal: Option<AdminPrincipal>,
@@ -1387,6 +1394,7 @@ impl MainAgentHub {
                     map.remove("action");
                     map.remove("id");
                     map.remove("text");
+                    map.remove("mode");
                     map.remove("limit");
                 }
                 let request: HandoffRequest = serde_json::from_value(fields)?;
@@ -1433,6 +1441,42 @@ impl MainAgentHub {
                     .ok_or_else(|| anyhow!("no question is pending"))?;
                 let ok = self.answer_handoff_ask(&ask.ask_id, Some(0), Some(text.into()), actor);
                 Ok(json!({ "delivered": ok }).to_string())
+            }
+            HANDOFF_ACTION_STEER => {
+                let id = id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("`id` is required"))?;
+                let text = args["text"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("`text` is required"))?;
+                let mode = match args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    None | Some("steer") => FleetSteerMode::Steer,
+                    Some("queue") => FleetSteerMode::Queue,
+                    Some("interrupt") => FleetSteerMode::Interrupt,
+                    Some(other) => bail!(
+                        "invalid steer mode `{other}` (expected 'steer', 'queue', or 'interrupt')"
+                    ),
+                };
+                let res = self
+                    .steer_handoff(id, mode, text, actor)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                Ok(json!({
+                    "delivered": true,
+                    "handoff_id": id,
+                    "task_id": res.task_id,
+                    "message_id": res.steer.message_id,
+                    "queue_len": res.steer.queue_len,
+                    "effective_mode": super::workflow::steer_mode_str(res.steer.effective_mode),
+                })
+                .to_string())
             }
             HANDOFF_ACTION_TRANSCRIPT => {
                 let id = id
@@ -2635,7 +2679,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             handoff["inputSchema"]["properties"]["action"]["enum"],
-            json!(["list", "start", "status", "cancel", "reply", "transcript"])
+            json!([
+                "list",
+                "start",
+                "status",
+                "cancel",
+                "reply",
+                "steer",
+                "transcript"
+            ])
         );
         assert!(handoff["inputSchema"]["properties"]["limit"].is_object());
     }
@@ -4163,9 +4215,52 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        for valid in ["list", "start", "status", "cancel", "reply", "transcript"] {
+        for valid in [
+            "list",
+            "start",
+            "status",
+            "cancel",
+            "reply",
+            "steer",
+            "transcript",
+        ] {
             assert!(bad_handoff.contains(valid), "{bad_handoff}");
         }
+
+        // `handoff` `steer` validates required fields, mode, and rejects non-running/pending-ask handoffs.
+        let missing_text = hub
+            .call_tool(
+                "handoff",
+                &json!({ "action": "steer", "id": "h-mid" }),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_text.contains("`text` is required"),
+            "{missing_text}"
+        );
+        let bad_mode = hub
+            .call_tool(
+                "handoff",
+                &json!({ "action": "steer", "id": "h-mid", "text": "go", "mode": "bogus" }),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(bad_mode.contains("invalid steer mode"), "{bad_mode}");
+        let finished_err = hub
+            .call_tool(
+                "handoff",
+                &json!({ "action": "steer", "id": "h-mid", "text": "go" }),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(finished_err.contains("already finished"), "{finished_err}");
 
         // `diagnostics` `{}` defaults to `overview`.
         let diag_default = hub

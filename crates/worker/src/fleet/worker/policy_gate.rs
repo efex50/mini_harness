@@ -470,6 +470,7 @@ impl WorkerRuntime {
             | "worker/kill"
             | "worker/control"
             | "fleet/cancel"
+            | METHOD_STEER_TASK
             | "fleet/exec_cancel"
             | "shell/close"
             | "tunnel/close"

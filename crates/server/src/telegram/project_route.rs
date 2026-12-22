@@ -104,7 +104,7 @@ fn fallback_to_main(hub: &TelegramHub, principal: &TgPrincipal) {
 }
 
 /// Verifies project, ACL, and worker capabilities before starting a routed turn.
-fn verify_route_target(
+pub(crate) fn verify_route_target(
     hub: &TelegramHub,
     principal: &TgPrincipal,
     project_id: &str,
@@ -759,8 +759,31 @@ pub(crate) async fn route(
         }),
     );
 
+    struct ProjectTaskBindingGuard<'a> {
+        hub: &'a TelegramHub,
+        key: (i64, Option<i64>),
+        task_id: String,
+    }
+
+    impl Drop for ProjectTaskBindingGuard<'_> {
+        fn drop(&mut self) {
+            self.hub
+                .unregister_project_task_if_matches(self.key, &self.task_id);
+        }
+    }
+
     let chat_key = user_workspace::task_key(&principal);
-    hub.register_project_task(chat_key, task.task_id.clone());
+    hub.register_project_task(
+        chat_key,
+        task.task_id.clone(),
+        project.id.clone(),
+        project.worker_id.clone(),
+    );
+    let _task_binding = ProjectTaskBindingGuard {
+        hub,
+        key: chat_key,
+        task_id: task.task_id.clone(),
+    };
 
     let cancel_kind = InteractionKind::Cancel {
         chat_id: chat_key.0,

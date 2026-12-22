@@ -902,6 +902,7 @@ fn main_approval_mode_parity_and_default_auto_all_coverage() {
         ("handoff", json!({ "action": "list" }), true, true, true),
         ("handoff", json!({ "action": "start" }), true, true, true),
         ("handoff", json!({ "action": "reply" }), true, true, true),
+        ("handoff", json!({ "action": "steer" }), true, true, true),
         ("handoff", json!({ "action": "cancel" }), true, true, true),
         ("handoff", json!({ "action": "status" }), true, true, true),
         (
@@ -1650,6 +1651,10 @@ fn schema_action_enums_and_descriptions_match_registries() {
     assert_eq!(
         json_string_array(&handoff["inputSchema"]["properties"]["workflow"]["enum"]),
         WorkflowRegistry::with_builtins().names()
+    );
+    assert_eq!(
+        json_string_array(&handoff["inputSchema"]["properties"]["mode"]["enum"]),
+        ["steer", "queue", "interrupt"]
     );
     let handoff_desc = handoff["description"].as_str().unwrap();
     assert!(handoff_desc.contains(&format!("`{}`", Direct.name())));

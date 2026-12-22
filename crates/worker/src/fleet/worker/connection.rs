@@ -380,6 +380,8 @@ pub(super) async fn run_worker_connection(
         probe_subdir: true,
         confined: cfg!(feature = "acp") && harness_core::tools::shell::bwrap_caps().await.available,
         backends: installed_backends(),
+        pre_approved_exec: true,
+        task_steer: cfg!(feature = "acp") && cfg.allow_prompt,
     };
 
     let make_hello = |token: Option<String>,

@@ -429,6 +429,12 @@ pub struct MainAgentOptions {
     pub manager_timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveHandoffTask {
+    pub worker_id: String,
+    pub task_id: String,
+}
+
 pub struct MainAgentHub {
     pub(crate) core: AdminCore,
     agent: Arc<AdminAgent>,
@@ -446,6 +452,7 @@ pub struct MainAgentHub {
     pub(crate) default_target: String,
     pub(crate) workflows: WorkflowRegistry,
     pub(crate) handoffs: Mutex<BTreeMap<String, Handoff>>,
+    pub(crate) handoff_tasks: Mutex<HashMap<String, ActiveHandoffTask>>,
     pub(crate) running: Mutex<HashMap<String, Vec<tokio::task::AbortHandle>>>,
     views: broadcast::Sender<MainEvent>,
     ring: Mutex<VecDeque<MainEvent>>,
@@ -674,6 +681,7 @@ impl MainAgentHub {
             default_target,
             workflows: WorkflowRegistry::with_builtins(),
             handoffs: Mutex::new(handoffs),
+            handoff_tasks: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
             views,
             ring: Mutex::new(VecDeque::new()),
@@ -715,6 +723,12 @@ impl MainAgentHub {
 
     pub fn agent(&self) -> &Arc<AdminAgent> {
         &self.agent
+    }
+
+    pub(crate) fn active_handoff_task(&self, handoff_id: &str) -> Option<ActiveHandoffTask> {
+        harness_core::sync::lock_or_recover(&self.handoff_tasks, "handoff_tasks")
+            .get(handoff_id)
+            .cloned()
     }
 
     /// Configured server-level Middle Manager timeout override (`Some(0)` = unlimited).

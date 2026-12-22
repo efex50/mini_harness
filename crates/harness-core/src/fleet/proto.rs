@@ -198,6 +198,8 @@ pub const ERR_DENIED: i64 = -32006;
 pub const ERR_TIMEOUT: i64 = -32008;
 /// Target file already exists and the caller did not request overwrite.
 pub const ERR_TARGET_EXISTS: i64 = -32009;
+/// Referenced fleet task is not running or unknown on this worker.
+pub const ERR_TASK_NOT_FOUND: i64 = -32010;
 
 #[derive(Debug, Clone)]
 pub struct FleetServerConfig {
@@ -323,6 +325,12 @@ pub struct WorkerCaps {
     /// Agent backend commands installed on the worker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
+    /// Worker honors `pre_approved` on tool call RPCs for already-approved exec calls.
+    #[serde(default)]
+    pub pre_approved_exec: bool,
+    /// Worker supports `fleet/steer` (`METHOD_STEER_TASK`) for running prompt tasks.
+    #[serde(default)]
+    pub task_steer: bool,
 }
 
 /// Name used by the orchestrator plan for [`WorkerCaps`].
@@ -452,6 +460,10 @@ pub struct WorkerView {
     pub health: Option<WorkerHealth>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 pub const METHOD_TOOL_PREFLIGHT_V1: &str = "harness/tool_preflight_v1";
 pub const METHOD_TOOL_CALL_V1: &str = "harness/tool_call_v1";
 
@@ -469,9 +481,12 @@ pub struct ScopedToolCallParams {
     pub project_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::lease::LeaseRef>,
+    /// True when the server already obtained human approval for this call.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pre_approved: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCallParams {
     pub name: String,
     #[serde(default)]
@@ -480,6 +495,9 @@ pub struct ToolCallParams {
     /// (`exec:<exec_id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_id: Option<String>,
+    /// True when the server already obtained human approval for this call.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pre_approved: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1166,6 +1184,36 @@ pub const WORKER_RESTART_EXIT_CODE: i32 = 75;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelTaskParams {
     pub task_id: String,
+}
+
+/// Server -> worker JSON-RPC method for steering, queueing, or interrupting a running task.
+pub const METHOD_STEER_TASK: &str = "fleet/steer";
+
+/// Delivery mode for a [`METHOD_STEER_TASK`] request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FleetSteerMode {
+    Steer,
+    Queue,
+    Interrupt,
+}
+
+/// Parameters for a [`METHOD_STEER_TASK`] request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerTaskParams {
+    pub task_id: String,
+    pub mode: FleetSteerMode,
+    pub from: String,
+    pub text: String,
+}
+
+/// Response payload for a [`METHOD_STEER_TASK`] request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerTaskResult {
+    pub message_id: u64,
+    pub queue_len: usize,
+    pub effective_mode: FleetSteerMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2156,5 +2204,112 @@ mod tests {
         assert!(normalize_pair_code("abcd-efgu").is_none());
         assert!(normalize_pair_code("ABCD-EFG!").is_none());
         assert!(normalize_pair_code("ABCD-EFGÜ").is_none());
+    }
+
+    #[test]
+    fn tool_call_params_pre_approved_wire_format_and_strictness() {
+        let scoped_false = ScopedToolCallParams {
+            name: "shell".to_string(),
+            arguments: json!({ "command": "true" }),
+            exec_id: "exec-1".to_string(),
+            project_root: Some("proj".to_string()),
+            lease: None,
+            pre_approved: false,
+        };
+        let encoded_false = serde_json::to_value(&scoped_false).unwrap();
+        assert!(encoded_false.get("pre_approved").is_none());
+        assert_eq!(roundtrip(&scoped_false), scoped_false);
+
+        let scoped_true = ScopedToolCallParams {
+            pre_approved: true,
+            ..scoped_false
+        };
+        let encoded_true = serde_json::to_value(&scoped_true).unwrap();
+        assert_eq!(encoded_true.get("pre_approved"), Some(&json!(true)));
+        assert_eq!(roundtrip(&scoped_true), scoped_true);
+
+        let mut scoped_with_unknown = encoded_true;
+        scoped_with_unknown["unexpected"] = json!(1);
+        assert!(serde_json::from_value::<ScopedToolCallParams>(scoped_with_unknown).is_err());
+
+        let tool_false = ToolCallParams {
+            name: "shell".to_string(),
+            arguments: json!({ "command": "true" }),
+            exec_id: Some("exec-2".to_string()),
+            pre_approved: false,
+        };
+        let tool_encoded_false = serde_json::to_value(&tool_false).unwrap();
+        assert!(tool_encoded_false.get("pre_approved").is_none());
+        assert_eq!(roundtrip(&tool_false), tool_false);
+
+        let tool_legacy: ToolCallParams =
+            serde_json::from_value(json!({ "name": "read" })).unwrap();
+        assert!(!tool_legacy.pre_approved);
+
+        let tool_true = ToolCallParams {
+            pre_approved: true,
+            ..tool_false
+        };
+        let tool_encoded_true = serde_json::to_value(&tool_true).unwrap();
+        assert_eq!(tool_encoded_true.get("pre_approved"), Some(&json!(true)));
+        assert_eq!(roundtrip(&tool_true), tool_true);
+    }
+
+    #[test]
+    fn legacy_worker_caps_defaults_pre_approved_exec_and_task_steer_false() {
+        let caps: WorkerCaps = serde_json::from_value(json!({
+            "tools": ["shell"],
+            "prompt": true,
+            "max_tasks": 2,
+            "max_inflight": 4,
+            "scoped_tool_call": true
+        }))
+        .unwrap();
+        assert!(!caps.pre_approved_exec);
+        assert!(!caps.task_steer);
+    }
+
+    #[test]
+    fn steer_task_proto_roundtrip_and_strict_params() {
+        assert_eq!(METHOD_STEER_TASK, "fleet/steer");
+        assert_eq!(ERR_TASK_NOT_FOUND, -32010);
+
+        for (mode, expected_wire) in [
+            (FleetSteerMode::Steer, "steer"),
+            (FleetSteerMode::Queue, "queue"),
+            (FleetSteerMode::Interrupt, "interrupt"),
+        ] {
+            let wire = serde_json::to_value(mode).unwrap();
+            assert_eq!(wire, json!(expected_wire));
+            assert_eq!(
+                serde_json::from_value::<FleetSteerMode>(wire).unwrap(),
+                mode
+            );
+
+            let params = SteerTaskParams {
+                task_id: "t-1".to_string(),
+                mode,
+                from: "operator".to_string(),
+                text: "stop and check tests".to_string(),
+            };
+            assert_eq!(roundtrip(&params), params);
+
+            let result = SteerTaskResult {
+                message_id: 42,
+                queue_len: 3,
+                effective_mode: mode,
+            };
+            assert_eq!(roundtrip(&result), result);
+        }
+
+        let mut with_unknown = serde_json::to_value(SteerTaskParams {
+            task_id: "t-1".to_string(),
+            mode: FleetSteerMode::Steer,
+            from: "operator".to_string(),
+            text: "hi".to_string(),
+        })
+        .unwrap();
+        with_unknown["extra"] = json!(true);
+        assert!(serde_json::from_value::<SteerTaskParams>(with_unknown).is_err());
     }
 }

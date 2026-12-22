@@ -39,6 +39,7 @@ const RESERVED_ARG_KEYS: &[&str] = &[
     "dispatch_id",
     "authority",
     "principal",
+    "pre_approved",
 ];
 
 /// Model-facing input of a worker call, borrowed from the raw tool arguments.
@@ -736,6 +737,7 @@ mod tests {
             "dispatch_id",
             "authority",
             "exec_id",
+            "pre_approved",
             "bogus",
         ] {
             let mut obj = Map::new();
@@ -773,7 +775,14 @@ mod tests {
             ))
             .contains("'cwd'")
         );
-        for key in ["principal", "lease", "dispatch_id", "sandbox", "bogus"] {
+        for key in [
+            "principal",
+            "lease",
+            "dispatch_id",
+            "pre_approved",
+            "sandbox",
+            "bogus",
+        ] {
             let mut obj = Map::new();
             obj.insert("selector".into(), json!("w"));
             obj.insert("command".into(), json!("id"));
@@ -849,7 +858,14 @@ mod tests {
             ("read", json!({ "path": "a" })),
         ];
         for (name, args) in base {
-            for key in ["bogus", "project_root", "lease", "principal", "dispatch_id"] {
+            for key in [
+                "bogus",
+                "project_root",
+                "lease",
+                "principal",
+                "dispatch_id",
+                "pre_approved",
+            ] {
                 let mut with_extra = args.clone();
                 with_extra[key] = json!("x");
                 assert!(

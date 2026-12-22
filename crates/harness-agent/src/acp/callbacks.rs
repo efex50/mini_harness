@@ -42,6 +42,7 @@ use crate::tools::{
     KNOWLEDGE_TOOL, KnowledgeSink, RemoteSubagentTarget, SCOPE_REQUEST_TOOL, SKILL_READ_TOOL,
     TELEGRAM_REPLY_TOOL, TgReplySink, ToolResult, WorkspaceGuard, execute_tool_with_allowed,
 };
+use harness_core::fleet::proto::FleetSteerMode;
 use harness_core::inbox::{
     AgentInbox, InboxKind, format_merged_prompt, format_redacted_preview, format_steer_injection,
     render_message_body,
@@ -144,8 +145,9 @@ pub struct CallbackHandler {
     knowledge: Option<Arc<dyn KnowledgeSink>>,
     /// Replaceable: a parked subagent session is rebound to its new run's task.
     bug_sink: StdMutex<Option<Arc<dyn BugSink>>>,
-    inbox: Option<Arc<AgentInbox>>,
+    inbox: StdMutex<Option<Arc<AgentInbox>>>,
     inbox_turn: StdMutex<InboxTurn>,
+    inbox_interrupt_enabled: AtomicBool,
     turn_assistant_buf: Arc<Mutex<String>>,
     history_recorder: Option<(HistoryStore, Arc<RwLock<String>>)>,
     subagent_depth: usize,
@@ -200,8 +202,9 @@ impl CallbackHandler {
             tg_reply: None,
             knowledge: None,
             bug_sink: StdMutex::new(None),
-            inbox: None,
+            inbox: StdMutex::new(None),
             inbox_turn: StdMutex::default(),
+            inbox_interrupt_enabled: AtomicBool::new(false),
             turn_assistant_buf,
             history_recorder,
             subagent_depth,
@@ -361,25 +364,89 @@ impl CallbackHandler {
         } else {
             self.extra_tools.remove(INBOX_TOOL);
         }
-        self.inbox = inbox;
+        *lock_or_recover(&self.inbox, "acp-inbox") = inbox;
         self
     }
 
     pub fn has_inbox(&self) -> bool {
-        self.inbox.is_some()
+        lock_or_recover(&self.inbox, "acp-inbox").is_some()
     }
 
     pub fn inbox(&self) -> Option<Arc<AgentInbox>> {
-        self.inbox.clone()
+        lock_or_recover(&self.inbox, "acp-inbox").clone()
+    }
+
+    pub(crate) fn enable_inbox_interrupt(&self) {
+        self.inbox_interrupt_enabled.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn disable_inbox_interrupt(&self) {
+        self.inbox_interrupt_enabled.store(false, Ordering::Release);
+    }
+
+    /// Detaches the session inbox and resets interrupt state before shutdown or pooling.
+    pub(crate) fn clear_session_inbox(&self) {
+        self.inbox_interrupt_enabled.store(false, Ordering::Release);
+        {
+            let mut turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
+            turn.interrupt = Weak::new();
+            turn.pending_interrupts.clear();
+        }
+        *lock_or_recover(&self.inbox, "acp-inbox") = None;
     }
 
     pub(super) fn open_inbox_turn(&self) -> Option<Arc<Notify>> {
-        if self.inbox.is_none() || self.broker_task.load(Ordering::SeqCst) == 0 {
+        if !self.has_inbox() {
+            return None;
+        }
+        if self.broker_task.load(Ordering::SeqCst) == 0
+            && !self.inbox_interrupt_enabled.load(Ordering::Acquire)
+        {
             return None;
         }
         let interrupt = Arc::new(Notify::new());
         lock_or_recover(&self.inbox_turn, "acp-inbox-turn").interrupt = Arc::downgrade(&interrupt);
         Some(interrupt)
+    }
+
+    fn deliver_to_inbox(
+        &self,
+        inbox: &AgentInbox,
+        turn: &mut InboxTurn,
+        mode: FleetSteerMode,
+        from: &str,
+        text: &str,
+        promote_unattached_interrupt: bool,
+    ) -> anyhow::Result<(u64, usize, FleetSteerMode)> {
+        match mode {
+            FleetSteerMode::Queue => {
+                let msg = inbox.push(from, InboxKind::Queued, text)?;
+                Ok((msg.id, inbox.len(), FleetSteerMode::Queue))
+            }
+            FleetSteerMode::Steer => {
+                let msg = inbox.push(from, InboxKind::Steer, text)?;
+                Ok((msg.id, inbox.len(), FleetSteerMode::Steer))
+            }
+            FleetSteerMode::Interrupt => {
+                if let Some(interrupt) = turn.interrupt.upgrade() {
+                    let msg = inbox.push(from, InboxKind::Steer, text)?;
+                    inbox.promote_to_front(msg.id);
+                    turn.pending_interrupts.push(msg.id);
+                    if turn.pending_interrupts.len() == 1 {
+                        interrupt.notify_one();
+                    }
+                    return Ok((msg.id, inbox.len(), FleetSteerMode::Interrupt));
+                }
+                if promote_unattached_interrupt {
+                    let msg = inbox.push(from, InboxKind::Steer, text)?;
+                    inbox.promote_to_front(msg.id);
+                    Ok((msg.id, inbox.len(), FleetSteerMode::Steer))
+                } else {
+                    let msg = inbox.push(from, InboxKind::Queued, text)?;
+                    Ok((msg.id, inbox.len(), FleetSteerMode::Queue))
+                }
+            }
+        }
     }
 
     pub(crate) fn deliver_inbox_message(
@@ -389,30 +456,51 @@ impl CallbackHandler {
         from: &str,
         text: &str,
     ) -> anyhow::Result<(u64, usize, MessageMode)> {
+        let inbox = self
+            .inbox()
+            .ok_or_else(|| anyhow::anyhow!("session inbox is disabled"))?;
         let mut turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
         if self.broker_task.load(Ordering::SeqCst) != task_id {
             anyhow::bail!("subagent task `{task_id}` no longer owns this session");
         }
-        let inbox = self
-            .inbox
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("session inbox is disabled"))?;
-        if let MessageMode::Interrupt = mode
-            && let Some(interrupt) = turn.interrupt.upgrade()
-        {
-            let msg = inbox.push(from, InboxKind::Steer, text)?;
-            inbox.promote_to_front(msg.id);
-            turn.pending_interrupts.push(msg.id);
-            if turn.pending_interrupts.len() == 1 {
-                interrupt.notify_one();
-            }
-            return Ok((msg.id, inbox.len(), mode));
+        let fleet_mode = match mode {
+            MessageMode::Normal(InboxKind::Queued) => FleetSteerMode::Queue,
+            MessageMode::Normal(InboxKind::Steer) => FleetSteerMode::Steer,
+            MessageMode::Interrupt => FleetSteerMode::Interrupt,
+        };
+        let (id, len, eff) =
+            self.deliver_to_inbox(&inbox, &mut turn, fleet_mode, from, text, false)?;
+        let eff_mode = match eff {
+            FleetSteerMode::Queue => MessageMode::Normal(InboxKind::Queued),
+            FleetSteerMode::Steer => MessageMode::Normal(InboxKind::Steer),
+            FleetSteerMode::Interrupt => MessageMode::Interrupt,
+        };
+        Ok((id, len, eff_mode))
+    }
+
+    /// Delivers a steer/queue/interrupt message to a top-level session whose inbox interrupt
+    /// delivery has been explicitly enabled via `AcpSession::enable_inbox_interrupt`.
+    pub fn deliver_session_inbox_message(
+        &self,
+        mode: FleetSteerMode,
+        from: &str,
+        text: &str,
+    ) -> anyhow::Result<(u64, usize, FleetSteerMode)> {
+        if !self.inbox_interrupt_enabled.load(Ordering::Acquire) {
+            anyhow::bail!("session inbox delivery is disabled");
         }
-        mode.enqueue(inbox, from, text)
+        let inbox = self
+            .inbox()
+            .ok_or_else(|| anyhow::anyhow!("session inbox is disabled"))?;
+        let mut turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
+        if !self.inbox_interrupt_enabled.load(Ordering::Acquire) {
+            anyhow::bail!("session inbox delivery is disabled");
+        }
+        self.deliver_to_inbox(&inbox, &mut turn, mode, from, text, true)
     }
 
     pub(super) fn take_inbox_follow_up(&self, allow_queued: bool) -> Option<String> {
-        let inbox = self.inbox.as_deref()?;
+        let inbox = self.inbox()?;
         let (items, interrupts) = {
             let mut turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
             if !allow_queued && turn.pending_interrupts.is_empty() {
@@ -535,7 +623,7 @@ impl CallbackHandler {
             return self.has_bug_report() && self.extra_tools.contains(name);
         }
         if name == INBOX_TOOL {
-            return self.inbox.is_some() && self.extra_tools.contains(name);
+            return self.has_inbox() && self.extra_tools.contains(name);
         }
         if EXTRA_TOOL_NAMES.contains(&name) {
             return self.extra_tools.contains(name);
@@ -1635,7 +1723,7 @@ impl CallbackHandler {
         if tool_name == INBOX_TOOL || !self.extra_tools.contains(INBOX_TOOL) {
             return;
         }
-        let Some(inbox) = &self.inbox else {
+        let Some(inbox) = self.inbox() else {
             return;
         };
         let steers = {
@@ -1676,12 +1764,13 @@ impl CallbackHandler {
     /// `inbox` tool allowing the agent to peek or read pending queued/steer messages.
     fn handle_inbox(&self, name: String, arguments: &Value) -> Value {
         let res = {
+            let inbox = self.inbox();
             let turn = lock_or_recover(&self.inbox_turn, "acp-inbox-turn");
-            match &self.inbox {
+            match inbox.as_deref() {
                 Some(_) if !turn.pending_interrupts.is_empty() => {
                     ToolResult::ok("Pending messages will be delivered in the next turn.")
                 }
-                Some(inbox) => run_inbox(inbox.as_ref(), arguments),
+                Some(inbox) => run_inbox(inbox, arguments),
                 None => ToolResult::err("inbox is not enabled for this session"),
             }
         };
@@ -4090,5 +4179,91 @@ mod tests {
             .expect("second result")
             .unwrap();
         assert_eq!(rejected["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn deliver_session_inbox_message_gates_and_handles_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello world").unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let inbox = Arc::new(AgentInbox::with_defaults());
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let handler = CallbackHandler::new(
+            guard,
+            Arc::new(RwLock::new(PermissionMode::AutoAll)),
+            Arc::new(RwLock::new(SessionModels::default())),
+            false,
+            events_tx,
+            false,
+            Arc::new(Mutex::new(String::new())),
+            None,
+            0,
+        )
+        .with_inbox(Some(Arc::clone(&inbox)));
+
+        // Broker task is 0 and `inbox_interrupt_enabled` is false by default.
+        assert!(handler.open_inbox_turn().is_none());
+        let err = handler
+            .deliver_session_inbox_message(FleetSteerMode::Steer, "tg", "ignored")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disabled"), "{err}");
+
+        handler.enable_inbox_interrupt();
+        let notify = handler
+            .open_inbox_turn()
+            .expect("open_inbox_turn enabled for broker_task == 0");
+
+        let (steer_id, len, eff) = handler
+            .deliver_session_inbox_message(FleetSteerMode::Steer, "tg:op", "check note")
+            .unwrap();
+        assert_eq!(eff, FleetSteerMode::Steer);
+        assert_eq!(len, 1);
+
+        let tool_res = handler
+            .handle_harness_tool_call(
+                &json!({ "name": "read", "arguments": { "path": "note.txt" } }),
+            )
+            .await
+            .unwrap();
+        let out = tool_res["output"].as_str().unwrap();
+        assert!(out.contains("hello world"), "{out}");
+        assert!(out.contains("<queued_messages>"), "{out}");
+        assert!(out.contains("check note"), "{out}");
+        assert!(inbox.is_empty(), "steer should be drained by tool result");
+
+        let (q_id, len, eff) = handler
+            .deliver_session_inbox_message(FleetSteerMode::Queue, "tg:op", "later task")
+            .unwrap();
+        assert_eq!(eff, FleetSteerMode::Queue);
+        assert_eq!(len, 1);
+        assert_ne!(q_id, steer_id);
+
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        let (int_id, len, eff) = handler
+            .deliver_session_inbox_message(FleetSteerMode::Interrupt, "tg:op", "stop and pivot")
+            .unwrap();
+        assert_eq!(eff, FleetSteerMode::Interrupt);
+        assert_eq!(len, 2);
+        assert_eq!(inbox.peek()[0].id, int_id);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+            .await
+            .expect("interrupt must notify active turn");
+
+        let follow_up = handler
+            .take_inbox_follow_up(false)
+            .expect("pending interrupt drains follow-up even when allow_queued=false");
+        assert!(follow_up.contains("[interrupt from=tg:op]\nstop and pivot"));
+        assert!(follow_up.contains("[queued from=tg:op]\nlater task"));
+
+        handler.clear_session_inbox();
+        assert!(!handler.has_inbox());
+        assert!(handler.open_inbox_turn().is_none());
+        assert!(
+            handler
+                .deliver_session_inbox_message(FleetSteerMode::Steer, "tg", "after clear")
+                .is_err()
+        );
     }
 }

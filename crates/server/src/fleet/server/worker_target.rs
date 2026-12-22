@@ -65,6 +65,7 @@ const RESERVED_LEGACY_ARG_KEYS: &[&str] = &[
     "dispatch_id",
     "authority",
     "principal",
+    "pre_approved",
 ];
 
 /// Execution target resolved and authorized by this module's resolver.
@@ -1162,6 +1163,7 @@ pub async fn preflight_worker_call(
             exec_id,
             project_root: wt.project.as_ref().map(|p| p.subdir.clone()),
             lease: wt.lease.clone(),
+            pre_approved: false,
         };
         let params_json = serde_json::to_value(&params)
             .map_err(|e| Denied::new(format!("failed to encode preflight params: {e}")))?;
@@ -1395,6 +1397,12 @@ pub(super) async fn execute_prepared_on_workers(
 
     let is_remote = prepared.spec().is_some();
     let main_origin = prepared.authority.main_origin;
+    let shell_pre_approved_candidate = main_origin
+        && matches!(prepared.spec(), Some(s) if s.rule == WorkerRule::Shell)
+        && matches!(
+            prepared.authority.approval_receipt.as_deref(),
+            Some("auto:auto-all" | "auto:full-auto")
+        );
     let fan_sem = Arc::new(Semaphore::new(parallel));
     let mut join_set = JoinSet::new();
 
@@ -1483,8 +1491,22 @@ pub(super) async fn execute_prepared_on_workers(
                 state_clone.task_seq.fetch_add(1, Ordering::Relaxed),
                 random_hex(8)
             );
+            let shell_pre_approved = shell_pre_approved_candidate
+                && state_clone.main_hub().is_some_and(|h| {
+                    matches!(
+                        h.approval_mode(),
+                        crate::main_agent::MainApprovalMode::AutoAll
+                            | crate::main_agent::MainApprovalMode::FullAuto
+                    )
+                });
+            let wire_pre_approved = shell_pre_approved && worker.caps().pre_approved_exec;
             let main_exec_guard = (main_origin && (is_remote || tool_name == "shell")).then(|| {
-                state_clone.register_main_tool_exec(&exec_id, &worker.info.id, worker.conn_id)
+                state_clone.register_main_tool_exec_with_pre_approval(
+                    &exec_id,
+                    &worker.info.id,
+                    worker.conn_id,
+                    shell_pre_approved,
+                )
             });
 
             let (rpc_method, rpc_params) = if is_remote {
@@ -1494,6 +1516,7 @@ pub(super) async fn execute_prepared_on_workers(
                     exec_id: exec_id.clone(),
                     project_root: wt.project.as_ref().map(|p| p.subdir.clone()),
                     lease: wt.lease.clone(),
+                    pre_approved: wire_pre_approved,
                 };
                 match serde_json::to_value(&scoped) {
                     Ok(params) => (METHOD_TOOL_CALL_V1, params),
@@ -1529,14 +1552,15 @@ pub(super) async fn execute_prepared_on_workers(
                     }
                 }
             } else {
-                (
-                    "harness/tool_call",
-                    json!({
-                        "name": tool_name,
-                        "arguments": args_clone,
-                        "exec_id": exec_id,
-                    }),
-                )
+                let mut legacy_params = json!({
+                    "name": tool_name,
+                    "arguments": args_clone,
+                    "exec_id": exec_id,
+                });
+                if wire_pre_approved {
+                    legacy_params["pre_approved"] = json!(true);
+                }
+                ("harness/tool_call", legacy_params)
             };
 
             let call_timeout = Duration::from_millis(timeout_ms.saturating_add(5_000));
@@ -1752,4 +1776,573 @@ pub(super) async fn execute_prepared_on_workers(
         },
         summary_json,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::config::BackendPreset;
+    use crate::fleet::audit::AuditQuery;
+    use crate::fleet::events::FleetEvent;
+    use crate::fleet::proto::{CtlHello, FLEET_PROTO_VERSION, Welcome, WorkerCaps, WorkerHello};
+    use crate::fleet::server::connection::handle_worker;
+    use crate::fleet::server::ctl::handle_ctl;
+    use crate::fleet::server::{ApprovalAuthority, FleetServerConfig, create_bound_dispatch};
+    use crate::main_agent::{MainAgentHub, MainAgentOptions, MainApprovalMode};
+    use crate::projects::ProjectSpec;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    fn test_hello(id: &str, pre_approved_exec: bool) -> WorkerHello {
+        WorkerHello {
+            msg_type: "worker_hello".to_string(),
+            proto: FLEET_PROTO_VERSION,
+            token: None,
+            id: id.to_string(),
+            nonce: format!("nonce-{id}"),
+            version: "0.1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            hostname: "node-a".to_string(),
+            cwd: "/work".to_string(),
+            tags: vec!["gpu".to_string()],
+            permission: "ask".to_string(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps {
+                subdir: true,
+                scope: false,
+                backends: Vec::new(),
+                tools: vec!["ls".into(), "read".into(), "edit".into(), "shell".into()],
+                prompt: true,
+                max_tasks: 2,
+                max_inflight: 4,
+                control: false,
+                exec_stream: false,
+                shell_pty: false,
+                shell_reattach: false,
+                introspect: false,
+                configure: false,
+                remote_approval: true,
+                sessions: false,
+                files: false,
+                upload: false,
+                ed25519_auth: false,
+                skills: false,
+                tg_relay: false,
+                knowledge_relay: false,
+                probe_subdir: false,
+                confined: false,
+                scoped_tool_call: true,
+                pre_approved_exec,
+                task_steer: false,
+            },
+            auth_mode: None,
+            pubkey: None,
+            new_pubkey: None,
+            worker_name: None,
+        }
+    }
+
+    async fn spawn_mock_worker(
+        state: &Arc<FleetState>,
+        id: &str,
+        port: u16,
+        pre_approved_exec: bool,
+        ask_permission_fallback: bool,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        tokio::task::JoinHandle<()>,
+        Arc<Mutex<Vec<(String, Value)>>>,
+        Arc<Mutex<Vec<Value>>>,
+    ) {
+        let peer: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let (srv, cli) = duplex(64 * 1024);
+        let (r, w) = tokio::io::split(srv);
+        let (mut cli_r, cli_w) = tokio::io::split(cli);
+        let hw = tokio::spawn(handle_worker(
+            r,
+            w,
+            peer,
+            Arc::clone(state),
+            test_hello(id, pre_approved_exec),
+        ));
+
+        let mut line_bytes = Vec::new();
+        loop {
+            let b = cli_r.read_u8().await.unwrap();
+            line_bytes.push(b);
+            if b == b'\n' {
+                break;
+            }
+        }
+        let welcome: Welcome = serde_json::from_slice(&line_bytes).unwrap();
+        assert!(welcome.ok);
+
+        let (peer_rpc, mut peer_req_rx, _peer_notif_rx) =
+            RpcClient::spawn_with_limit(cli_r, cli_w, 4 * 1024 * 1024);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let perm_replies = Arc::new(Mutex::new(Vec::new()));
+        let rec_ref = Arc::clone(&recorded);
+        let perm_ref = Arc::clone(&perm_replies);
+        let side = tokio::spawn(async move {
+            while let Some(req) = peer_req_rx.recv().await {
+                if req.method == "ping" {
+                    let _ = req.responder.ok(json!({ "ok": true })).await;
+                    continue;
+                }
+                rec_ref
+                    .lock()
+                    .unwrap()
+                    .push((req.method.clone(), req.params.clone()));
+                if req.method == METHOD_TOOL_PREFLIGHT_V1 {
+                    let _ = req
+                        .responder
+                        .ok(json!({ "output": "", "isError": false }))
+                        .await;
+                    continue;
+                }
+                if req.method == METHOD_TOOL_CALL_V1 {
+                    let wire_pre = req
+                        .params
+                        .get("pre_approved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if ask_permission_fallback && !wire_pre {
+                        let exec_id = req.params["exec_id"].as_str().unwrap();
+                        let reply = peer_rpc
+                            .request(
+                                "fleet/permission_request",
+                                json!({
+                                    "task_id": format!("exec:{exec_id}"),
+                                    "title": format!("workspace tool: {}", req.params["name"]),
+                                    "kind": if req.params["name"] == "edit" { "edit" } else { "execute" },
+                                    "summary": "fallback",
+                                    "timeout_secs": 30,
+                                }),
+                            )
+                            .await
+                            .unwrap();
+                        let allowed =
+                            reply.get("decision").and_then(Value::as_str) == Some("allow");
+                        perm_ref.lock().unwrap().push(reply);
+                        let _ = req
+                            .responder
+                            .ok(json!({
+                                "output": if allowed { "ok" } else { "denied" },
+                                "isError": !allowed,
+                            }))
+                            .await;
+                        continue;
+                    }
+                    let _ = req
+                        .responder
+                        .ok(json!({ "output": "ok", "isError": false, "exitCode": 0 }))
+                        .await;
+                    continue;
+                }
+                let _ = req.responder.ok(json!({})).await;
+            }
+        });
+        while state.worker(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (hw, side, recorded, perm_replies)
+    }
+
+    fn attach_main_hub(state: &Arc<FleetState>, root: &std::path::Path) -> Arc<MainAgentHub> {
+        let hub = MainAgentHub::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("false".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                ..Default::default()
+            },
+            MainAgentOptions {
+                root: Some(root.join("main_agent")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state.set_main_hub(Arc::clone(&hub));
+        hub
+    }
+
+    fn register_op_principal(state: &FleetState) -> AdminPrincipal {
+        let tok = state
+            .tokens
+            .create_with(
+                "operator",
+                Role::Admin,
+                crate::fleet::tokens::CreateTokenOpts {
+                    admin_level: Some(AdminLevel::Operator),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        AdminPrincipal {
+            level: AdminLevel::Operator,
+            token_id: tok.view.id,
+            token_name: tok.view.name,
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_all_main_shell_sets_pre_approved_only_on_capable_worker_exec_never_preflight_or_edit()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let main = attach_main_hub(&state, dir.path());
+        main.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
+        let main_tok = state.tokens.register_internal_main_ctl_token().unwrap();
+        let (hw, side, recorded, _) = spawn_mock_worker(&state, "w-cap", 55201, true, false).await;
+
+        let auth = InvocationAuthority::new(register_op_principal(&state))
+            .with_allow_worker_wide(true)
+            .with_main_origin(true)
+            .with_approval_receipt("auto:auto-all");
+
+        // 1. worker_shell preflight stays pre_approved=false; fleet/tool_bound sends pre_approved=true.
+        let shell_spec = remote_workspace_tool("shell").unwrap();
+        let p_shell = prepare_worker_call(
+            &state,
+            &auth,
+            shell_spec,
+            TargetSelector::Worker("w-cap".into()),
+            json!({ "command": "echo hi" }),
+        )
+        .unwrap();
+        preflight_worker_call(&state, &p_shell).await.unwrap();
+        let dispatch_id = create_bound_dispatch(&state, p_shell).unwrap();
+
+        let (srv_c, cli_c) = duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(srv_c);
+        let (cli_cr, mut cli_cw) = tokio::io::split(cli_c);
+        let hc = tokio::spawn(handle_ctl(
+            cr,
+            cw,
+            "127.0.0.1:55202".parse().unwrap(),
+            Arc::clone(&state),
+            CtlHello {
+                msg_type: "ctl_hello".into(),
+                proto: harness_core::fleet::proto::FLEET_PROTO_VERSION,
+                token: Some(main_tok),
+                client: "test".into(),
+            },
+        ));
+        let mut lines = BufReader::new(cli_cr).lines();
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok);
+        let mut req = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "fleet/tool_bound",
+            "params": { "dispatch_id": dispatch_id },
+        }))
+        .unwrap();
+        req.push('\n');
+        cli_cw.write_all(req.as_bytes()).await.unwrap();
+        cli_cw.flush().await.unwrap();
+        let resp = loop {
+            let v: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if v.get("id") == Some(&json!(1)) {
+                break v;
+            }
+        };
+        assert_eq!(resp["result"]["ok"], 1, "{resp}");
+
+        // 2. fleet(action="exec") via dispatch_worker_call also sets pre_approved=true.
+        let p_fleet_exec = prepare_admitted_worker_call(
+            &state,
+            &auth,
+            "shell",
+            TargetSelector::Fanout("w-cap".into()),
+            json!({ "command": "echo fanout" }),
+        )
+        .unwrap();
+        let out_exec = dispatch_worker_call(&state, p_fleet_exec).await.unwrap();
+        assert!(!out_exec.any_failed);
+
+        // 3. worker_edit under AutoAll MUST NOT set pre_approved.
+        let edit_spec = remote_workspace_tool("edit").unwrap();
+        let p_edit = prepare_worker_call(
+            &state,
+            &auth,
+            edit_spec,
+            TargetSelector::Worker("w-cap".into()),
+            json!({ "path": "a.txt", "old_text": "a", "new_text": "b" }),
+        )
+        .unwrap();
+        let out_edit = dispatch_worker_call(&state, p_edit).await.unwrap();
+        assert!(!out_edit.any_failed);
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls[0].0, METHOD_TOOL_PREFLIGHT_V1);
+        assert!(calls[0].1.get("pre_approved").is_none(), "{:?}", calls[0]);
+        assert_eq!(calls[1].0, METHOD_TOOL_CALL_V1);
+        assert_eq!(calls[1].1["name"], "shell");
+        assert_eq!(calls[1].1["pre_approved"], json!(true), "{:?}", calls[1]);
+        assert_eq!(calls[2].0, METHOD_TOOL_CALL_V1);
+        assert_eq!(calls[2].1["name"], "shell");
+        assert_eq!(calls[2].1["pre_approved"], json!(true), "{:?}", calls[2]);
+        assert_eq!(calls[3].0, METHOD_TOOL_CALL_V1);
+        assert_eq!(calls[3].1["name"], "edit");
+        assert!(calls[3].1.get("pre_approved").is_none(), "{:?}", calls[3]);
+
+        drop(cli_cw);
+        drop(lines);
+        let _ = hc.await;
+        hw.abort();
+        side.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_worker_omits_wire_pre_approved_and_fallback_auto_allows_only_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let main = attach_main_hub(&state, dir.path());
+        main.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
+        let mut events = state.subscribe_fleet_events();
+
+        let (hw, side, recorded, perm_replies) =
+            spawn_mock_worker(&state, "w-leg", 55203, false, true).await;
+        let auth = InvocationAuthority::new(register_op_principal(&state))
+            .with_allow_worker_wide(true)
+            .with_main_origin(true)
+            .with_approval_receipt("auto:auto-all");
+
+        // 1. Legacy worker shell call: wire omits pre_approved, server fallback auto-allows with auto:auto-all.
+        let shell_spec = remote_workspace_tool("shell").unwrap();
+        let p_shell = prepare_worker_call(
+            &state,
+            &auth,
+            shell_spec,
+            TargetSelector::Worker("w-leg".into()),
+            json!({ "command": "echo leg" }),
+        )
+        .unwrap();
+        let shell_out = dispatch_worker_call(&state, p_shell).await.unwrap();
+        assert!(!shell_out.any_failed, "{shell_out:?}");
+
+        let audits = state.audit.recent(&AuditQuery {
+            limit: 50,
+            action_prefix: Some("fleet.approval.resolve".to_string()),
+            ..Default::default()
+        });
+        assert!(
+            audits
+                .iter()
+                .any(|r| r.detail["by"] == "auto:auto-all" && r.detail["source"] == "auto-all"),
+            "{audits:?}"
+        );
+
+        // 2. Legacy worker edit call: wire omits pre_approved, fallback MUST prompt a human.
+        let edit_spec = remote_workspace_tool("edit").unwrap();
+        let p_edit = prepare_worker_call(
+            &state,
+            &auth,
+            edit_spec,
+            TargetSelector::Worker("w-leg".into()),
+            json!({ "path": "a.txt", "old_text": "a", "new_text": "b" }),
+        )
+        .unwrap();
+        let st = Arc::clone(&state);
+        let edit_fut = tokio::spawn(async move { dispatch_worker_call(&st, p_edit).await });
+        let ap_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                    events.recv().await.unwrap()
+                {
+                    return approval_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            state
+                .resolve_approval(
+                    &ap_id,
+                    false,
+                    ApprovalAuthority::AdminFull,
+                    AuditActor::new("admin_web"),
+                )
+                .unwrap()
+        );
+        let edit_out = edit_fut.await.unwrap().unwrap();
+        assert!(edit_out.any_failed);
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].1.get("pre_approved").is_none(), "{:?}", calls[0]);
+        assert!(calls[1].1.get("pre_approved").is_none(), "{:?}", calls[1]);
+        let replies = perm_replies.lock().unwrap().clone();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["decision"], "allow");
+        assert_eq!(replies[1]["decision"], "deny");
+
+        hw.abort();
+        side.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_all_pre_approved_fails_closed_for_ask_autosafe_non_main_smuggled_plan_and_downgrade()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let main = attach_main_hub(&state, dir.path());
+        let (hw, side, recorded, _) = spawn_mock_worker(&state, "w-fc", 55204, true, false).await;
+
+        state
+            .projects
+            .create(
+                ProjectSpec {
+                    id: "proj-plan".into(),
+                    name: "Plan".into(),
+                    worker_id: "w-fc".into(),
+                    subdir: "app".into(),
+                    permission: ProjectPermission {
+                        mode: PermissionMode::Plan,
+                        unattended_until: None,
+                    },
+                    ..ProjectSpec::default()
+                },
+                "test",
+            )
+            .unwrap();
+
+        let shell_spec = remote_workspace_tool("shell").unwrap();
+        let base_auth = InvocationAuthority::new(register_op_principal(&state))
+            .with_allow_worker_wide(true)
+            .with_main_origin(true);
+
+        // 1. Smuggled pre_approved inside arguments is rejected.
+        assert!(
+            prepare_worker_call(
+                &state,
+                &base_auth,
+                shell_spec,
+                TargetSelector::Worker("w-fc".into()),
+                json!({ "command": "id", "pre_approved": true }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_and_normalize_args(
+                AdmittedTool::Legacy {
+                    canonical_name: "subagent",
+                    action: "subagent"
+                },
+                json!({ "pre_approved": true })
+            )
+            .is_err()
+        );
+
+        // 2. Plan project rejects shell at prepare time even under AutoAll.
+        main.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
+        assert!(
+            prepare_worker_call(
+                &state,
+                &base_auth.clone().with_approval_receipt("auto:auto-all"),
+                shell_spec,
+                TargetSelector::Project("proj-plan".into()),
+                json!({ "command": "id" }),
+            )
+            .is_err()
+        );
+
+        // 3. Non-Main AdminAgent (main_origin=false) never gets pre_approved even under AutoAll.
+        let non_main = base_auth
+            .clone()
+            .with_main_origin(false)
+            .with_approval_receipt("auto:auto-all");
+        let p_non_main = prepare_worker_call(
+            &state,
+            &non_main,
+            shell_spec,
+            TargetSelector::Worker("w-fc".into()),
+            json!({ "command": "id" }),
+        )
+        .unwrap();
+        dispatch_worker_call(&state, p_non_main).await.unwrap();
+
+        // 4. Ask and AutoSafe modes never get pre_approved.
+        for (mode, receipt) in [
+            (MainApprovalMode::Ask, "approval:apr_1"),
+            (MainApprovalMode::AutoSafe, "auto:auto-safe"),
+        ] {
+            main.set_approval_mode(mode).unwrap();
+            let p = prepare_worker_call(
+                &state,
+                &base_auth.clone().with_approval_receipt(receipt),
+                shell_spec,
+                TargetSelector::Worker("w-fc".into()),
+                json!({ "command": "id" }),
+            )
+            .unwrap();
+            dispatch_worker_call(&state, p).await.unwrap();
+        }
+
+        // 5. Mid-turn AutoAll -> Ask downgrade revokes pre_approved before send AND on fallback.
+        let (hw2, side2, recorded2, _) =
+            spawn_mock_worker(&state, "w-dg", 55205, false, true).await;
+        let mut events = state.subscribe_fleet_events();
+        main.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
+        let p_dg = prepare_worker_call(
+            &state,
+            &base_auth.clone().with_approval_receipt("auto:auto-all"),
+            shell_spec,
+            TargetSelector::Worker("w-dg".into()),
+            json!({ "command": "id" }),
+        )
+        .unwrap();
+        main.set_approval_mode(MainApprovalMode::Ask).unwrap();
+        let st = Arc::clone(&state);
+        let dg_fut = tokio::spawn(async move { dispatch_worker_call(&st, p_dg).await });
+        let ap_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                    events.recv().await.unwrap()
+                {
+                    return approval_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            state
+                .resolve_approval(
+                    &ap_id,
+                    false,
+                    ApprovalAuthority::AdminFull,
+                    AuditActor::new("admin_web"),
+                )
+                .unwrap()
+        );
+        let dg_out = dg_fut.await.unwrap().unwrap();
+        assert!(dg_out.any_failed);
+
+        for (name, calls) in [
+            ("w-fc", recorded.lock().unwrap().clone()),
+            ("w-dg", recorded2.lock().unwrap().clone()),
+        ] {
+            for (_, params) in calls {
+                assert!(
+                    params.get("pre_approved").is_none(),
+                    "{name} unexpectedly got pre_approved: {params}"
+                );
+            }
+        }
+
+        hw.abort();
+        side.abort();
+        hw2.abort();
+        side2.abort();
+    }
 }

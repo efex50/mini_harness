@@ -1,4 +1,7 @@
 use super::*;
+use harness_core::fleet::proto::{
+    ERR_TASK_NOT_FOUND, FleetSteerMode, METHOD_STEER_TASK, SteerTaskParams, SteerTaskResult,
+};
 
 pub(super) fn send_worker_cancel(worker: &Arc<WorkerHandle>, task_id: &str) {
     let w = Arc::clone(worker);
@@ -325,24 +328,18 @@ impl FleetState {
         }
     }
 
-    /// Cancels a running prompt task after checking `scope` and ownership.
-    ///
-    /// `expected_worker` (admin API) additionally requires the task to run on that worker.
-    /// `caller_token_id` (G12, ctl authority) must match the token that started the task, so
-    /// one authorized ctl connection cannot cancel another controller's task by guessing the
-    /// sequential `t-N` ids. Returns `Ok(false)` when the task is unknown or already finished.
-    pub fn cancel_task(
+    fn authorize_task_control(
         &self,
         task_id: &str,
         authority: CancelAuthority,
         scope: Option<&TokenScope>,
         expected_worker: Option<&str>,
         caller_token_id: Option<&str>,
-    ) -> std::result::Result<bool, (i64, String)> {
+    ) -> std::result::Result<Option<String>, (i64, String)> {
         let (worker_id, owner, task_token_id) = {
             let tasks = self.tasks.lock().expect("tasks lock poisoned");
             let Some(entry) = tasks.get(task_id) else {
-                return Ok(false);
+                return Ok(None);
             };
             (
                 entry.worker_id.clone(),
@@ -351,7 +348,7 @@ impl FleetState {
             )
         };
         if expected_worker.is_some_and(|w| w != worker_id) {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(scope) = scope.filter(|sc| !sc.workers.is_empty()) {
             let in_scope = self
@@ -369,7 +366,7 @@ impl FleetState {
         }
         // G12 (neon review): fail closed — when the task was started by a specific ctl
         // token, the caller must present that same token (a tokenless/unauthenticated ctl
-        // connection must not cancel another controller's task).
+        // connection must not cancel or steer another controller's task).
         if authority == CancelAuthority::Ctl
             && let Some(task_token) = task_token_id.as_deref()
             && !task_token.is_empty()
@@ -397,6 +394,33 @@ impl FleetState {
                 ));
             }
         }
+        Ok(Some(worker_id))
+    }
+
+    /// Cancels a running prompt task after checking `scope` and ownership.
+    ///
+    /// `expected_worker` (admin API) additionally requires the task to run on that worker.
+    /// `caller_token_id` (G12, ctl authority) must match the token that started the task, so
+    /// one authorized ctl connection cannot cancel another controller's task by guessing the
+    /// sequential `t-N` ids. Returns `Ok(false)` when the task is unknown or already finished.
+    pub fn cancel_task(
+        &self,
+        task_id: &str,
+        authority: CancelAuthority,
+        scope: Option<&TokenScope>,
+        expected_worker: Option<&str>,
+        caller_token_id: Option<&str>,
+    ) -> std::result::Result<bool, (i64, String)> {
+        let Some(worker_id) = self.authorize_task_control(
+            task_id,
+            authority,
+            scope,
+            expected_worker,
+            caller_token_id,
+        )?
+        else {
+            return Ok(false);
+        };
 
         {
             let tasks = self.tasks.lock().expect("tasks lock poisoned");
@@ -417,6 +441,89 @@ impl FleetState {
             send_worker_cancel(&w, task_id);
         }
         Ok(true)
+    }
+
+    /// Delivers a live steer, queued message, or interrupt to a running prompt task after checking
+    /// `scope`, ownership, and `expected_worker`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn steer_task(
+        &self,
+        task_id: &str,
+        mode: FleetSteerMode,
+        from: &str,
+        text: &str,
+        authority: CancelAuthority,
+        scope: Option<&TokenScope>,
+        expected_worker: Option<&str>,
+        caller_token_id: Option<&str>,
+    ) -> std::result::Result<SteerTaskResult, (i64, String)> {
+        if text.trim().is_empty() {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "steer message text cannot be empty".to_string(),
+            ));
+        }
+        let Some(worker_id) = self.authorize_task_control(
+            task_id,
+            authority,
+            scope,
+            expected_worker,
+            caller_token_id,
+        )?
+        else {
+            return Err((
+                ERR_TASK_NOT_FOUND,
+                format!("task `{task_id}` is not active or does not match expected worker"),
+            ));
+        };
+        let worker = self
+            .workers
+            .lock()
+            .expect("workers lock poisoned")
+            .get(&worker_id)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    ERR_WORKER_DISCONNECTED,
+                    format!("worker `{worker_id}` is not connected"),
+                )
+            })?;
+        if !worker.caps().task_steer {
+            return Err((
+                ERR_METHOD_NOT_FOUND,
+                format!("worker `{worker_id}` does not support live task steering"),
+            ));
+        }
+        let payload = serde_json::to_value(SteerTaskParams {
+            task_id: task_id.to_string(),
+            mode,
+            from: from.to_string(),
+            text: text.to_string(),
+        })
+        .map_err(|e| {
+            (
+                ERR_INVALID_PARAMS,
+                format!("failed to serialize steer_task params: {e}"),
+            )
+        })?;
+        let raw = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.rpc.request(METHOD_STEER_TASK, payload),
+        )
+        .await
+        .map_err(|_| {
+            (
+                ERR_TIMEOUT,
+                "timed out waiting for worker fleet/steer".to_string(),
+            )
+        })?
+        .map_err(|err| parse_rpc_error(&err))?;
+        serde_json::from_value(raw).map_err(|e| {
+            (
+                -32000,
+                format!("invalid fleet/steer response from worker `{worker_id}`: {e}"),
+            )
+        })
     }
 
     /// G12: cancels every running task started by `token_id` (token freeze/revoke must stop
@@ -458,5 +565,264 @@ impl FleetState {
         {
             entry.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    async fn spawn_mock_worker_for_steer(
+        state: &Arc<FleetState>,
+        worker_id: &str,
+        task_steer: bool,
+        steer_mode_err: bool,
+    ) -> (
+        Arc<tokio::sync::Mutex<Vec<SteerTaskParams>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let (cr, cw) = tokio::io::split(client_io);
+        let hello = WorkerHello {
+            msg_type: "worker_hello".into(),
+            proto: FLEET_PROTO_VERSION,
+            token: None,
+            id: worker_id.to_string(),
+            nonce: format!("nonce-{worker_id}"),
+            version: "0.1.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "host".into(),
+            cwd: "/srv/work".into(),
+            tags: vec![],
+            permission: "ask".into(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps {
+                prompt: true,
+                max_tasks: 4,
+                task_steer,
+                ..WorkerCaps::default()
+            },
+            auth_mode: None,
+            pubkey: None,
+            new_pubkey: None,
+            worker_name: None,
+        };
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let peer = "127.0.0.1:41001".parse().unwrap();
+            let _ = crate::fleet::server::handle_worker(sr, sw, peer, st, hello).await;
+        });
+        let mut br = tokio::io::BufReader::new(cr);
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut br, &mut line)
+            .await
+            .unwrap();
+        let (rpc, mut requests, notifications) = RpcClient::spawn(br, cw);
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            let _rpc = rpc;
+            let _notifications = notifications;
+            while let Some(req) = requests.recv().await {
+                if req.method == METHOD_STEER_TASK {
+                    let params: SteerTaskParams = serde_json::from_value(req.params).unwrap();
+                    seen_clone.lock().await.push(params.clone());
+                    if steer_mode_err {
+                        let _ = req
+                            .responder
+                            .err(ERR_TASK_NOT_FOUND, "task disappeared on worker")
+                            .await;
+                    } else {
+                        let _ = req
+                            .responder
+                            .ok(json!(SteerTaskResult {
+                                message_id: 42,
+                                queue_len: 1,
+                                effective_mode: params.mode,
+                            }))
+                            .await;
+                    }
+                } else {
+                    let _ = req.responder.ok(json!({})).await;
+                }
+            }
+        });
+        for _ in 0..50 {
+            if state.worker(worker_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.worker(worker_id).is_some());
+        (seen, handle)
+    }
+
+    fn insert_test_task(
+        state: &FleetState,
+        task_id: &str,
+        worker_id: &str,
+        owner: TaskOwner,
+        token_id: &str,
+    ) {
+        let (events_tx, _events_rx) = mpsc::channel(4);
+        let (done_tx, _done_rx) = oneshot::channel();
+        state.tasks.lock().unwrap().insert(
+            task_id.to_string(),
+            TaskEntry {
+                worker_id: worker_id.to_string(),
+                worker_conn_id: 1,
+                token_id: token_id.to_string(),
+                token_name: token_id.to_string(),
+                ticket: "ticket".to_string(),
+                owner,
+                first_slot: None,
+                acp_count: Arc::new(AtomicUsize::new(0)),
+                slot_freed: Arc::new(Notify::new()),
+                acp_kills: Vec::new(),
+                events: events_tx,
+                done: Some(done_tx),
+                dropped: Arc::new(AtomicU64::new(0)),
+                project_id: None,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_task_enforces_auth_caps_and_delivers_rpc() {
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let (seen_ok, h_ok) = spawn_mock_worker_for_steer(&state, "w-ok", true, false).await;
+        let (_seen_no_cap, h_nocap) =
+            spawn_mock_worker_for_steer(&state, "w-nocap", false, false).await;
+
+        insert_test_task(&state, "t-adm", "w-ok", TaskOwner::Admin(1), "tok-a");
+        insert_test_task(&state, "t-ctl", "w-ok", TaskOwner::Ctl(2), "tok-c");
+        insert_test_task(&state, "t-nocap", "w-nocap", TaskOwner::Admin(1), "tok-a");
+
+        // Empty text rejected before lookup.
+        let err = state
+            .steer_task(
+                "t-adm",
+                FleetSteerMode::Steer,
+                "tg",
+                "   ",
+                CancelAuthority::AdminFull,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ERR_INVALID_PARAMS);
+
+        // expected_worker mismatch -> ERR_TASK_NOT_FOUND.
+        let err = state
+            .steer_task(
+                "t-adm",
+                FleetSteerMode::Steer,
+                "tg",
+                "hi",
+                CancelAuthority::AdminFull,
+                None,
+                Some("w-other"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ERR_TASK_NOT_FOUND);
+
+        // Scope check rejects out-of-scope worker.
+        let limited_scope = TokenScope {
+            workers: vec!["w-other".to_string()],
+            ..Default::default()
+        };
+        let err = state
+            .steer_task(
+                "t-adm",
+                FleetSteerMode::Steer,
+                "tg",
+                "hi",
+                CancelAuthority::AdminFull,
+                Some(&limited_scope),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+
+        // Authority & ctl token mismatch -> ERR_DENIED.
+        let err = state
+            .steer_task(
+                "t-ctl",
+                FleetSteerMode::Steer,
+                "ctl",
+                "hi",
+                CancelAuthority::Ctl,
+                None,
+                None,
+                Some("wrong-tok"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+        let err = state
+            .steer_task(
+                "t-ctl",
+                FleetSteerMode::Steer,
+                "op",
+                "hi",
+                CancelAuthority::AdminOperator,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ERR_DENIED);
+
+        // Worker without caps.task_steer -> ERR_METHOD_NOT_FOUND.
+        let err = state
+            .steer_task(
+                "t-nocap",
+                FleetSteerMode::Steer,
+                "admin",
+                "hi",
+                CancelAuthority::AdminFull,
+                None,
+                Some("w-nocap"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ERR_METHOD_NOT_FOUND);
+
+        // Authorized steer delivers RPC and returns worker result.
+        let res = state
+            .steer_task(
+                "t-adm",
+                FleetSteerMode::Interrupt,
+                "telegram:alice",
+                "pivot now",
+                CancelAuthority::AdminOperator,
+                None,
+                Some("w-ok"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.message_id, 42);
+        assert_eq!(res.queue_len, 1);
+        assert_eq!(res.effective_mode, FleetSteerMode::Interrupt);
+        let recorded = seen_ok.lock().await.clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].task_id, "t-adm");
+        assert_eq!(recorded[0].from, "telegram:alice");
+        assert_eq!(recorded[0].text, "pivot now");
+
+        h_ok.abort();
+        h_nocap.abort();
     }
 }

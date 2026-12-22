@@ -186,6 +186,14 @@ pub enum WebhookIngestResult {
     BadPayload,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveProjectTask {
+    pub task_id: String,
+    pub project_id: String,
+    pub worker_id: String,
+    pub owner_chat_key: (i64, Option<i64>),
+}
+
 /// Live Telegram Bot API bridge attached to the server.
 pub struct TelegramHub {
     pub(crate) core: AdminCore,
@@ -201,8 +209,9 @@ pub struct TelegramHub {
     pub(crate) acl: TelegramAcl,
     /// Per-chat / per-thread routing target (`Main` vs `Project`).
     pub(crate) targets: Arc<targets::ChatTargetStore>,
-    /// Active direct Middle Manager task_ids keyed by `(chat_id, thread_id)` for `/cancel`.
-    project_tasks: Mutex<HashMap<(i64, Option<i64>), String>>,
+    /// Active direct Middle Manager task metadata keyed by `(chat_id, thread_id)` for `/cancel`
+    /// and `/steer`.
+    project_tasks: Mutex<HashMap<(i64, Option<i64>), ActiveProjectTask>>,
     /// Monotonic outbound message counter per `(chat_id, thread_id)` so active turns know when
     /// an approval card, `ask_human`, or relay message landed after their working placeholder.
     chat_send_seq: Mutex<HashMap<(i64, Option<i64>), u64>>,
@@ -1670,19 +1679,59 @@ impl TelegramHub {
         })
     }
 
-    pub(crate) fn register_project_task(&self, key: (i64, Option<i64>), task_id: String) {
-        harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks")
-            .insert(key, task_id);
+    pub(crate) fn register_project_task(
+        &self,
+        key: (i64, Option<i64>),
+        task_id: String,
+        project_id: String,
+        worker_id: String,
+    ) {
+        harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks").insert(
+            key,
+            ActiveProjectTask {
+                task_id,
+                project_id,
+                worker_id,
+                owner_chat_key: key,
+            },
+        );
     }
 
     pub(crate) fn unregister_project_task(&self, key: (i64, Option<i64>)) {
         harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks").remove(&key);
     }
 
+    pub(crate) fn unregister_project_task_if_matches(
+        &self,
+        key: (i64, Option<i64>),
+        task_id: &str,
+    ) {
+        let mut map = harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks");
+        if map.get(&key).is_some_and(|t| t.task_id == task_id) {
+            map.remove(&key);
+        }
+    }
+
+    pub(crate) fn active_project_task(&self, key: (i64, Option<i64>)) -> Option<ActiveProjectTask> {
+        harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks")
+            .get(&key)
+            .cloned()
+    }
+
+    pub(crate) fn active_project_task_for_project(
+        &self,
+        project_id: &str,
+    ) -> Option<ActiveProjectTask> {
+        harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks")
+            .values()
+            .find(|t| t.project_id == project_id)
+            .cloned()
+    }
+
     pub(crate) fn cancel_project_task(&self, key: (i64, Option<i64>)) -> bool {
         let task_id = harness_core::sync::lock_or_recover(&self.project_tasks, "tg project tasks")
             .get(&key)
-            .cloned();
+            .map(|t| t.task_id.clone());
         let Some(task_id) = task_id else {
             return false;
         };

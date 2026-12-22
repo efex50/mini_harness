@@ -148,9 +148,9 @@ pub struct FleetState {
     tasks: std::sync::Mutex<HashMap<String, TaskEntry>>,
     approvals: std::sync::Mutex<HashMap<String, ApprovalEntry>>,
     execs: std::sync::Mutex<HashMap<String, ExecEntry>>,
-    /// Server-issued exec IDs for in-flight Main-Agent-origin `harness/tool_call` shell calls,
-    /// mapping `exec_id -> (worker_id, worker_conn_id)`.
-    main_tool_execs: std::sync::Mutex<HashMap<String, (String, u64)>>,
+    /// Server-issued exec IDs for in-flight Main-Agent-origin tool/shell calls,
+    /// mapping `exec_id -> MainToolExecMeta`.
+    main_tool_execs: std::sync::Mutex<HashMap<String, MainToolExecMeta>>,
     shells: std::sync::Mutex<HashMap<String, ShellEntry>>,
     /// Port-forward tunnels (R1).
     pub(super) tunnels: super::tunnels::TunnelRegistry,

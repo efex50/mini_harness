@@ -3,16 +3,21 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harness_core::fleet::proto::FleetSteerMode;
+use harness_core::fleet::redact::redact_secrets;
 use harness_core::permission::PermissionMode;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::admin::agent::{AdminAgent, AdminAgentEvent, ApproveOutcome};
-use crate::fleet::server::{ApprovalAuthority, ExecEvent, ExecRequest, PromptRequest, TaskOwner};
+use crate::fleet::server::{
+    ApprovalAuthority, CancelAuthority, ExecEvent, ExecRequest, PromptRequest, TaskOwner,
+};
 use crate::fleet::store_util::now_unix;
 use crate::fleet::task_history::TaskQuery;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent};
+use crate::project_gate::GateHolder;
 use crate::projects::ProjectPermission;
 use crate::provision::Origin;
 use crate::telegram::TelegramHub;
@@ -991,9 +996,15 @@ async fn handle_personal(
                 "İptal edilecek bir görevin yok.".to_string()
             }
         }
-        ParsedCommand::Steer { .. }
-        | ParsedCommand::Interrupt { .. }
-        | ParsedCommand::Queue { .. } => "Bu komut kişisel çalışma alanında kullanılamıyor. \
+        ParsedCommand::Steer { text } => {
+            boxed(|| handle_steer(hub, &principal, &msg, reply_to, text)).await;
+            return;
+        }
+        ParsedCommand::Interrupt { text } => {
+            boxed(|| handle_interrupt(hub, &principal, &msg, reply_to, text)).await;
+            return;
+        }
+        ParsedCommand::Queue { .. } => "Bu komut kişisel çalışma alanında kullanılamıyor. \
              Mesajını normal gönder; çalışan bir iş varsa sıraya alınır."
             .to_string(),
         _ => {
@@ -1924,6 +1935,297 @@ async fn run_main_prompt(
     .await;
 }
 
+enum ProjectSteerDispatch {
+    NotProjectRoute,
+    Handled,
+}
+
+fn tg_steer_mode_str(mode: FleetSteerMode) -> &'static str {
+    match mode {
+        FleetSteerMode::Steer => "steer",
+        FleetSteerMode::Queue => "queue",
+        FleetSteerMode::Interrupt => "interrupt",
+    }
+}
+
+fn tg_steer_preview(text: &str) -> String {
+    let clipped: String = text
+        .chars()
+        .take(80)
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .collect();
+    redact_secrets(&clipped)
+}
+
+async fn try_steer_project_route(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    msg: &Message,
+    reply_to: Option<i64>,
+    trimmed: &str,
+    mode: FleetSteerMode,
+) -> ProjectSteerDispatch {
+    if project_route::is_notify_chat(hub, principal.chat_id) {
+        hub.core.audit.denied(
+            "tg.denied",
+            principal.audit_actor(),
+            None,
+            json!({ "chat_id": principal.chat_id, "message_id": msg.message_id }),
+            "notify chat cannot steer",
+        );
+        return ProjectSteerDispatch::Handled;
+    }
+
+    let personal = user_workspace::is_personal(principal);
+    let project_id = if personal {
+        let pid = user_workspace::project_id(principal.user_id);
+        if hub.core.fleet.projects.get(&pid).is_none() {
+            let hub_clone = Arc::clone(hub);
+            let principal_clone = principal.clone();
+            let msg_clone = msg.clone();
+            let prompt_owned = trimmed.to_string();
+            tokio::spawn(async move {
+                match user_workspace::ensure_user_project(&hub_clone, &principal_clone).await {
+                    Ok(project) => {
+                        project_route::route(
+                            &hub_clone,
+                            principal_clone,
+                            vec![msg_clone],
+                            prompt_owned,
+                            project.id,
+                        )
+                        .await;
+                    }
+                    Err(reason) => {
+                        project_route::report_personal_unavailable(
+                            &hub_clone,
+                            &principal_clone,
+                            msg_clone.message_id,
+                            &reason,
+                        )
+                        .await;
+                    }
+                }
+            });
+            return ProjectSteerDispatch::Handled;
+        }
+        pid
+    } else {
+        match hub.targets.resolve(principal.chat_id, principal.thread_id) {
+            ChatTarget::Main => return ProjectSteerDispatch::NotProjectRoute,
+            ChatTarget::Project { project_id } => project_id,
+        }
+    };
+
+    let (project, _) = match project_route::verify_route_target(hub, principal, &project_id) {
+        Ok(ok) => ok,
+        Err(reason) => {
+            if personal {
+                project_route::report_personal_unavailable(hub, principal, msg.message_id, &reason)
+                    .await;
+            } else {
+                if let Err(acl_reason) = project_route::check_principal_can_route(hub, principal) {
+                    hub.core.audit.denied(
+                        "tg.denied",
+                        principal.audit_actor(),
+                        Some(project_id.clone()),
+                        json!({
+                            "chat_id": principal.chat_id,
+                            "thread_id": principal.thread_id,
+                            "mode": tg_steer_mode_str(mode),
+                        }),
+                        acl_reason,
+                    );
+                }
+                let _ = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        reply_to,
+                        format!("❌ {}", hub.safe_html(&reason)),
+                        None,
+                    )
+                    .await;
+            }
+            return ProjectSteerDispatch::Handled;
+        }
+    };
+
+    let chat_key = user_workspace::task_key(principal);
+    let own_active = hub.active_project_task(chat_key).filter(|t| {
+        t.project_id == project.id
+            && t.worker_id == project.worker_id
+            && t.owner_chat_key == chat_key
+    });
+
+    let (target_task_id, cross_holder) = if let Some(active) = own_active {
+        (active.task_id, None)
+    } else {
+        let Some(holder) = hub.core.fleet.project_gate.holder(&project.id) else {
+            let hub_clone = Arc::clone(hub);
+            let principal_clone = principal.clone();
+            let msg_clone = msg.clone();
+            let prompt_owned = trimmed.to_string();
+            let project_id_owned = project.id.clone();
+            tokio::spawn(async move {
+                project_route::route(
+                    &hub_clone,
+                    principal_clone,
+                    vec![msg_clone],
+                    prompt_owned,
+                    project_id_owned,
+                )
+                .await;
+            });
+            return ProjectSteerDispatch::Handled;
+        };
+
+        if principal.level < AdminLevel::Admin {
+            hub.core.audit.denied(
+                "tg.denied",
+                principal.audit_actor(),
+                Some(project.id.clone()),
+                json!({
+                    "chat_id": principal.chat_id,
+                    "thread_id": principal.thread_id,
+                    "mode": tg_steer_mode_str(mode),
+                }),
+                "cross-holder project steer requires Admin",
+            );
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    reply_to,
+                    "❌ Bu proje şu an başka bir sohbet veya iş akışı tarafından kullanılıyor; çapraz yönlendirme için Admin yetkisi gerekir.".to_string(),
+                    None,
+                )
+                .await;
+            return ProjectSteerDispatch::Handled;
+        }
+
+        let resolved = match &holder {
+            GateHolder::Telegram { chat_id, thread_id } => hub
+                .active_project_task((*chat_id, *thread_id))
+                .filter(|t| t.project_id == project.id && t.worker_id == project.worker_id)
+                .or_else(|| {
+                    hub.active_project_task_for_project(&project.id)
+                        .filter(|t| t.worker_id == project.worker_id)
+                })
+                .map(|t| {
+                    (
+                        t.task_id,
+                        json!({
+                            "kind": "telegram",
+                            "chat_id": chat_id,
+                            "thread_id": thread_id,
+                        }),
+                    )
+                }),
+            GateHolder::MainHandoff { turn_id } => hub
+                .core
+                .fleet
+                .main_hub()
+                .and_then(|m| m.active_handoff_task(turn_id))
+                .filter(|t| t.worker_id == project.worker_id)
+                .map(|t| {
+                    (
+                        t.task_id,
+                        json!({
+                            "kind": "main_handoff",
+                            "handoff_id": turn_id,
+                        }),
+                    )
+                }),
+        };
+        let Some((task_id, holder_detail)) = resolved else {
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    reply_to,
+                    "⏳ Proje aktif ancak çalışan worker görevi henüz başlamadı; biraz sonra tekrar deneyin.".to_string(),
+                    None,
+                )
+                .await;
+            return ProjectSteerDispatch::Handled;
+        };
+        (task_id, Some(holder_detail))
+    };
+
+    let from = format!("telegram:{}", principal.user_name);
+    match hub
+        .core
+        .fleet
+        .steer_task(
+            &target_task_id,
+            mode,
+            &from,
+            trimmed,
+            CancelAuthority::AdminFull,
+            None,
+            Some(&project.worker_id),
+            None,
+        )
+        .await
+    {
+        Ok(res) => {
+            let preview = tg_steer_preview(trimmed);
+            hub.core.audit.ok(
+                "tg.project.steer",
+                principal.audit_actor(),
+                Some(project.id.clone()),
+                json!({
+                    "chat_id": principal.chat_id,
+                    "thread_id": principal.thread_id,
+                    "project_id": project.id,
+                    "task_id": target_task_id,
+                    "worker_id": project.worker_id,
+                    "mode": tg_steer_mode_str(mode),
+                    "effective_mode": tg_steer_mode_str(res.effective_mode),
+                    "message_id": res.message_id,
+                    "queue_len": res.queue_len,
+                    "cross_holder": cross_holder.is_some(),
+                    "holder": cross_holder,
+                    "preview": preview,
+                }),
+            );
+            let html = if mode == FleetSteerMode::Interrupt
+                && res.effective_mode == FleetSteerMode::Interrupt
+            {
+                format!(
+                    "⚡ Proje mesajı en öne alındı, çalışan tur durduruluyor (proje: <code>{}</code>, id=<code>{}</code>).",
+                    hub.safe_html(&project.id),
+                    res.message_id,
+                )
+            } else {
+                format!(
+                    "⚡ Proje turuna yönlendirme (steer) iletildi (proje: <code>{}</code>, id=<code>{}</code>, kuyruk: {}).",
+                    hub.safe_html(&project.id),
+                    res.message_id,
+                    res.queue_len,
+                )
+            };
+            let _ = hub
+                .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
+                .await;
+        }
+        Err((_, err)) => {
+            let safe = redact_secrets(&err);
+            let _ = hub
+                .send_html(
+                    principal.chat_id,
+                    principal.thread_id,
+                    reply_to,
+                    format!("❌ Steer iletilemedi: {}", hub.safe_html(&safe)),
+                    None,
+                )
+                .await;
+        }
+    }
+    ProjectSteerDispatch::Handled
+}
+
 async fn handle_steer(
     hub: &Arc<TelegramHub>,
     principal: &TgPrincipal,
@@ -1942,6 +2244,20 @@ async fn handle_steer(
                 None,
             )
             .await;
+        return;
+    }
+    if matches!(
+        try_steer_project_route(
+            hub,
+            principal,
+            msg,
+            reply_to,
+            trimmed,
+            FleetSteerMode::Steer
+        )
+        .await,
+        ProjectSteerDispatch::Handled
+    ) {
         return;
     }
     if let Some(main) = routed_main(hub) {
@@ -2056,8 +2372,8 @@ async fn handle_steer(
     });
 }
 
-/// `/steer! <text>` / `/interrupt <text>`: stop the Main Agent's running turn and process the
-/// message next. Idle: behaves like a normal prompt.
+/// `/steer! <text>` / `/interrupt <text>`: stop the running turn (project or Main Agent) and process
+/// the message next. Idle: behaves like a normal prompt.
 async fn handle_interrupt(
     hub: &Arc<TelegramHub>,
     principal: &TgPrincipal,
@@ -2076,6 +2392,20 @@ async fn handle_interrupt(
                 None,
             )
             .await;
+        return;
+    }
+    if matches!(
+        try_steer_project_route(
+            hub,
+            principal,
+            msg,
+            reply_to,
+            trimmed,
+            FleetSteerMode::Interrupt,
+        )
+        .await,
+        ProjectSteerDispatch::Handled
+    ) {
         return;
     }
     let Some(main) = routed_main(hub) else {

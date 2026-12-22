@@ -231,7 +231,7 @@ pub(crate) fn never_auto_safe(_args: &Value) -> bool {
 pub(crate) fn handoff_auto_safe(args: &Value) -> bool {
     matches!(
         main_raw_action(args),
-        "list" | "start" | "reply" | "cancel" | "status" | "transcript"
+        "list" | "start" | "reply" | "steer" | "cancel" | "status" | "transcript"
     )
 }
 

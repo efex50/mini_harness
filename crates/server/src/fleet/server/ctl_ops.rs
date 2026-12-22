@@ -853,6 +853,7 @@ pub(super) async fn handle_ctl_tool_fanout(
                     exec_id: exec_id.clone(),
                     project_root: None,
                     lease: None,
+                    pre_approved: false,
                 };
                 match serde_json::to_value(&scoped) {
                     Ok(params) => Some((METHOD_TOOL_CALL_V1, params)),

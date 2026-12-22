@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Debug, Clone)]
+pub(super) struct MainToolExecMeta {
+    pub(super) worker_id: String,
+    pub(super) conn_id: u64,
+    pub(super) pre_approved: bool,
+}
+
 pub(super) struct MainToolExecGuard {
     state: Arc<FleetState>,
     exec_id: String,
@@ -22,10 +29,27 @@ impl FleetState {
         worker_id: &str,
         worker_conn_id: u64,
     ) -> MainToolExecGuard {
+        self.register_main_tool_exec_with_pre_approval(exec_id, worker_id, worker_conn_id, false)
+    }
+
+    pub(super) fn register_main_tool_exec_with_pre_approval(
+        self: &Arc<Self>,
+        exec_id: &str,
+        worker_id: &str,
+        worker_conn_id: u64,
+        pre_approved: bool,
+    ) -> MainToolExecGuard {
         self.main_tool_execs
             .lock()
             .expect("main_tool_execs lock poisoned")
-            .insert(exec_id.to_string(), (worker_id.to_string(), worker_conn_id));
+            .insert(
+                exec_id.to_string(),
+                MainToolExecMeta {
+                    worker_id: worker_id.to_string(),
+                    conn_id: worker_conn_id,
+                    pre_approved,
+                },
+            );
         MainToolExecGuard {
             state: Arc::clone(self),
             exec_id: exec_id.to_string(),
@@ -164,8 +188,8 @@ impl FleetState {
                             .lock()
                             .expect("main_tool_execs lock poisoned")
                             .get(exec_id)
-                            .is_some_and(|(wid, cid)| {
-                                wid != &worker.info.id || *cid != worker.conn_id
+                            .is_some_and(|meta| {
+                                meta.worker_id != worker.info.id || meta.conn_id != worker.conn_id
                             });
                     if mismatched_stream || mismatched_tool_exec {
                         return json!({
@@ -235,6 +259,17 @@ impl FleetState {
             )
             .await
         {
+            return reply;
+        }
+        if let Some(reply) = self.try_auto_allow_main_auto_all_exec(
+            worker,
+            &req,
+            owner,
+            &title,
+            timeout_secs,
+            &worker_actor,
+            card.as_ref(),
+        ) {
             return reply;
         }
 
@@ -478,7 +513,7 @@ impl FleetState {
                 .lock()
                 .expect("main_tool_execs lock poisoned")
                 .get(exec_id)
-                .is_some_and(|(wid, cid)| wid == worker_id && *cid == worker_conn_id);
+                .is_some_and(|meta| meta.worker_id == worker_id && meta.conn_id == worker_conn_id);
         }
         hub.is_main_origin_task(task_id)
             || matches!(
@@ -636,6 +671,94 @@ impl FleetState {
             true,
             None,
             &enabler,
+        );
+        Some(json!({
+            "decision": "allow",
+            "approval_id": approval_id,
+            "reason": Value::Null,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_auto_allow_main_auto_all_exec(
+        &self,
+        worker: &Arc<WorkerHandle>,
+        req: &PermissionRequestParams,
+        owner: TaskOwner,
+        title: &str,
+        timeout_secs: u64,
+        worker_actor: &AuditActor,
+        card: Option<&ScopeApproval>,
+    ) -> Option<Value> {
+        let hub = self.main_hub()?;
+        if hub.approval_mode() != crate::main_agent::MainApprovalMode::AutoAll {
+            return None;
+        }
+        if card.is_some() || req.kind.as_deref() == Some("scope") {
+            return None;
+        }
+        let exec_id = req
+            .task_id
+            .strip_prefix("exec:")
+            .filter(|s| !s.is_empty())?;
+        let allowed = self
+            .main_tool_execs
+            .lock()
+            .expect("main_tool_execs lock poisoned")
+            .get(exec_id)
+            .is_some_and(|meta| {
+                meta.worker_id == worker.info.id
+                    && meta.conn_id == worker.conn_id
+                    && meta.pre_approved
+            });
+        if !allowed {
+            return None;
+        }
+
+        let approval_id = format!("ap-{}", random_hex(16));
+        self.audit.ok(
+            "fleet.approval.request",
+            worker_actor.clone(),
+            Some(worker.info.id.clone()),
+            json!({
+                "approval_id": approval_id,
+                "task_id": req.task_id,
+                "title": title,
+                "kind": req.kind,
+                "timeout_secs": timeout_secs,
+                "auto_resolved": true,
+            }),
+        );
+        self.emit_fleet_event(FleetEvent::WorkerApprovalResolved {
+            approval_id: approval_id.clone(),
+            worker_id: worker.info.id.clone(),
+            allowed: true,
+            by: "auto:auto-all".to_string(),
+            source: "auto-all".to_string(),
+        });
+        self.emit_task_event(
+            &req.task_id,
+            json!({
+                "type": "permission_resolved",
+                "approval_id": approval_id,
+                "decision": "allow",
+                "by": "auto:auto-all",
+                "reason": Value::Null,
+            }),
+        );
+        self.audit.ok(
+            "fleet.approval.resolve",
+            AuditActor::new("auto"),
+            Some(worker.info.id.clone()),
+            json!({
+                "approval_id": approval_id,
+                "task_id": req.task_id,
+                "decision": "allow",
+                "by": "auto:auto-all",
+                "source": "auto-all",
+                "title": title,
+                "owner": owner,
+            }),
         );
         Some(json!({
             "decision": "allow",
@@ -1116,4 +1239,410 @@ fn approval_view(a: &ApprovalEntry) -> ApprovalView {
 
 pub(super) fn truncate_chars_plain(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::agent::AdminAgentConfig;
+    use crate::config::BackendPreset;
+    use crate::fleet::audit::AuditQuery;
+    use crate::fleet::server::connection::handle_worker;
+    use crate::main_agent::{MainAgentHub, MainAgentOptions, MainApprovalMode};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+    fn test_hello(id: &str) -> WorkerHello {
+        WorkerHello {
+            msg_type: "worker_hello".to_string(),
+            proto: FLEET_PROTO_VERSION,
+            token: None,
+            id: id.to_string(),
+            nonce: format!("nonce-{id}"),
+            version: "0.1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            hostname: "node-a".to_string(),
+            cwd: "/work".to_string(),
+            tags: vec!["gpu".to_string()],
+            permission: "ask".to_string(),
+            allow_outside_workspace: false,
+            caps: WorkerCaps {
+                subdir: true,
+                scope: false,
+                backends: Vec::new(),
+                tools: vec!["ls".into(), "read".into(), "edit".into(), "shell".into()],
+                prompt: true,
+                max_tasks: 2,
+                max_inflight: 4,
+                control: false,
+                exec_stream: false,
+                shell_pty: false,
+                shell_reattach: false,
+                introspect: false,
+                configure: false,
+                remote_approval: true,
+                sessions: false,
+                files: false,
+                upload: false,
+                ed25519_auth: false,
+                skills: false,
+                tg_relay: false,
+                knowledge_relay: false,
+                probe_subdir: false,
+                confined: false,
+                scoped_tool_call: true,
+                pre_approved_exec: false,
+                task_steer: false,
+            },
+            auth_mode: None,
+            pubkey: None,
+            new_pubkey: None,
+            worker_name: None,
+        }
+    }
+
+    async fn spawn_ping_worker(
+        state: &Arc<FleetState>,
+        id: &str,
+        port: u16,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        tokio::task::JoinHandle<()>,
+        Arc<WorkerHandle>,
+    ) {
+        let peer: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let (srv, cli) = duplex(64 * 1024);
+        let (r, w) = tokio::io::split(srv);
+        let (cli_r, mut cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r).lines();
+        let hw = tokio::spawn(handle_worker(r, w, peer, Arc::clone(state), test_hello(id)));
+        let welcome: Welcome =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(welcome.ok);
+        let side = tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if let Some(id) = msg.get("id").filter(|v| !v.is_null()) {
+                    let mut out = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "ok": true },
+                    }))
+                    .unwrap();
+                    out.push('\n');
+                    if cli_w.write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = cli_w.flush().await;
+                }
+            }
+        });
+        let worker = loop {
+            if let Some(w) = state.worker(id) {
+                break w;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        (hw, side, worker)
+    }
+
+    fn attach_main_hub(state: &Arc<FleetState>, root: &Path) -> Arc<MainAgentHub> {
+        let hub = MainAgentHub::new(
+            state.admin_core(),
+            AdminAgentConfig {
+                default_backend: BackendPreset::Custom,
+                custom_cmd: Some("false".to_string()),
+                fleet_addr: "127.0.0.1:1".to_string(),
+                fleet_tls: None,
+                ..Default::default()
+            },
+            MainAgentOptions {
+                root: Some(root.join("main_agent")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state.set_main_hub(Arc::clone(&hub));
+        hub
+    }
+
+    #[tokio::test]
+    async fn auto_all_main_tool_exec_allows_only_matching_pre_approved_shell_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let main = attach_main_hub(&state, dir.path());
+        main.set_approval_mode(MainApprovalMode::AutoAll).unwrap();
+
+        let (hw1, ws1, w1) = spawn_ping_worker(&state, "w-aa-1", 55101).await;
+        let (hw2, ws2, w2) = spawn_ping_worker(&state, "w-aa-2", 55102).await;
+        let mut events = state.subscribe_fleet_events();
+
+        let _g_shell = state.register_main_tool_exec_with_pre_approval(
+            "exec-shell",
+            &w1.info.id,
+            w1.conn_id,
+            true,
+        );
+        let _g_edit = state.register_main_tool_exec("exec-edit", &w1.info.id, w1.conn_id);
+
+        // 1. Matching pre_approved exec under AutoAll auto-allows with by="auto:auto-all" / source="auto-all".
+        let resp = state
+            .handle_permission_request(
+                &w1,
+                json!({
+                    "task_id": "exec:exec-shell",
+                    "title": "workspace tool: shell",
+                    "kind": "execute",
+                    "summary": "echo hi",
+                    "timeout_secs": 30,
+                }),
+            )
+            .await;
+        assert_eq!(resp["decision"], "allow", "{resp}");
+        let approval_id = resp["approval_id"].as_str().unwrap().to_string();
+        assert!(state.list_approvals().is_empty());
+
+        let mut saw_req = false;
+        let mut saw_res = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                FleetEvent::WorkerApprovalRequested { .. } => saw_req = true,
+                FleetEvent::WorkerApprovalResolved {
+                    approval_id: ev_id,
+                    allowed,
+                    by,
+                    source,
+                    ..
+                } if ev_id == approval_id => {
+                    assert!(allowed);
+                    assert_eq!(by, "auto:auto-all");
+                    assert_eq!(source, "auto-all");
+                    saw_res = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(!saw_req, "auto-allowed exec must not emit approval card");
+        assert!(
+            saw_res,
+            "auto-allowed exec must emit WorkerApprovalResolved"
+        );
+
+        let resolve_audits: Vec<_> = state
+            .audit
+            .recent(&AuditQuery {
+                limit: 50,
+                action_prefix: Some("fleet.approval.resolve".to_string()),
+                ..Default::default()
+            })
+            .into_iter()
+            .filter(|r| r.detail["approval_id"] == approval_id)
+            .collect();
+        assert_eq!(resolve_audits.len(), 1, "{resolve_audits:?}");
+        assert_eq!(resolve_audits[0].detail["by"], "auto:auto-all");
+        assert_eq!(resolve_audits[0].detail["source"], "auto-all");
+
+        // 2. Scope requests NEVER auto-allow in try_auto_allow_main_auto_all_exec.
+        let scope_resp = state
+            .handle_permission_request(
+                &w1,
+                json!({
+                    "task_id": "exec:exec-shell",
+                    "title": "scope",
+                    "kind": "scope",
+                    "summary": "",
+                    "path_canon": "/work/other",
+                    "access": "read",
+                    "ttl_secs": 60,
+                    "reason": "test",
+                    "timeout_secs": 30,
+                }),
+            )
+            .await;
+        assert_eq!(scope_resp["decision"], "deny", "{scope_resp}");
+        let actor = AuditActor::new("worker");
+        let scope_req = PermissionRequestParams {
+            task_id: "exec:exec-shell".into(),
+            title: "scope".into(),
+            kind: Some("scope".into()),
+            summary: String::new(),
+            timeout_secs: Some(30),
+        };
+        assert!(
+            state
+                .try_auto_allow_main_auto_all_exec(
+                    &w1,
+                    &scope_req,
+                    TaskOwner::Admin(0),
+                    "scope",
+                    30,
+                    &actor,
+                    None,
+                )
+                .is_none()
+        );
+        let dummy_card = ScopeApproval {
+            path_canon: "/work/other".into(),
+            access: ScopeAccess::Read,
+            level: "L2",
+            ttl_secs: 60,
+            reason: "test".into(),
+            binding_hash: "h".into(),
+            project_id: None,
+        };
+        let non_scope_req = PermissionRequestParams {
+            task_id: "exec:exec-shell".into(),
+            title: "exec".into(),
+            kind: Some("execute".into()),
+            summary: String::new(),
+            timeout_secs: Some(30),
+        };
+        assert!(
+            state
+                .try_auto_allow_main_auto_all_exec(
+                    &w1,
+                    &non_scope_req,
+                    TaskOwner::Admin(0),
+                    "exec",
+                    30,
+                    &actor,
+                    Some(&dummy_card),
+                )
+                .is_none()
+        );
+
+        // 3. Wrong worker_id and wrong conn_id are rejected as unknown exec.
+        let wrong_worker = state
+            .handle_permission_request(
+                &w2,
+                json!({
+                    "task_id": "exec:exec-shell",
+                    "title": "spoof",
+                    "kind": "execute",
+                    "summary": "id",
+                    "timeout_secs": 30,
+                }),
+            )
+            .await;
+        assert_eq!(wrong_worker["decision"], "deny", "{wrong_worker}");
+        assert_eq!(wrong_worker["reason"], "unknown exec");
+
+        let _g_wrong_conn = state.register_main_tool_exec_with_pre_approval(
+            "exec-old-conn",
+            &w1.info.id,
+            w1.conn_id + 999,
+            true,
+        );
+        let wrong_conn = state
+            .handle_permission_request(
+                &w1,
+                json!({
+                    "task_id": "exec:exec-old-conn",
+                    "title": "stale conn",
+                    "kind": "execute",
+                    "summary": "id",
+                    "timeout_secs": 30,
+                }),
+            )
+            .await;
+        assert_eq!(wrong_conn["decision"], "deny", "{wrong_conn}");
+        assert_eq!(wrong_conn["reason"], "unknown exec");
+
+        // 4. Non-pre-approved Main tool (e.g. worker_edit) and non-Main exec:* MUST still prompt.
+        for (task_id, kind) in [
+            ("exec:exec-edit", "edit"),
+            ("exec:non-main-exec", "execute"),
+        ] {
+            let st = Arc::clone(&state);
+            let wk = Arc::clone(&w1);
+            let tid = task_id.to_string();
+            let k = kind.to_string();
+            let pending_call = tokio::spawn(async move {
+                st.handle_permission_request(
+                    &wk,
+                    json!({
+                        "task_id": tid,
+                        "title": "needs human",
+                        "kind": k,
+                        "summary": "summary",
+                        "timeout_secs": 30,
+                    }),
+                )
+                .await
+            });
+            let ap_id = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                        events.recv().await.unwrap()
+                    {
+                        return approval_id;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                state
+                    .resolve_approval(
+                        &ap_id,
+                        false,
+                        ApprovalAuthority::AdminFull,
+                        AuditActor::new("admin_web"),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(pending_call.await.unwrap()["decision"], "deny");
+        }
+
+        // 5. Ask and AutoSafe modes NEVER auto-allow even matching pre_approved exec.
+        for mode in [MainApprovalMode::Ask, MainApprovalMode::AutoSafe] {
+            main.set_approval_mode(mode).unwrap();
+            let st = Arc::clone(&state);
+            let wk = Arc::clone(&w1);
+            let pending_call = tokio::spawn(async move {
+                st.handle_permission_request(
+                    &wk,
+                    json!({
+                        "task_id": "exec:exec-shell",
+                        "title": "mode check",
+                        "kind": "execute",
+                        "summary": "echo hi",
+                        "timeout_secs": 30,
+                    }),
+                )
+                .await
+            });
+            let ap_id = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let FleetEvent::WorkerApprovalRequested { approval_id, .. } =
+                        events.recv().await.unwrap()
+                    {
+                        return approval_id;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                state
+                    .resolve_approval(
+                        &ap_id,
+                        false,
+                        ApprovalAuthority::AdminFull,
+                        AuditActor::new("admin_web"),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(pending_call.await.unwrap()["decision"], "deny");
+        }
+
+        for h in [
+            hw1.abort_handle(),
+            ws1.abort_handle(),
+            hw2.abort_handle(),
+            ws2.abort_handle(),
+        ] {
+            h.abort();
+        }
+    }
 }

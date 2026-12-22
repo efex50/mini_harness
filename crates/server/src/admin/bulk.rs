@@ -1325,6 +1325,8 @@ mod tests {
                     probe_subdir: false,
                     confined: false,
                     scoped_tool_call: false,
+                    pre_approved_exec: false,
+                    task_steer: false,
                 },
                 auth_mode: None,
                 pubkey: None,

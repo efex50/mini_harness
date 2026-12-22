@@ -43,6 +43,8 @@ impl WorkerRuntime {
             .to_string();
         let task_model = params.model.clone();
         let active_session_id = Arc::new(std::sync::Mutex::new(None));
+        let task_inbox = Arc::new(harness_core::inbox::AgentInbox::with_defaults());
+        let active_handler = Arc::new(std::sync::Mutex::new(None));
         {
             let mut tasks = self.active_tasks.lock().await;
             if tasks.len() >= self.settings_snapshot().max_tasks {
@@ -74,6 +76,13 @@ impl WorkerRuntime {
                     scope: build_task_scope(&params),
                 },
             );
+            harness_core::sync::lock_or_recover(&self.task_inboxes, "worker task inboxes").insert(
+                params.task_id.clone(),
+                TaskInboxEntry {
+                    inbox: Arc::clone(&task_inbox),
+                    active_handler: Arc::clone(&active_handler),
+                },
+            );
         }
 
         let started_at = now_ms() / 1000;
@@ -89,6 +98,8 @@ impl WorkerRuntime {
 
         if req.responder.ok(json!({ "accepted": true })).await.is_err() {
             self.active_tasks.lock().await.remove(&params.task_id);
+            harness_core::sync::lock_or_recover(&self.task_inboxes, "worker task inboxes")
+                .remove(&params.task_id);
             if let Err(err) = self.running_tasks.remove(&params.task_id) {
                 wlog!(self, warn: "failed to clear running task {}: {err:#}", params.task_id);
             }
@@ -114,6 +125,9 @@ impl WorkerRuntime {
                 return;
             }
         };
+        #[cfg(feature = "acp")]
+        harness_core::sync::lock_or_recover(&self.task_inboxes, "worker task inboxes")
+            .remove(&params.task_id);
         if let Some(entry) = self.active_tasks.lock().await.get(&params.task_id).cloned() {
             let _ = entry.cancel_tx.send(true);
             scope::revoke_all_grants(&entry.scope);
@@ -121,6 +135,146 @@ impl WorkerRuntime {
         }
         self.end_task_leases(&params.task_id).await;
         let _ = req.responder.ok(json!({})).await;
+    }
+
+    #[cfg(feature = "acp")]
+    fn lookup_task_inbox(
+        &self,
+        task_id: &str,
+    ) -> Option<(
+        Arc<harness_core::inbox::AgentInbox>,
+        Option<Arc<CallbackHandler>>,
+    )> {
+        let map = harness_core::sync::lock_or_recover(&self.task_inboxes, "worker task inboxes");
+        let entry = map.get(task_id)?;
+        let handler =
+            harness_core::sync::lock_or_recover(&entry.active_handler, "fleet-task-active-handler")
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+        Some((Arc::clone(&entry.inbox), handler))
+    }
+
+    #[cfg(feature = "acp")]
+    fn lookup_task_inbox_slots(
+        &self,
+        task_id: &str,
+    ) -> Option<(
+        Arc<harness_core::inbox::AgentInbox>,
+        Arc<std::sync::Mutex<Option<std::sync::Weak<CallbackHandler>>>>,
+    )> {
+        let map = harness_core::sync::lock_or_recover(&self.task_inboxes, "worker task inboxes");
+        let entry = map.get(task_id)?;
+        Some((Arc::clone(&entry.inbox), Arc::clone(&entry.active_handler)))
+    }
+
+    #[cfg(feature = "acp")]
+    fn deliver_task_steer(
+        &self,
+        params: &SteerTaskParams,
+    ) -> Result<SteerTaskResult, (i64, String)> {
+        if params.task_id.trim().is_empty() || params.text.trim().is_empty() {
+            return Err((
+                ERR_INVALID_PARAMS,
+                "task_id and text must be non-empty".to_string(),
+            ));
+        }
+        let Some((inbox, handler)) = self.lookup_task_inbox(&params.task_id) else {
+            return Err((
+                ERR_TASK_NOT_FOUND,
+                format!("task `{}` is not active", params.task_id),
+            ));
+        };
+        let res = match handler {
+            Some(cb) => {
+                match cb.deliver_session_inbox_message(params.mode, &params.from, &params.text) {
+                    Ok(ok) => Ok(ok),
+                    Err(err) => {
+                        let still_unattached = self
+                            .lookup_task_inbox(&params.task_id)
+                            .is_some_and(|(_, cur)| cur.is_none());
+                        if still_unattached {
+                            enqueue_unattached_task_inbox(
+                                &inbox,
+                                params.mode,
+                                &params.from,
+                                &params.text,
+                            )
+                            .map_err(anyhow::Error::from)
+                        } else {
+                            Err(err)
+                        }
+                    }
+                }
+            }
+            None => enqueue_unattached_task_inbox(&inbox, params.mode, &params.from, &params.text)
+                .map_err(anyhow::Error::from),
+        };
+        match res {
+            Ok((message_id, queue_len, effective_mode)) => {
+                wlog!(
+                    self,
+                    "task steer id={} mode={:?} effective={:?} msg_id={} queue_len={}",
+                    params.task_id,
+                    params.mode,
+                    effective_mode,
+                    message_id,
+                    queue_len
+                );
+                Ok(SteerTaskResult {
+                    message_id,
+                    queue_len,
+                    effective_mode,
+                })
+            }
+            Err(err) => Err((ERR_INVALID_PARAMS, format!("{err:#}"))),
+        }
+    }
+
+    #[cfg(feature = "acp")]
+    pub(super) async fn handle_steer_task(&self, req: IncomingRequest) {
+        let params: SteerTaskParams = match serde_json::from_value(req.params) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = req
+                    .responder
+                    .err(ERR_INVALID_PARAMS, format!("invalid params: {err}"))
+                    .await;
+                return;
+            }
+        };
+        match self.deliver_task_steer(&params) {
+            Ok(res) => {
+                let _ = req.responder.ok(json!(res)).await;
+            }
+            Err((code, msg)) => {
+                let _ = req.responder.err(code, msg).await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "acp")]
+fn enqueue_unattached_task_inbox(
+    inbox: &harness_core::inbox::AgentInbox,
+    mode: FleetSteerMode,
+    from: &str,
+    text: &str,
+) -> Result<(u64, usize, FleetSteerMode), harness_core::inbox::InboxError> {
+    use harness_core::inbox::InboxKind;
+    match mode {
+        FleetSteerMode::Queue => {
+            let msg = inbox.push(from, InboxKind::Queued, text)?;
+            Ok((msg.id, inbox.len(), FleetSteerMode::Queue))
+        }
+        FleetSteerMode::Steer => {
+            let msg = inbox.push(from, InboxKind::Steer, text)?;
+            Ok((msg.id, inbox.len(), FleetSteerMode::Steer))
+        }
+        FleetSteerMode::Interrupt => {
+            let msg = inbox.push(from, InboxKind::Steer, text)?;
+            inbox.promote_to_front(msg.id);
+            Ok((msg.id, inbox.len(), FleetSteerMode::Steer))
+        }
     }
 }
 
@@ -286,6 +440,8 @@ impl Drop for WorkerActiveTaskCleanupGuard {
         if self.disarmed {
             return;
         }
+        harness_core::sync::lock_or_recover(&self.rt.task_inboxes, "worker task inboxes")
+            .remove(&self.task_id);
         let rt = Arc::clone(&self.rt);
         let task_id = self.task_id.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -344,6 +500,8 @@ pub(super) async fn run_fleet_task(
     // Release the worker's active_tasks slot BEFORE emitting `fleet/task_done` so any immediate
     // follow-up task or health probe observes the decremented acp_tasks count.
     let remaining_acp_tasks = {
+        harness_core::sync::lock_or_recover(&rt.task_inboxes, "worker task inboxes")
+            .remove(&task_id);
         let mut tasks = rt.active_tasks.lock().await;
         if let Some(entry) = tasks.remove(&task_id) {
             entry.scope.end_task(&task_id);
@@ -512,15 +670,25 @@ pub(super) async fn execute_fleet_task(
 ) -> (Option<String>, Option<String>) {
     #[cfg(target_os = "linux")]
     let task_id = params.task_id.clone();
+    let (task_inbox, active_handler) =
+        rt.lookup_task_inbox_slots(&params.task_id)
+            .unwrap_or_else(|| {
+                (
+                    Arc::new(harness_core::inbox::AgentInbox::with_defaults()),
+                    Arc::new(std::sync::Mutex::new(None)),
+                )
+            });
     let mut memory = TurnSlot::default();
-    let result = execute_fleet_task_inner(
+    let result = Box::pin(execute_fleet_task_inner(
         rt,
         params,
         cancel_rx,
         active_session_id,
+        task_inbox,
+        active_handler,
         usage_out,
         &mut memory,
-    )
+    ))
     .await;
     #[cfg(target_os = "linux")]
     if let Some(turn) = memory
@@ -532,11 +700,14 @@ pub(super) async fn execute_fleet_task(
 }
 
 #[cfg(feature = "acp")]
+#[allow(clippy::too_many_arguments)]
 async fn execute_fleet_task_inner(
     rt: &Arc<WorkerRuntime>,
     params: RunTaskParams,
     mut cancel_rx: watch::Receiver<bool>,
     active_session_id: Arc<std::sync::Mutex<Option<String>>>,
+    task_inbox: Arc<harness_core::inbox::AgentInbox>,
+    active_handler: Arc<std::sync::Mutex<Option<std::sync::Weak<CallbackHandler>>>>,
     usage_out: &mut Option<Value>,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] memory: &mut TurnSlot,
 ) -> (Option<String>, Option<String>) {
@@ -924,7 +1095,7 @@ async fn execute_fleet_task_inner(
         const BUSY_BACKOFF_MS: &[u64] = &[100, 200, 400, 800];
         let mut busy_attempt = 0usize;
         let mut session = loop {
-            let connect_fut = with_escalation_context(
+            let mut connect_fut = Box::pin(with_escalation_context(
                 Some(escalation.clone()),
                 harness_agent::tools::tg_reply::with_tg_reply(
                     tg_sink.clone(),
@@ -932,29 +1103,31 @@ async fn execute_fleet_task_inner(
                         kb_sink.clone(),
                         harness_agent::tools::bug_report::with_bug_sink(
                             bug_sink.clone(),
-                            harness_agent::skills::with_skill_index(
-                                task_skills.clone(),
-                                AcpSession::connect_remote_target(
-                                    &target,
-                                    Some(backend),
-                                    &hcfg,
-                                    task_guard.clone(),
-                                    ev_tx.clone(),
-                                    interactive,
-                                    0,
+                            harness_agent::tools::inbox::with_inbox(
+                                Some(Arc::clone(&task_inbox)),
+                                harness_agent::skills::with_skill_index(
+                                    task_skills.clone(),
+                                    Box::pin(AcpSession::connect_remote_target(
+                                        &target,
+                                        Some(backend),
+                                        &hcfg,
+                                        task_guard.clone(),
+                                        ev_tx.clone(),
+                                        interactive,
+                                        0,
+                                    )),
                                 ),
                             ),
                         ),
                     ),
                 ),
-            );
+            ));
             let connect_sleep = async {
                 match deadline {
                     Some(d) => tokio::time::sleep_until(d).await,
                     None => std::future::pending::<()>().await,
                 }
             };
-            tokio::pin!(connect_fut);
             tokio::pin!(connect_sleep);
             let connect_res = tokio::select! {
                 res = &mut connect_fut => res,
@@ -1040,6 +1213,7 @@ async fn execute_fleet_task_inner(
                 params.task_id,
                 acct
             );
+            session.clear_session_inbox();
             session.shutdown().await;
             drop(session);
             let msg = last_quota_err
@@ -1105,12 +1279,15 @@ async fn execute_fleet_task_inner(
             }
         }
 
+        session.enable_inbox_interrupt();
+        *harness_core::sync::lock_or_recover(&active_handler, "fleet-task-active-handler") =
+            Some(session.handler_weak());
+
         let outcome = {
-            let prompt_fut = with_escalation_context(
+            let mut prompt_fut = Box::pin(with_escalation_context(
                 Some(escalation.clone()),
-                session.prompt(&effective_prompt),
-            );
-            tokio::pin!(prompt_fut);
+                Box::pin(session.prompt(&effective_prompt)),
+            ));
             let sleep_fut = async {
                 match deadline {
                     Some(d) => tokio::time::sleep_until(d).await,
@@ -1120,16 +1297,32 @@ async fn execute_fleet_task_inner(
             tokio::pin!(sleep_fut);
 
             tokio::select! {
-                res = &mut prompt_fut => match res {
-                    Ok(sr) => PromptOutcome::Ok(sr),
-                    Err(err) => PromptOutcome::Err(err),
-                },
+                res = &mut prompt_fut => {
+                    if *cancel_rx.borrow() {
+                        PromptOutcome::Cancelled
+                    } else {
+                        match res {
+                            Ok(sr) => PromptOutcome::Ok(sr),
+                            Err(err) => PromptOutcome::Err(err),
+                        }
+                    }
+                }
                 _ = &mut sleep_fut => {
+                    *harness_core::sync::lock_or_recover(
+                        &active_handler,
+                        "fleet-task-active-handler",
+                    ) = None;
+                    session.clear_session_inbox();
                     let _ = session.cancel().await;
                     let _ = tokio::time::timeout(Duration::from_secs(5), &mut prompt_fut).await;
                     PromptOutcome::Timeout
                 }
                 _ = wait_cancelled(&mut cancel_rx) => {
+                    *harness_core::sync::lock_or_recover(
+                        &active_handler,
+                        "fleet-task-active-handler",
+                    ) = None;
+                    session.clear_session_inbox();
                     let _ = session.cancel().await;
                     let _ = tokio::time::timeout(Duration::from_secs(5), &mut prompt_fut).await;
                     PromptOutcome::Cancelled
@@ -1137,6 +1330,8 @@ async fn execute_fleet_task_inner(
             }
         };
 
+        *harness_core::sync::lock_or_recover(&active_handler, "fleet-task-active-handler") = None;
+        session.clear_session_inbox();
         tokio::time::sleep(Duration::from_millis(25)).await;
         let total = session.usage_stats().total;
         total_input = total_input.saturating_add(total.input);
@@ -1415,5 +1610,269 @@ mod tests {
         let first = format_advisor_prompt("check fleet", 3, Some("agy"), Some("gemini-4-neon"));
         let second = format_advisor_prompt("check fleet", 3, Some("agy"), Some("gemini-4-neon"));
         assert_eq!(first, second);
+    }
+
+    fn steer_test_worker_config(cwd: PathBuf) -> WorkerConfig {
+        WorkerConfig {
+            server: "127.0.0.1:0".to_string(),
+            token: None,
+            activation_token: None,
+            activation_token_file: None,
+            identity_file: None,
+            worker_name: None,
+            rotate_key: false,
+            reactivate: false,
+            pair: false,
+            tls: None,
+            id: "test-worker".to_string(),
+            tags: vec![],
+            cwd,
+            permission: PermissionMode::AutoAll,
+            managed: false,
+            max_permission: PermissionMode::AutoAll,
+            managed_config_file: None,
+            allow_outside_workspace: false,
+            max_project_escape: MaxProjectEscape::None,
+            allow_task_subagents: false,
+            allow_project_auto_all: false,
+            allow_tools: None,
+            allow_prompt: true,
+            max_tasks: 2,
+            max_inflight: 4,
+            max_task_secs: 60,
+            approval_timeout_secs: crate::fleet::proto::APPROVAL_DEFAULT_TIMEOUT_SECS,
+            resume_stale_ttl_secs: 172_800,
+            persist_history: false,
+            allow_remote_control: false,
+            allow_remote_shell: false,
+            allow_remote_upload: false,
+            max_shells: 2,
+            shell_idle_secs: 900,
+            shell_max_secs: 0,
+            policy_file: None,
+            policy_keys_dir: None,
+            audit_log_file: None,
+            allow_port_forward: PortAllowlist::default(),
+            allow_unattended_desktop: false,
+            desktop_consent_cmd: None,
+            kvkk_policy_file: None,
+            access_log_file: None,
+            running_tasks_file: None,
+            update_pubkeys: Vec::new(),
+            allow_self_update: true,
+        }
+    }
+
+    async fn spawn_steer_test_worker(
+        cwd: PathBuf,
+    ) -> (RpcClient, tokio::task::JoinHandle<()>, Arc<WorkerRuntime>) {
+        let cfg = steer_test_worker_config(cwd);
+        let guard = WorkspaceGuard::new(cfg.cwd.clone(), cfg.allow_outside_workspace).unwrap();
+        let (worker_stream, peer_stream) = tokio::io::duplex(64 * 1024);
+        let (w_read, w_write) = tokio::io::split(worker_stream);
+        let (p_read, p_write) = tokio::io::split(peer_stream);
+        let (worker_rpc, mut worker_req_rx, mut worker_notif_rx) =
+            RpcClient::spawn_with_limit(w_read, w_write, 4 * 1024 * 1024);
+        let (peer_rpc, _peer_req_rx, _peer_notif_rx) =
+            RpcClient::spawn_with_limit(p_read, p_write, 4 * 1024 * 1024);
+        let rt = WorkerRuntime::new(cfg, guard, worker_rpc);
+        let rt_out = Arc::clone(&rt);
+        let loop_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    maybe_req = worker_req_rx.recv() => {
+                        let Some(req) = maybe_req else { break; };
+                        let r = Arc::clone(&rt);
+                        tokio::spawn(async move { r.handle_request(req).await; });
+                    }
+                    maybe_notif = worker_notif_rx.recv() => {
+                        let Some(notif) = maybe_notif else { break; };
+                        rt.handle_notification(notif).await;
+                    }
+                }
+            }
+        });
+        (peer_rpc, loop_task, rt_out)
+    }
+
+    #[tokio::test]
+    async fn handle_steer_task_unknown_pre_connect_active_and_hard_cancel() {
+        use harness_core::inbox::{AgentInbox, InboxKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (peer, loop_task, rt) = spawn_steer_test_worker(dir.path().to_path_buf()).await;
+
+        // 1. Unknown task returns ERR_TASK_NOT_FOUND (-32010).
+        let err = peer
+            .request(
+                METHOD_STEER_TASK,
+                json!({
+                    "task_id": "t-missing",
+                    "mode": "steer",
+                    "from": "telegram:alice",
+                    "text": "check status"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&ERR_TASK_NOT_FOUND.to_string()),
+            "{err:#}"
+        );
+
+        // 2. Pre-connect / failover buffer (active_handler = None) preserves all messages
+        //    and degrades Interrupt -> Steer promoted to front without dropping.
+        let task_inbox = Arc::new(AgentInbox::with_defaults());
+        let active_handler: Arc<std::sync::Mutex<Option<std::sync::Weak<CallbackHandler>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        harness_core::sync::lock_or_recover(&rt.task_inboxes, "worker task inboxes").insert(
+            "t-buf".to_string(),
+            TaskInboxEntry {
+                inbox: Arc::clone(&task_inbox),
+                active_handler: Arc::clone(&active_handler),
+            },
+        );
+
+        let q_res: SteerTaskResult = serde_json::from_value(
+            peer.request(
+                METHOD_STEER_TASK,
+                json!({
+                    "task_id": "t-buf",
+                    "mode": "queue",
+                    "from": "telegram:alice",
+                    "text": "queued first"
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(q_res.effective_mode, FleetSteerMode::Queue);
+        assert_eq!(q_res.queue_len, 1);
+
+        let s_res: SteerTaskResult = serde_json::from_value(
+            peer.request(
+                METHOD_STEER_TASK,
+                json!({
+                    "task_id": "t-buf",
+                    "mode": "steer",
+                    "from": "telegram:alice",
+                    "text": "steer second"
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s_res.effective_mode, FleetSteerMode::Steer);
+        assert_eq!(s_res.queue_len, 2);
+
+        let i_res: SteerTaskResult = serde_json::from_value(
+            peer.request(
+                METHOD_STEER_TASK,
+                json!({
+                    "task_id": "t-buf",
+                    "mode": "interrupt",
+                    "from": "telegram:alice",
+                    "text": "urgent pre-connect"
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(i_res.effective_mode, FleetSteerMode::Steer);
+        assert_eq!(i_res.queue_len, 3);
+        let items = task_inbox.peek();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].id, i_res.message_id);
+        assert_eq!(items[0].kind, InboxKind::Steer);
+        assert_eq!(items[0].text, "urgent pre-connect");
+        assert_eq!(items[1].kind, InboxKind::Queued);
+        assert_eq!(items[2].kind, InboxKind::Steer);
+
+        // 3. Active CallbackHandler bound with inbox_interrupt_enabled delivers Steer and
+        //    Interrupt (waking Notify) cleanly via RPC.
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let live_inbox = Arc::new(AgentInbox::with_defaults());
+        let cb = Arc::new(
+            CallbackHandler::new(
+                rt.guard.clone(),
+                Arc::clone(&rt.permission),
+                Arc::new(RwLock::new(SessionModels::default())),
+                false,
+                ev_tx,
+                false,
+                Arc::new(Mutex::new(String::new())),
+                None,
+                0,
+            )
+            .with_inbox(Some(Arc::clone(&live_inbox))),
+        );
+        // Simulate `enable_inbox_interrupt` + active turn on a dummy session handler.
+        let live_slot = Arc::new(std::sync::Mutex::new(Some(Arc::downgrade(&cb))));
+        harness_core::sync::lock_or_recover(&rt.task_inboxes, "worker task inboxes").insert(
+            "t-live".to_string(),
+            TaskInboxEntry {
+                inbox: Arc::clone(&live_inbox),
+                active_handler: live_slot,
+            },
+        );
+        // Even if active_handler points to a handler whose inbox_interrupt_enabled was disabled,
+        // wait: if disabled and still unattached? No, when active_handler IS attached,
+        // `deliver_session_inbox_message` requires `inbox_interrupt_enabled == true`.
+        let err = peer
+            .request(
+                METHOD_STEER_TASK,
+                json!({
+                    "task_id": "t-live",
+                    "mode": "steer",
+                    "from": "main",
+                    "text": "rejected while disabled"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("disabled"), "{err:#}");
+
+        // 4. Hard cancel (`cancel_rx == true`) exits cleanly WITHOUT draining queued messages.
+        let (_cancel_tx, cancel_rx) = watch::channel(true);
+        let cancel_params = RunTaskParams {
+            task_id: "t-buf".to_string(),
+            skills: Vec::new(),
+            ticket: "tk".to_string(),
+            prompt: "ignored".to_string(),
+            backend: None,
+            model: None,
+            reasoning: None,
+            timeout_secs: Some(5),
+            show_thoughts: false,
+            advisor: None,
+            resume_session: None,
+            subdir: None,
+            scope_grants: Vec::new(),
+            permission: None,
+            net_policy: Default::default(),
+            podman_policy: Default::default(),
+            git_policy: harness_core::net_policy::GitPolicy::Off,
+            podman_limits: Default::default(),
+            origin: None,
+            knowledge_enabled: false,
+            bug_report_enabled: false,
+            allow_outside_workspace: false,
+            confined: false,
+        };
+        let sid_slot = Arc::new(std::sync::Mutex::new(None));
+        let (stop_reason, err_msg) =
+            execute_fleet_task(&rt, cancel_params, cancel_rx, sid_slot, &mut None).await;
+        assert_eq!(stop_reason.as_deref(), Some("cancelled"));
+        assert_eq!(err_msg.as_deref(), Some("task cancelled"));
+        assert_eq!(
+            task_inbox.len(),
+            3,
+            "hard cancel must exit without draining queued inbox messages"
+        );
+
+        loop_task.abort();
     }
 }

@@ -805,6 +805,7 @@
               "status",
               "cancel",
               "reply",
+              "steer",
               "transcript"
             ],
             "type": "string"
@@ -817,6 +818,15 @@
             "maximum": 200,
             "minimum": 1,
             "type": "integer"
+          },
+          "mode": {
+            "description": "Optional delivery mode for action='steer' (default 'steer').",
+            "enum": [
+              "steer",
+              "queue",
+              "interrupt"
+            ],
+            "type": "string"
           },
           "panel": {
             "type": "string"

@@ -5833,4 +5833,556 @@ mod personal {
 
         hub.shutdown().await;
     }
+
+    mod project_steer_tests {
+        use super::*;
+        use crate::projects::ProjectSpec;
+        use crate::telegram::acl::{ChatCap, UserRole, UserTarget};
+        use crate::telegram::auth::TgPrincipal;
+        use crate::telegram::dispatch::handle_authorized_update;
+        use crate::telegram::targets::ChatTarget;
+        use harness_core::fleet::proto::{
+            FLEET_PROTO_VERSION, FleetSteerMode, METHOD_STEER_TASK, PROBE_SUBDIR, ProbeOutcome,
+            ProbeSubdirParams, ProbeSubdirResult, RunTaskParams, SteerTaskParams, SteerTaskResult,
+            WorkerCaps, WorkerHello,
+        };
+
+        const ADMIN: i64 = 1111;
+        const ADMIN_GROUP: i64 = -10012345;
+        const NOTIFY_GROUP: i64 = -10099999;
+        const OP_GROUP: i64 = -100_600;
+        const PERSONAL_USER: i64 = 7001;
+
+        struct SteerWorkerHandle {
+            runs: Arc<Mutex<Vec<RunTaskParams>>>,
+            steers: Arc<Mutex<Vec<SteerTaskParams>>>,
+            finish_tx: tokio::sync::broadcast::Sender<()>,
+        }
+
+        async fn connect_steer_worker(state: &Arc<FleetState>) -> SteerWorkerHandle {
+            let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+            let (sr, sw) = tokio::io::split(server_io);
+            let (cr, cw) = tokio::io::split(client_io);
+            let hello = WorkerHello {
+                msg_type: "worker_hello".into(),
+                proto: FLEET_PROTO_VERSION,
+                token: None,
+                id: "w-steer".into(),
+                nonce: "nonce-w-steer".into(),
+                version: "0.1.0".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                hostname: "host".into(),
+                cwd: "/srv/work".into(),
+                tags: vec![],
+                permission: "ask".into(),
+                allow_outside_workspace: false,
+                caps: WorkerCaps {
+                    prompt: true,
+                    max_tasks: 4,
+                    subdir: true,
+                    tg_relay: true,
+                    probe_subdir: true,
+                    confined: true,
+                    upload: true,
+                    task_steer: true,
+                    ..WorkerCaps::default()
+                },
+                auth_mode: None,
+                pubkey: None,
+                new_pubkey: None,
+                worker_name: None,
+            };
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                let peer = "127.0.0.1:40099".parse().unwrap();
+                let _ = crate::fleet::server::handle_worker(sr, sw, peer, st, hello).await;
+            });
+            let mut br = tokio::io::BufReader::new(cr);
+            let mut line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut br, &mut line)
+                .await
+                .unwrap();
+            let (rpc, mut requests, notifications) = crate::rpc::RpcClient::spawn(br, cw);
+            let runs = Arc::new(Mutex::new(Vec::new()));
+            let steers = Arc::new(Mutex::new(Vec::new()));
+            let (finish_tx, _) = tokio::sync::broadcast::channel::<()>(16);
+
+            let runs_c = Arc::clone(&runs);
+            let steers_c = Arc::clone(&steers);
+            let ftx = finish_tx.clone();
+            tokio::spawn(async move {
+                let _notifications = notifications;
+                while let Some(req) = requests.recv().await {
+                    if req.method == PROBE_SUBDIR {
+                        let p: ProbeSubdirParams = serde_json::from_value(req.params).unwrap();
+                        let _ = req
+                            .responder
+                            .ok(serde_json::to_value(ProbeSubdirResult {
+                                req_id: p.req_id,
+                                outcome: ProbeOutcome::Ok { is_dir: true },
+                            })
+                            .unwrap())
+                            .await;
+                    } else if req.method == "fleet/run_task" {
+                        let p: RunTaskParams = serde_json::from_value(req.params).unwrap();
+                        let tid = p.task_id.clone();
+                        let immediate = p.prompt.contains("idle-immediate");
+                        runs_c.lock().unwrap().push(p);
+                        let _ = req.responder.ok(json!({})).await;
+                        let rpc_c = rpc.clone();
+                        let mut rx = ftx.subscribe();
+                        tokio::spawn(async move {
+                            if !immediate {
+                                let _ = rx.recv().await;
+                            }
+                            let _ = rpc_c
+                                .notify(
+                                    "fleet/task_done",
+                                    json!({ "task_id": tid, "stop_reason": "end_turn" }),
+                                )
+                                .await;
+                        });
+                    } else if req.method == METHOD_STEER_TASK {
+                        let p: SteerTaskParams = serde_json::from_value(req.params).unwrap();
+                        let mode = p.mode;
+                        steers_c.lock().unwrap().push(p);
+                        let _ = req
+                            .responder
+                            .ok(serde_json::to_value(SteerTaskResult {
+                                message_id: 99,
+                                queue_len: 1,
+                                effective_mode: mode,
+                            })
+                            .unwrap())
+                            .await;
+                    } else {
+                        let _ = req.responder.ok(json!({})).await;
+                    }
+                }
+            });
+            for _ in 0..100 {
+                if state.worker("w-steer").is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(state.worker("w-steer").is_some());
+            SteerWorkerHandle {
+                runs,
+                steers,
+                finish_tx,
+            }
+        }
+
+        async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !ready() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+
+        async fn setup() -> (
+            tempfile::TempDir,
+            RecordedCalls,
+            Arc<FleetState>,
+            Arc<MainAgentHub>,
+            Arc<TelegramHub>,
+            SteerWorkerHandle,
+        ) {
+            let (base, calls) = start_recording_mock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+            let main = MainAgentHub::new(
+                state.admin_core(),
+                AdminAgentConfig {
+                    default_backend: BackendPreset::Custom,
+                    custom_cmd: Some("false".to_string()),
+                    fleet_addr: "127.0.0.1:1".to_string(),
+                    fleet_tls: None,
+                    ..Default::default()
+                },
+                MainAgentOptions {
+                    root: Some(dir.path().join("main_agent")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            state.set_main_hub(Arc::clone(&main));
+            main.agent().set_busy_for_test(true);
+
+            let worker = connect_steer_worker(&state).await;
+            state
+                .projects
+                .create(
+                    ProjectSpec {
+                        id: "proj-shared".into(),
+                        name: "Shared".into(),
+                        worker_id: "w-steer".into(),
+                        subdir: "shared".into(),
+                        ..ProjectSpec::default()
+                    },
+                    "test",
+                )
+                .unwrap();
+
+            let mut cfg = sample_config();
+            cfg.enabled = true;
+            cfg.mode = TelegramMode::Webhook;
+            cfg.webhook_secret = Some("test-webhook-secret-0123456789".to_string());
+            cfg.webhook_path_id = Some("test-webhook-path-0123456789".to_string());
+            cfg.api_base = base;
+            cfg.data_dir = Some(dir.path().to_path_buf());
+            cfg.route = crate::telegram::config::TelegramRoute::Main;
+            let hub =
+                TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None)
+                    .unwrap();
+            hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
+            hub.acl
+                .allow_user(
+                    &hub.config(),
+                    &UserTarget::Id(PERSONAL_USER),
+                    UserRole::Viewer,
+                    ADMIN,
+                    now_unix(),
+                )
+                .unwrap();
+            hub.acl
+                .register_chat(
+                    &hub.config(),
+                    OP_GROUP,
+                    "op-grp",
+                    ChatCap::Operator,
+                    ADMIN,
+                    now_unix(),
+                )
+                .unwrap();
+            (dir, calls, state, main, hub, worker)
+        }
+
+        fn make_upd(
+            id: i64,
+            chat_id: i64,
+            thread_id: Option<i64>,
+            user_id: i64,
+            text: &str,
+        ) -> Update {
+            let chat_type = if chat_id > 0 { "private" } else { "supergroup" };
+            let mut msg = json!({
+                "message_id": id,
+                "chat": { "id": chat_id, "type": chat_type },
+                "from": { "id": user_id, "is_bot": false, "first_name": "U" },
+                "text": text
+            });
+            if let Some(tid) = thread_id {
+                msg["message_thread_id"] = json!(tid);
+            }
+            serde_json::from_value(json!({
+                "update_id": id,
+                "message": msg
+            }))
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn project_steer_interrupt_idle_fallback_and_audit() {
+            let (_dir, _calls, state, main, hub, worker) = setup().await;
+            hub.targets
+                .set(
+                    ADMIN,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+
+            // 1. Idle fallback: `/steer idle-immediate` launches a project turn via project_route.
+            hub.process_inbound_update(make_upd(1, ADMIN, None, ADMIN, "/steer idle-immediate"))
+                .await;
+            wait_for("idle project run", || {
+                worker.runs.lock().unwrap().len() == 1
+            })
+            .await;
+            wait_for("idle task cleared", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+
+            // 2. Running task: `/steer` and `/steer!` deliver METHOD_STEER_TASK and audit redaction.
+            hub.process_inbound_update(make_upd(2, ADMIN, None, ADMIN, "long running turn"))
+                .await;
+            wait_for("running project task", || {
+                hub.active_project_task((ADMIN, None)).is_some()
+            })
+            .await;
+
+            let secret = "mht_deadbeefcafe0123456789abcd";
+            hub.process_inbound_update(make_upd(
+                3,
+                ADMIN,
+                None,
+                ADMIN,
+                &format!("/steer check logs token={secret}"),
+            ))
+            .await;
+            hub.process_inbound_update(make_upd(4, ADMIN, None, ADMIN, "/steer! pivot now"))
+                .await;
+
+            let steers = worker.steers.lock().unwrap().clone();
+            assert_eq!(steers.len(), 2);
+            assert_eq!(steers[0].mode, FleetSteerMode::Steer);
+            assert_eq!(steers[1].mode, FleetSteerMode::Interrupt);
+            assert_eq!(
+                steers[0].task_id,
+                hub.active_project_task((ADMIN, None)).unwrap().task_id
+            );
+
+            let audits = state.audit.recent(&AuditQuery {
+                action_prefix: Some("tg.project.steer".into()),
+                limit: 10,
+                ..Default::default()
+            });
+            assert_eq!(audits.len(), 2);
+            let p0 = audits.iter().find(|a| a.detail["mode"] == "steer").unwrap();
+            let preview = p0.detail["preview"].as_str().unwrap();
+            assert!(!preview.contains(secret), "{preview}");
+            assert!(preview.contains("[REDACTED]"), "{preview}");
+            assert_eq!(p0.detail["cross_holder"], false);
+
+            assert!(
+                main.queue_list().is_empty(),
+                "MainAgent must stay untouched"
+            );
+
+            let _ = worker.finish_tx.send(());
+            wait_for("task cleanup", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+            main.agent().set_busy_for_test(false);
+            hub.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn project_steer_rejects_notify_chat_group_operator_and_non_admin_cross_holder() {
+            let (_dir, calls, state, main, hub, worker) = setup().await;
+
+            // Start an active task on proj-shared held by ADMIN DM.
+            hub.targets
+                .set(
+                    ADMIN,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+            hub.process_inbound_update(make_upd(10, ADMIN, None, ADMIN, "holder turn"))
+                .await;
+            wait_for("holder task", || {
+                hub.active_project_task((ADMIN, None)).is_some()
+            })
+            .await;
+
+            // 1. Notify chat cannot steer or interrupt (even via direct authorized dispatch).
+            let notify_principal = TgPrincipal {
+                user_id: ADMIN,
+                user_name: "alice".into(),
+                chat_id: NOTIFY_GROUP,
+                thread_id: None,
+                level: AdminLevel::Admin,
+                toolset: harness_core::tools::Toolset::All,
+                static_admin: false,
+            };
+            for (id, cmd) in [(11, "/steer hijack"), (12, "/steer! hijack")] {
+                let upd = make_upd(id, NOTIFY_GROUP, None, ADMIN, cmd);
+                handle_authorized_update(&hub, upd, notify_principal.clone()).await;
+            }
+            assert!(worker.steers.lock().unwrap().is_empty());
+            assert!(main.queue_list().is_empty());
+
+            // 2. Personal user (non-Admin, non-static_admin) in OP_GROUP targeting proj-shared
+            //    cannot reach or steer proj-shared.
+            hub.targets
+                .set(
+                    OP_GROUP,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+            let personal_group_principal = TgPrincipal {
+                user_id: PERSONAL_USER,
+                user_name: "u7001".into(),
+                chat_id: OP_GROUP,
+                thread_id: None,
+                level: AdminLevel::Viewer,
+                toolset: harness_core::tools::Toolset::ReadOnly,
+                static_admin: false,
+            };
+            handle_authorized_update(
+                &hub,
+                make_upd(13, OP_GROUP, None, PERSONAL_USER, "/steer hijack"),
+                personal_group_principal,
+            )
+            .await;
+            assert!(worker.steers.lock().unwrap().is_empty());
+            assert!(main.queue_list().is_empty());
+
+            // 3. Static admin in OP_GROUP resolves with level=Operator (non-Admin) and cannot
+            //    cross-steer ADMIN DM's active gate on proj-shared.
+            hub.process_inbound_update(make_upd(14, OP_GROUP, None, ADMIN, "/steer cross-hijack"))
+                .await;
+            assert!(worker.steers.lock().unwrap().is_empty());
+            assert!(
+                calls.lock().unwrap().iter().any(|(m, body)| {
+                    m == "sendMessage"
+                        && body["chat_id"] == OP_GROUP
+                        && body["text"]
+                            .as_str()
+                            .is_some_and(|t| t.contains("Admin yetkisi gerekir"))
+                }),
+                "non-Admin cross-holder steer in Operator group must be rejected clearly"
+            );
+            let denied = state.audit.recent(&AuditQuery {
+                action_prefix: Some("tg.denied".into()),
+                limit: 10,
+                ..Default::default()
+            });
+            assert!(
+                denied.iter().any(|a| a.detail["chat_id"] == OP_GROUP),
+                "{denied:?}"
+            );
+
+            // 4. Cross-holder AdminLevel::Admin in ADMIN_GROUP (thread 42) CAN steer and is audited.
+            hub.targets
+                .set(
+                    ADMIN_GROUP,
+                    Some(42),
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+            let adm_group_principal = TgPrincipal {
+                user_id: ADMIN,
+                user_name: "alice".into(),
+                chat_id: ADMIN_GROUP,
+                thread_id: Some(42),
+                level: AdminLevel::Admin,
+                toolset: harness_core::tools::Toolset::All,
+                static_admin: true,
+            };
+            handle_authorized_update(
+                &hub,
+                make_upd(15, ADMIN_GROUP, Some(42), ADMIN, "/steer admin cross steer"),
+                adm_group_principal,
+            )
+            .await;
+            let steers = worker.steers.lock().unwrap().clone();
+            assert_eq!(steers.len(), 1);
+            assert_eq!(steers[0].text, "admin cross steer");
+            let audits = state.audit.recent(&AuditQuery {
+                action_prefix: Some("tg.project.steer".into()),
+                limit: 10,
+                ..Default::default()
+            });
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0].detail["cross_holder"], true);
+
+            let _ = worker.finish_tx.send(());
+            wait_for("task cleanup", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+            main.agent().set_busy_for_test(false);
+            hub.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn personal_workspace_steer_ignores_chat_targets_and_steers_own_task() {
+            let (_dir, _calls, state, main, hub, worker) = setup().await;
+            // Even if chat targets point to `proj-shared`, personal user MUST ignore it.
+            hub.targets
+                .set(
+                    PERSONAL_USER,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+
+            hub.process_inbound_update(make_upd(
+                20,
+                PERSONAL_USER,
+                None,
+                PERSONAL_USER,
+                "personal running task",
+            ))
+            .await;
+            let personal_key = (PERSONAL_USER, Some(-PERSONAL_USER));
+            wait_for("personal project task", || {
+                hub.active_project_task(personal_key).is_some()
+            })
+            .await;
+            let active = hub.active_project_task(personal_key).unwrap();
+            assert_eq!(active.project_id, "u7001");
+
+            hub.process_inbound_update(make_upd(
+                21,
+                PERSONAL_USER,
+                None,
+                PERSONAL_USER,
+                "/steer personal note",
+            ))
+            .await;
+            hub.process_inbound_update(make_upd(
+                22,
+                PERSONAL_USER,
+                None,
+                PERSONAL_USER,
+                "/steer! personal pivot",
+            ))
+            .await;
+
+            let steers = worker.steers.lock().unwrap().clone();
+            assert_eq!(steers.len(), 2);
+            assert_eq!(steers[0].task_id, active.task_id);
+            assert_eq!(steers[0].mode, FleetSteerMode::Steer);
+            assert_eq!(steers[1].task_id, active.task_id);
+            assert_eq!(steers[1].mode, FleetSteerMode::Interrupt);
+            assert!(main.queue_list().is_empty());
+
+            let audits = state.audit.recent(&AuditQuery {
+                action_prefix: Some("tg.project.steer".into()),
+                limit: 10,
+                ..Default::default()
+            });
+            assert_eq!(audits.len(), 2);
+            assert!(
+                audits
+                    .iter()
+                    .all(|a| a.detail["project_id"] == "u7001" && a.detail["cross_holder"] == false)
+            );
+
+            let _ = worker.finish_tx.send(());
+            wait_for("personal cleanup", || {
+                hub.active_project_task(personal_key).is_none()
+            })
+            .await;
+            main.agent().set_busy_for_test(false);
+            hub.shutdown().await;
+        }
+    }
 }

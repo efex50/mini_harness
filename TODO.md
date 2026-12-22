@@ -15,6 +15,7 @@
 - [Ajan Mesaj Kuyruğu Revizyonu: Kuyruk + Anında Mesaj + Otomatik Okuma + Bitirmeden Önce Kontrol](todo/açık/ajan-mesaj-kuyrugu-ve-aninda-mesaj.md)
 - [Kişisel Manager: `fast` / `coder` Subagent'ları ve Kullanıcıya Özel Ajan Sınırı](todo/açık/kisisel-manager-subagent-ve-kullanici-limiti.md)
 - [Script Tabanlı Araç Çağrısı ("Code Mode") — `run_script`](todo/açık/script-tabanli-arac-cagrisi-code-mode.md)
+- [Canlı Ajan Takipçisi (Agent Tracker) — `bug_f50d41b3dc4d`](todo/açık/ajan-takipci-agent-tracker.md)
 
 ### [`todo/biten/`](todo/biten/) — Tamamlanan İşler
 - [Yeni Dokümantasyon Şeması: `ARCHITECTURE.md` + `API.md` + Alt Modül `ARCH.md`](todo/biten/yeni-dokumantasyon-semasi.md)

@@ -1570,6 +1570,26 @@ impl AcpSession {
         self.auto_drain_inbox.store(enabled, Ordering::SeqCst);
     }
 
+    /// Enables top-level (`broker_task == 0`) session inbox interrupt and delivery support.
+    pub fn enable_inbox_interrupt(&self) {
+        self.handler.enable_inbox_interrupt();
+    }
+
+    /// Disables top-level (`broker_task == 0`) session inbox interrupt and delivery support.
+    pub fn disable_inbox_interrupt(&self) {
+        self.handler.disable_inbox_interrupt();
+    }
+
+    /// Detaches any session [`AgentInbox`] and resets interrupt state before shutdown or pooling.
+    pub fn clear_session_inbox(&self) {
+        self.handler.clear_session_inbox();
+    }
+
+    /// Weak handle to this session's [`CallbackHandler`] for out-of-band session inbox delivery.
+    pub fn handler_weak(&self) -> std::sync::Weak<CallbackHandler> {
+        Arc::downgrade(&self.handler)
+    }
+
     /// Provenance: ids of the skills loaded by this session.
     pub fn skills_read(&self) -> Vec<String> {
         self.handler.skills_read()
@@ -1618,6 +1638,7 @@ impl AcpSession {
 
     /// Frees the process slot while the session waits for a possible resume.
     pub fn park(&mut self) {
+        self.disable_inbox_interrupt();
         if matches!(self.slot, Slot::Leased(_))
             && let Slot::Leased(lease) = std::mem::replace(&mut self.slot, Slot::Private)
         {
@@ -3966,6 +3987,237 @@ mod remote_handshake_tests {
         assert!(inbox.is_empty());
 
         ticket.finish(TokenUsage::default()).await;
+        session.shutdown().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn top_level_session_inbox_interrupt_and_clear_with_broker_task_zero() {
+        use harness_core::fleet::proto::FleetSteerMode;
+        use harness_core::inbox::InboxKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "file body").unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let inbox = Arc::new(AgentInbox::with_defaults());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let (prompts_tx, prompts_rx) = tokio::sync::oneshot::channel::<(Vec<String>, String)>();
+        let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+        let mut busy_tx = Some(busy_tx);
+        let (steer_tx, steer_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut steer_tx = Some(steer_tx);
+        let (steered_tx, steered_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut steered_rx = Some(steered_rx);
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader);
+
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            let welcome = json!({
+                "type": "welcome",
+                "ok": true,
+                "backend": "agy",
+            });
+            writer
+                .write_all(format!("{welcome}\n").as_bytes())
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            let mut seen_prompts: Vec<String> = Vec::new();
+            let mut tool_output = String::new();
+            let mut turn_num = 0usize;
+
+            loop {
+                line.clear();
+                let n = lines.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "protocolVersion": 1, "agentCapabilities": {} }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/new" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "sessionId": "sess-top-inbox" }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+                    }
+                    "session/prompt" => {
+                        turn_num += 1;
+                        let prompt_text = req["params"]["prompt"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        seen_prompts.push(prompt_text);
+                        let mut stop_reason = "end_turn";
+
+                        if turn_num == 1 {
+                            if let Some(tx) = steer_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = steered_rx.take() {
+                                let _ = rx.await;
+                            }
+                            let tool_req = json!({
+                                "jsonrpc": "2.0",
+                                "id": 901,
+                                "method": "harness/tool_call",
+                                "params": { "name": "read", "arguments": { "path": "hello.txt" } }
+                            });
+                            writer
+                                .write_all(format!("{tool_req}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            writer.flush().await.unwrap();
+
+                            line.clear();
+                            lines.read_line(&mut line).await.unwrap();
+                            let tool_resp: Value = serde_json::from_str(line.trim()).unwrap();
+                            tool_output = tool_resp["result"]["output"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                        } else if turn_num == 2 {
+                            busy_tx.take().unwrap().send(()).unwrap();
+                            line.clear();
+                            assert_ne!(lines.read_line(&mut line).await.unwrap(), 0);
+                            let cancel: Value = serde_json::from_str(line.trim()).unwrap();
+                            assert_eq!(cancel["method"], "session/cancel");
+                            stop_reason = "cancelled";
+                        }
+
+                        let resp = json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": { "stopReason": stop_reason }
+                        });
+                        writer
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        writer.flush().await.unwrap();
+
+                        if turn_num == 3 {
+                            let _ = prompts_tx.send((seen_prompts, tool_output));
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let target = RemoteSubagentTarget {
+            server_addr: addr,
+            token: None,
+            ..Default::default()
+        };
+        let config = HarnessConfig {
+            cwd: dir.path().to_path_buf(),
+            persist_history: false,
+            ..Default::default()
+        };
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let mut session = crate::tools::inbox::with_inbox(
+            Some(Arc::clone(&inbox)),
+            AcpSession::connect_remote_target(&target, None, &config, guard, events_tx, false, 0),
+        )
+        .await
+        .unwrap();
+
+        let handler = session.handler_weak().upgrade().unwrap();
+        // Disabled before `enable_inbox_interrupt()` even when `inbox` is attached.
+        assert!(
+            handler
+                .deliver_session_inbox_message(FleetSteerMode::Steer, "tg", "too early")
+                .is_err()
+        );
+
+        session.enable_inbox_interrupt();
+
+        let h1 = Arc::clone(&handler);
+        let h2 = Arc::clone(&handler);
+        let deliver_turn1 = async move {
+            steer_rx.await.unwrap();
+            let (_, len, mode) = h1
+                .deliver_session_inbox_message(FleetSteerMode::Steer, "tg:admin", "steer mid-turn")
+                .unwrap();
+            assert_eq!(mode, FleetSteerMode::Steer);
+            assert_eq!(len, 1);
+            let (_, len, mode) = h1
+                .deliver_session_inbox_message(FleetSteerMode::Queue, "tg:admin", "queued follow")
+                .unwrap();
+            assert_eq!(mode, FleetSteerMode::Queue);
+            assert_eq!(len, 2);
+            let _ = steered_tx.send(());
+        };
+        let deliver_turn2 = async move {
+            busy_rx.await.unwrap();
+            let (id, len, mode) = h2
+                .deliver_session_inbox_message(
+                    FleetSteerMode::Interrupt,
+                    "tg:admin",
+                    "urgent pivot",
+                )
+                .unwrap();
+            assert_eq!(mode, FleetSteerMode::Interrupt);
+            assert_eq!(len, 1);
+            let pending = inbox.peek();
+            assert_eq!(pending[0].id, id);
+            assert_eq!(pending[0].kind, InboxKind::Steer);
+        };
+
+        let (stop, (), ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                session.prompt("initial top task"),
+                deliver_turn1,
+                deliver_turn2
+            )
+        })
+        .await
+        .expect("top-level session inbox steer+queue+interrupt should complete");
+        assert_eq!(stop.unwrap(), "end_turn");
+
+        let (prompts, tool_output) = prompts_rx.await.unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert!(tool_output.contains("<queued_messages>"));
+        assert!(tool_output.contains("steer mid-turn"));
+        assert!(prompts[1].contains("queued follow"));
+        assert!(prompts[2].starts_with("[interrupt from=tg:admin]\nurgent pivot"));
+
+        session.clear_session_inbox();
+        assert!(session.inbox().is_none());
+        assert!(!session.has_inbox());
+        assert!(
+            handler
+                .deliver_session_inbox_message(FleetSteerMode::Steer, "tg", "after clear")
+                .is_err()
+        );
+
         session.shutdown().await;
         server_task.abort();
     }
