@@ -68,3 +68,5 @@ Audit stores redacted actor, target, outcome and detail in owner-only JSONL with
 | `lease-key.pk8` | Task-lease signing key |
 
 Fleet stores normally derive paths from the configured token store. In-memory fallback and owner-only atomic replacements keep state local. See the admin and Main Agent documents for their own persisted state.
+
+`agents.rs` keeps the last sanitized `fleet/agents` snapshot on the live task entry (same worker connection only) and builds the tree Main Agent -> handoffs -> task agents, with stall flags (300 s idle, 1800 s while a tool runs), for `diagnostics(action="agents")`, Telegram `/agents` and `GET /api/agents`.

@@ -80,7 +80,7 @@ budget.
   confined shell requiring user networking fails closed in that situation.
 - With host Git enabled, recognized Git/GitHub CLI steps in a simple shell
   chain go through the host-policy checks. The remaining commands use the
-  normal shell path. rtk can wrap simple commands when enabled. Buffered capture uses capped
+  normal shell path. rtk can wrap simple commands when enabled and its binary is visible in the sandbox mounts. Buffered capture uses capped
   head/tail output. Streaming sends without waiting on the consumer, reports
   dropped bytes as gaps and supports cancellation. `TerminalManager` keeps
   bounded output and exposes wait, kill and release.

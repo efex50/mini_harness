@@ -4644,6 +4644,339 @@ async fn telegram_steer_queue_and_notify_chat_write_rejection() {
     hub.shutdown().await;
 }
 
+#[tokio::test]
+async fn telegram_empty_steer_main_agent_promotes_order_keeps_attachments_and_drains_once() {
+    let (base, calls) = start_recording_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let main = crate::main_agent::MainAgentHub::new(
+        state.admin_core(),
+        AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".to_string()),
+            fleet_addr: "127.0.0.1:1".to_string(),
+            fleet_tls: None,
+            ..Default::default()
+        },
+        crate::main_agent::MainAgentOptions {
+            root: Some(dir.path().join("main_agent")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    state.set_main_hub(Arc::clone(&main));
+    main.agent().set_busy_for_test(true);
+
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-1234567890".into());
+    cfg.webhook_path_id = Some("testpath".into());
+    cfg.api_base = base;
+    cfg.route = crate::telegram::config::TelegramRoute::Main;
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+    hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
+
+    // 1. Empty queue replies in Turkish and records no steer audit.
+    hub.process_inbound_update(interrupt_test_update(
+        520,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer",
+    ))
+    .await;
+    assert_eq!(album_sent(&calls, "Kuyrukta bekleyen mesaj yok."), 1);
+    assert!(
+        state
+            .audit
+            .recent(&AuditQuery {
+                action_prefix: Some("tg.agent.steer".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .is_empty()
+    );
+
+    // 2. Notify chat is rejected without touching MainAgent inbox.
+    hub.process_inbound_update(interrupt_test_update(
+        521,
+        json!({ "id": -10099999, "type": "supergroup" }),
+        "/steer",
+    ))
+    .await;
+
+    let alice_principal = crate::admin::auth::AdminPrincipal {
+        level: AdminLevel::Admin,
+        token_id: "tg:1111".into(),
+        token_name: "alice".into(),
+    };
+    main.agent()
+        .set_active_principal_for_test(alice_principal.clone());
+
+    // 3. Queue text1, attachment message, text2, and an interrupt item.
+    hub.process_inbound_update(interrupt_test_update(
+        522,
+        json!({ "id": 1111, "type": "private" }),
+        "first queued",
+    ))
+    .await;
+    tokio::time::timeout(BUG005_TIMEOUT, async {
+        while main.queue_list().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    main.prompt_from_telegram(
+        "with attachment",
+        vec![json!({ "type": "image", "data": "abc", "mimeType": "image/png" })],
+        alice_principal.clone(),
+        1111,
+    )
+    .await
+    .unwrap();
+    hub.process_inbound_update(interrupt_test_update(
+        523,
+        json!({ "id": 1111, "type": "private" }),
+        "second queued",
+    ))
+    .await;
+    tokio::time::timeout(BUG005_TIMEOUT, async {
+        while main.queue_list().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    hub.process_inbound_update(interrupt_test_update(
+        524,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer! urgent front",
+    ))
+    .await;
+
+    let before = main.queue_list();
+    assert_eq!(before.len(), 4);
+    let id_int = before[0].id;
+    let id1 = before[1].id;
+    let id_att = before[2].id;
+    let id2 = before[3].id;
+
+    // 4. Empty `/steer` promotes text items only, keeps order/ids/attachments/interrupts, audits.
+    hub.process_inbound_update(interrupt_test_update(
+        525,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer@mh_bot   ",
+    ))
+    .await;
+    assert_eq!(album_sent(&calls, "2 mesaj"), 1);
+    assert_eq!(album_sent(&calls, "ekli 1 mesaj"), 1);
+
+    let after = main.queue_list();
+    assert_eq!(
+        after
+            .iter()
+            .map(|m| (m.id, m.kind, m.from.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                id_int,
+                harness_core::inbox::InboxKind::Queued,
+                "telegram:alice"
+            ),
+            (id1, harness_core::inbox::InboxKind::Steer, "telegram:alice"),
+            (
+                id_att,
+                harness_core::inbox::InboxKind::Queued,
+                "telegram:alice"
+            ),
+            (id2, harness_core::inbox::InboxKind::Steer, "telegram:alice"),
+        ]
+    );
+    let audits = state.audit.recent(&AuditQuery {
+        action_prefix: Some("tg.agent.steer".into()),
+        limit: 10,
+        ..Default::default()
+    });
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].detail["outcome"], "promoted");
+    assert_eq!(audits[0].detail["count"], 2);
+
+    // 5. Mid-turn drain consumes only promoted steers in order; attachment & interrupt stay.
+    let mid = main.drain_turn_steers();
+    assert_eq!(mid.iter().map(|m| m.id).collect::<Vec<_>>(), vec![id1, id2]);
+    assert!(main.drain_turn_steers().is_empty());
+
+    // 6. If the turn ends right after promotion, post-turn drain processes once (no double delivery).
+    hub.process_inbound_update(interrupt_test_update(
+        526,
+        json!({ "id": 1111, "type": "private" }),
+        "late queued",
+    ))
+    .await;
+    tokio::time::timeout(BUG005_TIMEOUT, async {
+        while main.queue_list().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    hub.process_inbound_update(interrupt_test_update(
+        527,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer",
+    ))
+    .await;
+    main.agent().set_busy_for_test(false);
+    main.drain_inbox_after_turn().await;
+    assert!(main.queue_list().is_empty());
+    main.drain_inbox_after_turn().await;
+    assert!(main.queue_list().is_empty());
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn telegram_empty_steer_per_chat_session_promotes_order_and_no_double_delivery() {
+    let (base, calls) = start_recording_mock().await;
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+
+    let mut cfg = sample_config();
+    cfg.enabled = true;
+    cfg.mode = TelegramMode::Webhook;
+    cfg.webhook_secret = Some("test-webhook-secret-1234567890".into());
+    cfg.webhook_path_id = Some("testpath".into());
+    cfg.api_base = base;
+    cfg.route = crate::telegram::config::TelegramRoute::Admin;
+    let hub =
+        TelegramHub::spawn(cfg, state.admin_core(), AdminAgentConfig::default(), None).unwrap();
+
+    // 1. No active session -> empty queue reply.
+    hub.process_inbound_update(interrupt_test_update(
+        540,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer",
+    ))
+    .await;
+    assert_eq!(album_sent(&calls, "Kuyrukta bekleyen mesaj yok."), 1);
+
+    // 2. Acquire per-chat session and mark it busy.
+    let agent = hub.sessions.acquire_for_turn((1111, None)).await.unwrap();
+    agent.set_busy_for_test(true);
+
+    // Empty inbox on active session -> empty queue reply.
+    hub.process_inbound_update(interrupt_test_update(
+        541,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer",
+    ))
+    .await;
+    assert_eq!(album_sent(&calls, "Kuyrukta bekleyen mesaj yok."), 2);
+
+    // Enqueue q1, s1 (Steer), q2 in order.
+    let (q1_id, _) = hub
+        .sessions
+        .enqueue_for_busy_chat(
+            (1111, None),
+            "telegram:alice",
+            harness_core::inbox::InboxKind::Queued,
+            "session first",
+        )
+        .unwrap();
+    let (s1_id, _) = hub
+        .sessions
+        .enqueue_for_busy_chat(
+            (1111, None),
+            "telegram:alice",
+            harness_core::inbox::InboxKind::Steer,
+            "session existing steer",
+        )
+        .unwrap();
+    let (q2_id, _) = hub
+        .sessions
+        .enqueue_for_busy_chat(
+            (1111, None),
+            "telegram:alice",
+            harness_core::inbox::InboxKind::Queued,
+            "session second",
+        )
+        .unwrap();
+
+    hub.process_inbound_update(interrupt_test_update(
+        542,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer",
+    ))
+    .await;
+    assert_eq!(album_sent(&calls, "2 mesaj"), 1);
+
+    let peek = agent.inbox().peek();
+    assert_eq!(
+        peek.iter()
+            .map(|m| (m.id, m.kind, m.from.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                q1_id,
+                harness_core::inbox::InboxKind::Steer,
+                "telegram:alice"
+            ),
+            (
+                s1_id,
+                harness_core::inbox::InboxKind::Steer,
+                "telegram:alice"
+            ),
+            (
+                q2_id,
+                harness_core::inbox::InboxKind::Steer,
+                "telegram:alice"
+            ),
+        ]
+    );
+    let audits = state.audit.recent(&AuditQuery {
+        action_prefix: Some("tg.agent.steer".into()),
+        limit: 10,
+        ..Default::default()
+    });
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].detail["route"], "session");
+    assert_eq!(audits[0].detail["outcome"], "promoted");
+    assert_eq!(audits[0].detail["count"], 2);
+
+    // Mid-turn drain returns all steers in FIFO order; post-turn read_all finds nothing left.
+    let mid = agent.inbox().drain_steers();
+    assert_eq!(
+        mid.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![q1_id, s1_id, q2_id]
+    );
+    assert!(agent.inbox().read_all().is_empty());
+
+    // Turn ended meanwhile: promoted item is drained exactly once by post-turn read_all().
+    let (q3_id, _) = hub
+        .sessions
+        .enqueue_for_busy_chat(
+            (1111, None),
+            "telegram:alice",
+            harness_core::inbox::InboxKind::Queued,
+            "session late",
+        )
+        .unwrap();
+    hub.process_inbound_update(interrupt_test_update(
+        543,
+        json!({ "id": 1111, "type": "private" }),
+        "/steer",
+    ))
+    .await;
+    agent.set_busy_for_test(false);
+    let post = agent.inbox().read_all();
+    assert_eq!(post.len(), 1);
+    assert_eq!(post[0].id, q3_id);
+    assert_eq!(post[0].kind, harness_core::inbox::InboxKind::Steer);
+    assert!(agent.inbox().read_all().is_empty());
+
+    hub.shutdown().await;
+}
+
 fn interrupt_test_update(update_id: i64, chat: Value, text: &str) -> Update {
     serde_json::from_value(json!({
         "update_id": update_id,
@@ -6098,10 +6431,18 @@ mod personal {
         const OP_GROUP: i64 = -100_600;
         const PERSONAL_USER: i64 = 7001;
 
+        struct SteerHold {
+            match_substr: String,
+            arrived_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            release_rx: Option<tokio::sync::oneshot::Receiver<Result<(), (i64, String)>>>,
+        }
+
         struct SteerWorkerHandle {
             runs: Arc<Mutex<Vec<RunTaskParams>>>,
             steers: Arc<Mutex<Vec<SteerTaskParams>>>,
             finish_tx: tokio::sync::broadcast::Sender<()>,
+            steer_outcomes: Arc<Mutex<std::collections::VecDeque<Result<(), (i64, String)>>>>,
+            steer_hold: Arc<Mutex<Option<SteerHold>>>,
         }
 
         async fn connect_steer_worker(state: &Arc<FleetState>) -> SteerWorkerHandle {
@@ -6152,10 +6493,14 @@ mod personal {
             let runs = Arc::new(Mutex::new(Vec::new()));
             let steers = Arc::new(Mutex::new(Vec::new()));
             let (finish_tx, _) = tokio::sync::broadcast::channel::<()>(16);
+            let steer_outcomes = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let steer_hold: Arc<Mutex<Option<SteerHold>>> = Arc::new(Mutex::new(None));
 
             let runs_c = Arc::clone(&runs);
             let steers_c = Arc::clone(&steers);
             let ftx = finish_tx.clone();
+            let outcomes_c = Arc::clone(&steer_outcomes);
+            let hold_c = Arc::clone(&steer_hold);
             tokio::spawn(async move {
                 let _notifications = notifications;
                 while let Some(req) = requests.recv().await {
@@ -6191,16 +6536,64 @@ mod personal {
                     } else if req.method == METHOD_STEER_TASK {
                         let p: SteerTaskParams = serde_json::from_value(req.params).unwrap();
                         let mode = p.mode;
-                        steers_c.lock().unwrap().push(p);
-                        let _ = req
-                            .responder
-                            .ok(serde_json::to_value(SteerTaskResult {
-                                message_id: 99,
-                                queue_len: 1,
-                                effective_mode: mode,
-                            })
-                            .unwrap())
-                            .await;
+                        let held = {
+                            let mut guard = hold_c.lock().unwrap();
+                            if let Some(h) = guard.as_mut()
+                                && p.text.contains(&h.match_substr)
+                            {
+                                Some((h.arrived_tx.take(), h.release_rx.take()))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((arrived_tx, release_rx)) = held {
+                            let steers_c_spawn = Arc::clone(&steers_c);
+                            tokio::spawn(async move {
+                                if let Some(tx) = arrived_tx {
+                                    let _ = tx.send(());
+                                }
+                                let outcome = match release_rx {
+                                    Some(rx) => rx.await.unwrap_or(Ok(())),
+                                    None => Ok(()),
+                                };
+                                match outcome {
+                                    Ok(()) => {
+                                        steers_c_spawn.lock().unwrap().push(p);
+                                        let _ = req
+                                            .responder
+                                            .ok(serde_json::to_value(SteerTaskResult {
+                                                message_id: 99,
+                                                queue_len: 1,
+                                                effective_mode: mode,
+                                            })
+                                            .unwrap())
+                                            .await;
+                                    }
+                                    Err((code, msg)) => {
+                                        let _ = req.responder.err(code, &msg).await;
+                                    }
+                                }
+                            });
+                            continue;
+                        }
+                        let next_outcome = outcomes_c.lock().unwrap().pop_front().unwrap_or(Ok(()));
+                        match next_outcome {
+                            Ok(()) => {
+                                steers_c.lock().unwrap().push(p);
+                                let _ = req
+                                    .responder
+                                    .ok(serde_json::to_value(SteerTaskResult {
+                                        message_id: 99,
+                                        queue_len: 1,
+                                        effective_mode: mode,
+                                    })
+                                    .unwrap())
+                                    .await;
+                            }
+                            Err((code, msg)) => {
+                                let _ = req.responder.err(code, &msg).await;
+                            }
+                        }
                     } else {
                         let _ = req.responder.ok(json!({})).await;
                     }
@@ -6217,6 +6610,8 @@ mod personal {
                 runs,
                 steers,
                 finish_tx,
+                steer_outcomes,
+                steer_hold,
             }
         }
 
@@ -6626,6 +7021,515 @@ mod personal {
                 hub.active_project_task(personal_key).is_none()
             })
             .await;
+            main.agent().set_busy_for_test(false);
+            hub.shutdown().await;
+        }
+
+        fn make_doc_upd(
+            id: i64,
+            chat_id: i64,
+            thread_id: Option<i64>,
+            user_id: i64,
+            file_id: &str,
+            name: &str,
+            caption: Option<&str>,
+        ) -> Update {
+            let chat_type = if chat_id > 0 { "private" } else { "supergroup" };
+            let mut msg = json!({
+                "message_id": id,
+                "chat": { "id": chat_id, "type": chat_type },
+                "from": { "id": user_id, "is_bot": false, "first_name": "U" },
+            });
+            if let Some(tid) = thread_id {
+                msg["message_thread_id"] = json!(tid);
+            }
+            let extra = doc(file_id, name, None, caption);
+            msg.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(json!({ "update_id": id, "message": msg })).unwrap()
+        }
+
+        #[tokio::test]
+        async fn project_empty_steer_handles_empty_queue_and_attachment_only_queue() {
+            let (_dir, calls, state, main, hub, worker) = setup().await;
+            hub.albums
+                .set_timing_for_test(Duration::from_secs(600), Duration::from_secs(600));
+            hub.targets
+                .set(
+                    ADMIN,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+
+            // 1. Idle project with empty queue -> Turkish empty reply, no runs or steers.
+            hub.process_inbound_update(make_upd(100, ADMIN, None, ADMIN, "/steer"))
+                .await;
+            assert_eq!(album_sent(&calls, "Kuyrukta bekleyen mesaj yok."), 1);
+            assert!(worker.runs.lock().unwrap().is_empty());
+            assert!(worker.steers.lock().unwrap().is_empty());
+
+            // 2. Running task with empty queue -> Turkish empty reply.
+            hub.process_inbound_update(make_upd(101, ADMIN, None, ADMIN, "turn one"))
+                .await;
+            wait_for("running turn", || {
+                hub.active_project_task((ADMIN, None)).is_some()
+            })
+            .await;
+            hub.process_inbound_update(make_upd(102, ADMIN, None, ADMIN, "/steer"))
+                .await;
+            assert_eq!(album_sent(&calls, "Kuyrukta bekleyen mesaj yok."), 2);
+            assert!(worker.steers.lock().unwrap().is_empty());
+            assert!(
+                state
+                    .audit
+                    .recent(&AuditQuery {
+                        action_prefix: Some("tg.project.steer".into()),
+                        limit: 10,
+                        ..Default::default()
+                    })
+                    .is_empty()
+            );
+
+            // 3. Queue with only a media message stays queued and reports 0 pushed, 1 stayed.
+            hub.process_inbound_update(make_doc_upd(
+                103,
+                ADMIN,
+                None,
+                ADMIN,
+                "dl-only",
+                "only.txt",
+                Some("only media"),
+            ))
+            .await;
+            assert_eq!(crate::telegram::album::flush_all_for_test(&hub), 1);
+            wait_for("media queued notice", || {
+                album_sent(&calls, "sıraya alındı") == 1
+            })
+            .await;
+
+            hub.process_inbound_update(make_upd(104, ADMIN, None, ADMIN, "/steer"))
+                .await;
+            assert_eq!(album_sent(&calls, "0 mesaj"), 1);
+            assert_eq!(album_sent(&calls, "ekli 1 mesaj"), 1);
+            assert!(worker.steers.lock().unwrap().is_empty());
+
+            let _ = worker.finish_tx.send(());
+            wait_for("media follow-up turn", || {
+                worker.runs.lock().unwrap().len() == 2
+            })
+            .await;
+            assert!(worker.runs.lock().unwrap()[1].prompt.contains("only media"));
+            let _ = worker.finish_tx.send(());
+            wait_for("cleanup", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+
+            main.agent().set_busy_for_test(false);
+            hub.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn project_empty_steer_promotes_text_in_order_keeps_media_and_avoids_empty_turn() {
+            let (_dir, calls, state, main, hub, worker) = setup().await;
+            hub.albums
+                .set_timing_for_test(Duration::from_secs(600), Duration::from_secs(600));
+            hub.targets
+                .set(
+                    ADMIN,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+
+            // Part A: text-only queue becomes empty -> waiting task ends cleanly with no empty turn.
+            hub.process_inbound_update(make_upd(201, ADMIN, None, ADMIN, "turn A"))
+                .await;
+            wait_for("turn A active", || {
+                hub.active_project_task((ADMIN, None)).is_some()
+            })
+            .await;
+            hub.process_inbound_update(make_upd(202, ADMIN, None, ADMIN, "first queued text"))
+                .await;
+            wait_for("q1 notice", || album_sent(&calls, "sıraya alındı") == 1).await;
+            hub.process_inbound_update(make_upd(203, ADMIN, None, ADMIN, "second queued text"))
+                .await;
+            wait_for("q2 notice", || album_sent(&calls, "sıraya alındı") == 2).await;
+
+            hub.process_inbound_update(make_upd(204, ADMIN, None, ADMIN, "/steer"))
+                .await;
+            let steers: Vec<String> = worker
+                .steers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.text.clone())
+                .collect();
+            assert_eq!(steers, vec!["first queued text", "second queued text"]);
+            assert_eq!(album_sent(&calls, "2 mesaj"), 1);
+
+            let audits = state.audit.recent(&AuditQuery {
+                action_prefix: Some("tg.project.steer".into()),
+                limit: 10,
+                ..Default::default()
+            });
+            assert_eq!(audits.len(), 2);
+
+            let _ = worker.finish_tx.send(());
+            wait_for("turn A ended", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(
+                worker.runs.lock().unwrap().len(),
+                1,
+                "waiting task must end cleanly without starting an empty turn"
+            );
+
+            // Part B: mixed text + media -> text steered in order, media runs once on follow-up turn.
+            worker.steers.lock().unwrap().clear();
+            hub.process_inbound_update(make_upd(205, ADMIN, None, ADMIN, "turn B"))
+                .await;
+            wait_for("turn B active", || {
+                hub.active_project_task((ADMIN, None)).is_some()
+            })
+            .await;
+
+            hub.process_inbound_update(make_upd(206, ADMIN, None, ADMIN, "alpha steer"))
+                .await;
+            wait_for("alpha queued", || album_sent(&calls, "sıraya alındı") == 3).await;
+            hub.process_inbound_update(make_doc_upd(
+                207,
+                ADMIN,
+                None,
+                ADMIN,
+                "dl-mix",
+                "mix.txt",
+                Some("doc stays queued"),
+            ))
+            .await;
+            assert_eq!(crate::telegram::album::flush_all_for_test(&hub), 1);
+            wait_for("doc queued", || album_sent(&calls, "sıraya alındı") == 4).await;
+            hub.process_inbound_update(make_upd(208, ADMIN, None, ADMIN, "beta steer"))
+                .await;
+            wait_for("beta queued", || album_sent(&calls, "sıraya alındı") == 5).await;
+
+            hub.process_inbound_update(make_upd(209, ADMIN, None, ADMIN, "/steer"))
+                .await;
+            let steers: Vec<String> = worker
+                .steers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| s.text.clone())
+                .collect();
+            assert_eq!(steers, vec!["alpha steer", "beta steer"]);
+            assert_eq!(album_sent(&calls, "2 mesaj"), 2);
+            assert_eq!(album_sent(&calls, "ekli 1 mesaj"), 1);
+
+            let _ = worker.finish_tx.send(());
+            wait_for("media follow-up turn", || {
+                worker.runs.lock().unwrap().len() == 3
+            })
+            .await;
+            let followup = &worker.runs.lock().unwrap()[2].prompt;
+            assert!(followup.contains("doc stays queued"), "{followup}");
+            assert!(!followup.contains("alpha steer"), "{followup}");
+            assert!(!followup.contains("beta steer"), "{followup}");
+
+            let _ = worker.finish_tx.send(());
+            wait_for("cleanup", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+            main.agent().set_busy_for_test(false);
+            hub.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn project_empty_steer_failure_and_turn_end_race_preserves_order_without_double_delivery()
+         {
+            let (_dir, calls, _state, main, hub, worker) = setup().await;
+            hub.albums
+                .set_timing_for_test(Duration::from_secs(600), Duration::from_secs(600));
+            hub.targets
+                .set(
+                    ADMIN,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+
+            hub.process_inbound_update(make_upd(301, ADMIN, None, ADMIN, "long turn"))
+                .await;
+            wait_for("long turn active", || {
+                hub.active_project_task((ADMIN, None)).is_some()
+            })
+            .await;
+
+            hub.process_inbound_update(make_upd(302, ADMIN, None, ADMIN, "m1 delivered"))
+                .await;
+            wait_for("m1 queued", || album_sent(&calls, "sıraya alındı") == 1).await;
+            hub.process_inbound_update(make_doc_upd(
+                303,
+                ADMIN,
+                None,
+                ADMIN,
+                "dl-race",
+                "race.txt",
+                Some("m2 media"),
+            ))
+            .await;
+            assert_eq!(crate::telegram::album::flush_all_for_test(&hub), 1);
+            wait_for("m2 queued", || album_sent(&calls, "sıraya alındı") == 2).await;
+            hub.process_inbound_update(make_upd(304, ADMIN, None, ADMIN, "m3 hold-me"))
+                .await;
+            wait_for("m3 queued", || album_sent(&calls, "sıraya alındı") == 3).await;
+            hub.process_inbound_update(make_upd(305, ADMIN, None, ADMIN, "m4 trailing"))
+                .await;
+            wait_for("m4 queued", || album_sent(&calls, "sıraya alındı") == 4).await;
+
+            // 1. Immediate RPC failure on first steer returns all text items in original order.
+            worker
+                .steer_outcomes
+                .lock()
+                .unwrap()
+                .push_back(Err((-32000, "transient steer error".to_string())));
+            hub.process_inbound_update(make_upd(306, ADMIN, None, ADMIN, "/steer"))
+                .await;
+            assert!(worker.steers.lock().unwrap().is_empty());
+            assert_eq!(album_sent(&calls, "0 mesaj iletildi"), 1);
+
+            // 2. Partial delivery + turn-end race: m1 succeeds, m3 is held while T1 finishes,
+            //    waiter hits take_queued, then m3 fails and [m3, m4] return around m2 in order.
+            let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *worker.steer_hold.lock().unwrap() = Some(SteerHold {
+                match_substr: "m3 hold-me".to_string(),
+                arrived_tx: Some(arrived_tx),
+                release_rx: Some(release_rx),
+            });
+
+            let hub_c = Arc::clone(&hub);
+            let steer_task = tokio::spawn(async move {
+                hub_c
+                    .process_inbound_update(make_upd(307, ADMIN, None, ADMIN, "/steer"))
+                    .await;
+            });
+
+            arrived_rx.await.unwrap();
+            assert_eq!(
+                worker
+                    .steers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["m1 delivered"]
+            );
+
+            // End T1 at the exact moment m3 steer is in flight so waiter acquires gate & calls take_queued.
+            let _ = worker.finish_tx.send(());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(
+                worker.runs.lock().unwrap().len(),
+                1,
+                "waiter must wait for in-flight steer before consuming queue"
+            );
+
+            // Fail m3 steer -> m3 and m4 return to the queue around m2 in exact original order.
+            let _ = release_tx.send(Err((-32000, "task already finished".to_string())));
+            steer_task.await.unwrap();
+
+            wait_for("follow-up turn runs returned items", || {
+                worker.runs.lock().unwrap().len() == 2
+            })
+            .await;
+            let followup = worker.runs.lock().unwrap()[1].prompt.clone();
+            assert!(
+                !followup.contains("m1 delivered"),
+                "delivered steer must not be delivered twice: {followup}"
+            );
+            let p2 = followup.find("m2 media").expect("m2 media missing");
+            let p3 = followup.find("m3 hold-me").expect("m3 hold-me missing");
+            let p4 = followup.find("m4 trailing").expect("m4 trailing missing");
+            assert!(p2 < p3 && p3 < p4, "order broken: {followup}");
+            assert_eq!(album_sent(&calls, "2 mesaj iletilemedi"), 1);
+
+            let _ = worker.finish_tx.send(());
+            wait_for("cleanup", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+            main.agent().set_busy_for_test(false);
+            hub.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn personal_empty_steer_scopes_to_own_project_and_cross_chat_cannot_steal_queue() {
+            let (_dir, calls, state, main, hub, worker) = setup().await;
+            hub.albums
+                .set_timing_for_test(Duration::from_secs(600), Duration::from_secs(600));
+
+            // 1. Personal user queues text1, doc, text2 on own confined project `u7001`.
+            hub.process_inbound_update(make_upd(
+                401,
+                PERSONAL_USER,
+                None,
+                PERSONAL_USER,
+                "personal running",
+            ))
+            .await;
+            let personal_key = (PERSONAL_USER, Some(-PERSONAL_USER));
+            wait_for("personal task active", || {
+                hub.active_project_task(personal_key).is_some()
+            })
+            .await;
+
+            hub.process_inbound_update(make_upd(402, PERSONAL_USER, None, PERSONAL_USER, "p1"))
+                .await;
+            wait_for("p1 queued", || album_sent(&calls, "sıraya alındı") == 1).await;
+            hub.process_inbound_update(make_doc_upd(
+                403,
+                PERSONAL_USER,
+                None,
+                PERSONAL_USER,
+                "dl-pers",
+                "p2.txt",
+                Some("p2 media"),
+            ))
+            .await;
+            assert_eq!(crate::telegram::album::flush_all_for_test(&hub), 1);
+            wait_for("p2 queued", || album_sent(&calls, "sıraya alındı") == 2).await;
+            hub.process_inbound_update(make_upd(404, PERSONAL_USER, None, PERSONAL_USER, "p3"))
+                .await;
+            wait_for("p3 queued", || album_sent(&calls, "sıraya alındı") == 3).await;
+
+            hub.process_inbound_update(make_upd(405, PERSONAL_USER, None, PERSONAL_USER, "/steer"))
+                .await;
+            assert_eq!(
+                worker
+                    .steers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["p1", "p3"]
+            );
+            assert!(main.queue_list().is_empty());
+
+            let _ = worker.finish_tx.send(());
+            wait_for("personal media turn", || {
+                worker.runs.lock().unwrap().len() == 2
+            })
+            .await;
+            assert!(worker.runs.lock().unwrap()[1].prompt.contains("p2 media"));
+            let _ = worker.finish_tx.send(());
+            wait_for("personal cleanup", || {
+                hub.active_project_task(personal_key).is_none()
+            })
+            .await;
+
+            // 2. Cross-chat Admin / non-Admin cannot steal caller's queue on proj-shared.
+            worker.steers.lock().unwrap().clear();
+            hub.targets
+                .set(
+                    ADMIN,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+            hub.process_inbound_update(make_upd(410, ADMIN, None, ADMIN, "shared running"))
+                .await;
+            wait_for("shared active", || {
+                hub.active_project_task((ADMIN, None)).is_some()
+            })
+            .await;
+            hub.process_inbound_update(make_upd(411, ADMIN, None, ADMIN, "dm-only queued"))
+                .await;
+            wait_for("dm queued", || album_sent(&calls, "sıraya alındı") == 4).await;
+
+            hub.targets
+                .set(
+                    ADMIN_GROUP,
+                    Some(42),
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+            let adm_group_principal = TgPrincipal {
+                user_id: ADMIN,
+                user_name: "alice".into(),
+                chat_id: ADMIN_GROUP,
+                thread_id: Some(42),
+                level: AdminLevel::Admin,
+                toolset: harness_core::tools::Toolset::All,
+                static_admin: true,
+            };
+            handle_authorized_update(
+                &hub,
+                make_upd(412, ADMIN_GROUP, Some(42), ADMIN, "/steer"),
+                adm_group_principal,
+            )
+            .await;
+            assert!(worker.steers.lock().unwrap().is_empty());
+            assert_eq!(album_sent(&calls, "Kuyrukta bekleyen mesaj yok."), 1);
+
+            hub.targets
+                .set(
+                    OP_GROUP,
+                    None,
+                    ChatTarget::Project {
+                        project_id: "proj-shared".into(),
+                    },
+                    ADMIN,
+                )
+                .unwrap();
+            hub.process_inbound_update(make_upd(413, OP_GROUP, None, ADMIN, "/steer"))
+                .await;
+            assert!(worker.steers.lock().unwrap().is_empty());
+            let denied = state.audit.recent(&AuditQuery {
+                action_prefix: Some("tg.denied".into()),
+                limit: 10,
+                ..Default::default()
+            });
+            assert!(denied.iter().any(|a| a.detail["chat_id"] == OP_GROUP));
+
+            let _ = worker.finish_tx.send(());
+            wait_for("dm queued still runs", || {
+                worker.runs.lock().unwrap().len() == 4
+            })
+            .await;
+            assert!(
+                worker.runs.lock().unwrap()[3]
+                    .prompt
+                    .contains("dm-only queued")
+            );
+            let _ = worker.finish_tx.send(());
+            wait_for("shared cleanup", || {
+                hub.active_project_task((ADMIN, None)).is_none()
+            })
+            .await;
+
             main.agent().set_busy_for_test(false);
             hub.shutdown().await;
         }

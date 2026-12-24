@@ -27,6 +27,7 @@ fn revoking_a_token_cancels_its_running_tasks_g12() {
                 done: Some(done_tx),
                 dropped: Arc::new(AtomicU64::new(0)),
                 project_id: None,
+                agents: None,
             },
         );
         kill_rx
@@ -658,6 +659,7 @@ fn ticket_validation_limits_and_permit_release() {
             done: Some(done_tx),
             dropped: Arc::new(AtomicU64::new(0)),
             project_id: None,
+            agents: None,
         },
     );
 
@@ -734,6 +736,7 @@ async fn claim_fleet_ticket_wait_recovers_when_previous_slot_releases() {
             done: Some(done_tx),
             dropped: Arc::new(AtomicU64::new(0)),
             project_id: None,
+            agents: None,
         },
     );
 
@@ -833,6 +836,7 @@ fn cancel_task_ownership_and_expected_worker_matrix() {
                 done: Some(done_tx),
                 dropped: Arc::new(AtomicU64::new(0)),
                 project_id: None,
+                agents: None,
             },
         );
         kill_rx
@@ -2623,6 +2627,7 @@ async fn remote_approval_clamps_timeout_to_min_and_times_out() {
             done: Some(done_tx),
             dropped: Arc::new(AtomicU64::new(0)),
             project_id: None,
+            agents: None,
         },
     );
 
@@ -7140,4 +7145,154 @@ async fn worker_bug_report_rpc_authenticates_and_sanitizes_reporter() {
 
     responder.abort();
     handler.abort();
+}
+
+#[tokio::test]
+async fn worker_agents_notification_accepts_own_task_and_rejects_other_workers_task() {
+    use harness_core::fleet::proto::{AgentNode, AgentsSnapshot, METHOD_AGENTS};
+
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let mut h1 = test_worker_hello("w-ag-1", "n1", None);
+    h1.caps.prompt = true;
+    let (srv1, cli1) = duplex(8192);
+    let (r1, w1) = tokio::io::split(srv1);
+    let t1 = tokio::spawn(handle_worker(
+        r1,
+        w1,
+        "127.0.0.1:50901".parse().unwrap(),
+        Arc::clone(&state),
+        h1,
+    ));
+
+    let mut h2 = test_worker_hello("w-ag-2", "n2", None);
+    h2.caps.prompt = true;
+    let (srv2, cli2) = duplex(8192);
+    let (r2, w2) = tokio::io::split(srv2);
+    let t2 = tokio::spawn(handle_worker(
+        r2,
+        w2,
+        "127.0.0.1:50902".parse().unwrap(),
+        Arc::clone(&state),
+        h2,
+    ));
+
+    let (cr1, cw1) = tokio::io::split(cli1);
+    let mut br1 = BufReader::new(cr1);
+    let mut welcome1 = String::new();
+    br1.read_line(&mut welcome1).await.unwrap();
+    let (rpc1, _req1, _notifs1) = RpcClient::spawn(br1, cw1);
+
+    let (cr2, cw2) = tokio::io::split(cli2);
+    let mut br2 = BufReader::new(cr2);
+    let mut welcome2 = String::new();
+    br2.read_line(&mut welcome2).await.unwrap();
+    let (rpc2, _req2, _notifs2) = RpcClient::spawn(br2, cw2);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.worker("w-ag-1").is_none() || state.worker("w-ag-2").is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let w1_conn = state.worker("w-ag-1").unwrap().conn_id;
+    let (ev_tx, _ev_rx) = mpsc::channel(4);
+    let (done_tx, _done_rx) = oneshot::channel();
+    state.tasks.lock().unwrap().insert(
+        "t-ag-1".to_string(),
+        TaskEntry {
+            worker_id: "w-ag-1".to_string(),
+            worker_conn_id: w1_conn,
+            token_id: "tk_1".to_string(),
+            token_name: "w-ag-1".to_string(),
+            ticket: "tk".to_string(),
+            owner: TaskOwner::Admin(1),
+            first_slot: None,
+            acp_count: Arc::new(AtomicUsize::new(0)),
+            slot_freed: Arc::new(Notify::new()),
+            acp_kills: Vec::new(),
+            events: ev_tx,
+            done: Some(done_tx),
+            dropped: Arc::new(AtomicU64::new(0)),
+            project_id: Some("proj-ag".to_string()),
+            agents: None,
+        },
+    );
+
+    // Worker 2 attempts to spoof a snapshot for worker 1's task: must be rejected.
+    rpc2.notify(
+        METHOD_AGENTS,
+        json!(AgentsSnapshot {
+            task_id: "t-ag-1".to_string(),
+            nodes: vec![AgentNode {
+                id: "manager".to_string(),
+                parent_id: None,
+                role: "spoofed".to_string(),
+                backend: "claude".to_string(),
+                model: None,
+                account: None,
+                current_tool: None,
+                step: Some("thinking".to_string()),
+                finished: false,
+                elapsed_ms: 100,
+                idle_ms: 10,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        state.live_agents_tree().tasks[0].tracking,
+        AgentTrackingState::Unavailable
+    );
+
+    // Worker 1 sends a legitimate snapshot for its own task: accepted.
+    rpc1.notify(
+        METHOD_AGENTS,
+        json!(AgentsSnapshot {
+            task_id: "t-ag-1".to_string(),
+            nodes: vec![AgentNode {
+                id: "manager".to_string(),
+                parent_id: None,
+                role: "manager".to_string(),
+                backend: "claude".to_string(),
+                model: Some("sonnet-4".to_string()),
+                account: Some("acct-a".to_string()),
+                current_tool: Some("read".to_string()),
+                step: Some("tool".to_string()),
+                finished: false,
+                elapsed_ms: 2500,
+                idle_ms: 500,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let tree = state.live_agents_tree();
+            if tree
+                .tasks
+                .first()
+                .is_some_and(|t| t.tracking == AgentTrackingState::Live)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let tree = state.live_agents_tree();
+    assert_eq!(tree.tasks.len(), 1);
+    assert_eq!(tree.tasks[0].nodes.len(), 1);
+    assert_eq!(tree.tasks[0].nodes[0].role, "manager");
+    assert_eq!(tree.tasks[0].nodes[0].current_tool.as_deref(), Some("read"));
+
+    t1.abort();
+    t2.abort();
 }

@@ -556,7 +556,7 @@ fn stats_document() -> Value {
     doc
 }
 
-async fn dispatch_request(
+pub(super) async fn dispatch_request(
     app: &Arc<AdminAppState>,
     req: &HttpRequest,
     peer: SocketAddr,

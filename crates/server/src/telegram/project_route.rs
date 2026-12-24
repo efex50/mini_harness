@@ -14,7 +14,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ use harness_core::net_policy::{NetPolicy, PodmanLimits, PodmanPolicy};
 use harness_core::permission::PermissionMode;
 use harness_core::sync::lock_or_recover;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use crate::fleet::server::{AdminCore, PromptRequest, TaskOwner, TaskProject};
 use crate::fleet::store_util::now_unix;
@@ -39,7 +40,7 @@ use crate::telegram::acl::ChatCap;
 use crate::telegram::album;
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::config::ChatRole;
-use crate::telegram::dispatch::{deliver_turn_output, post_placeholder};
+use crate::telegram::dispatch::{assemble_prompt, deliver_turn_output, post_placeholder};
 use crate::telegram::interact::InteractionKind;
 use crate::telegram::media;
 use crate::telegram::render::{AgentTextJoiner, render_progress_html, render_text};
@@ -218,12 +219,20 @@ async fn report_unavailable(
 /// `(hub, project, chat, thread)`.
 type QueueKey = (usize, String, i64, Option<i64>);
 
-struct Queued {
-    generation: u64,
-    messages: usize,
+struct QueuedItem {
+    seq: u64,
     principal: TgPrincipal,
     msgs: Vec<Message>,
-    prompts: Vec<String>,
+    prompt: String,
+}
+
+struct Queued {
+    generation: u64,
+    next_seq: u64,
+    owner_personal_user: Option<i64>,
+    steering_in_flight: usize,
+    in_flight_items: usize,
+    items: VecDeque<QueuedItem>,
 }
 
 enum Enqueued {
@@ -240,6 +249,7 @@ struct Queue {
 }
 
 static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Mutex::default);
+static QUEUE_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 fn hub_key(hub: &Arc<TelegramHub>) -> usize {
     Arc::as_ptr(hub) as usize
@@ -253,28 +263,38 @@ fn enqueue(
 ) -> Enqueued {
     let mut queue = lock_or_recover(&QUEUE, "tg project queue");
     if let Some(entry) = queue.entries.get_mut(key) {
-        if entry.messages >= MAX_QUEUED {
+        if entry.items.len() + entry.in_flight_items >= MAX_QUEUED {
             return Enqueued::Full;
         }
-        entry.messages += 1;
-        // The merged turn runs with the lowest level among its senders.
-        if principal.level < entry.principal.level {
-            entry.principal = principal.clone();
-        }
-        entry.msgs.append(msgs);
-        entry.prompts.push(std::mem::take(prompt));
+        let seq = entry.next_seq;
+        entry.next_seq = seq.saturating_add(1);
+        entry.items.push_back(QueuedItem {
+            seq,
+            principal: principal.clone(),
+            msgs: std::mem::take(msgs),
+            prompt: std::mem::take(prompt),
+        });
         return Enqueued::Joined;
     }
     queue.next_generation += 1;
     let generation = queue.next_generation;
+    let mut items = VecDeque::new();
+    items.push_back(QueuedItem {
+        seq: 1,
+        principal: principal.clone(),
+        msgs: std::mem::take(msgs),
+        prompt: std::mem::take(prompt),
+    });
     queue.entries.insert(
         key.clone(),
         Queued {
             generation,
-            messages: 1,
-            principal: principal.clone(),
-            msgs: std::mem::take(msgs),
-            prompts: vec![std::mem::take(prompt)],
+            next_seq: 2,
+            owner_personal_user: user_workspace::is_personal(principal)
+                .then_some(principal.user_id),
+            steering_in_flight: 0,
+            in_flight_items: 0,
+            items,
         },
     );
     Enqueued::First(generation)
@@ -287,12 +307,267 @@ fn is_queued(key: &QueueKey, generation: Option<u64>) -> bool {
         .is_some_and(|e| generation.is_none_or(|g| e.generation == g))
 }
 
-fn take_queued(key: &QueueKey, generation: u64) -> Option<Queued> {
+enum TakeQueued {
+    Ready(Queued),
+    InFlight,
+    EmptyOrGone,
+}
+
+fn try_take_queued(key: &QueueKey, generation: u64) -> TakeQueued {
     let mut queue = lock_or_recover(&QUEUE, "tg project queue");
-    if queue.entries.get(key)?.generation != generation {
-        return None;
+    let Some(entry) = queue.entries.get(key) else {
+        return TakeQueued::EmptyOrGone;
+    };
+    if entry.generation != generation {
+        return TakeQueued::EmptyOrGone;
     }
-    queue.entries.remove(key)
+    if entry.steering_in_flight > 0 {
+        return TakeQueued::InFlight;
+    }
+    let Some(entry) = queue.entries.remove(key) else {
+        return TakeQueued::EmptyOrGone;
+    };
+    if entry.items.is_empty() {
+        TakeQueued::EmptyOrGone
+    } else {
+        TakeQueued::Ready(entry)
+    }
+}
+
+async fn wait_until_dequeued(key: &QueueKey, generation: u64) {
+    loop {
+        let notified = QUEUE_NOTIFY.notified();
+        if !is_queued(key, Some(generation)) {
+            return;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep(QUEUE_POLL) => {}
+        }
+    }
+}
+
+fn item_owned_by_caller(item: &QueuedItem, principal: &TgPrincipal) -> bool {
+    if user_workspace::is_personal(principal) {
+        item.principal.user_id == principal.user_id
+    } else {
+        !user_workspace::is_personal(&item.principal)
+    }
+}
+
+fn entry_owned_by_caller(entry: &Queued, principal: &TgPrincipal) -> bool {
+    if user_workspace::is_personal(principal) {
+        entry.owner_personal_user == Some(principal.user_id)
+    } else {
+        entry.owner_personal_user.is_none()
+    }
+}
+
+fn queued_item_steer_text(item: &QueuedItem) -> String {
+    let mut quoted = String::new();
+    for msg in &item.msgs {
+        let quote = assemble_prompt("", msg, "");
+        if !quoted.contains(&quote) {
+            quoted.push_str(&quote);
+        }
+    }
+    format!("{}{quoted}", item.prompt)
+}
+
+pub(crate) struct SteerCandidate {
+    seq: u64,
+    principal: TgPrincipal,
+    msgs: Vec<Message>,
+    prompt: String,
+    text: String,
+}
+
+/// Holds taken text-only queued items while steering is in flight; on partial failure or drop,
+/// returns any undelivered items back into the queue in original order.
+pub(crate) struct SteerPromotionGuard {
+    key: QueueKey,
+    generation: u64,
+    taken_count: usize,
+    active: bool,
+    remaining: VecDeque<SteerCandidate>,
+}
+
+impl SteerPromotionGuard {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.remaining.is_empty()
+    }
+
+    pub(crate) fn next_candidate(&self) -> Option<(&TgPrincipal, &str)> {
+        self.remaining
+            .front()
+            .map(|c| (&c.principal, c.text.as_str()))
+    }
+
+    pub(crate) fn mark_delivered(&mut self) {
+        self.remaining.pop_front();
+    }
+
+    pub(crate) fn finish(mut self) -> usize {
+        let returned = self.remaining.len();
+        self.commit();
+        returned
+    }
+
+    fn commit(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut queue = lock_or_recover(&QUEUE, "tg project queue");
+        if let Some(entry) = queue.entries.get_mut(&self.key)
+            && entry.generation == self.generation
+        {
+            entry.steering_in_flight = entry.steering_in_flight.saturating_sub(1);
+            entry.in_flight_items = entry.in_flight_items.saturating_sub(self.taken_count);
+            if !self.remaining.is_empty() {
+                for c in self.remaining.drain(..) {
+                    entry.items.push_back(QueuedItem {
+                        seq: c.seq,
+                        principal: c.principal,
+                        msgs: c.msgs,
+                        prompt: c.prompt,
+                    });
+                }
+                entry.items.make_contiguous().sort_by_key(|item| item.seq);
+            }
+            if entry.items.is_empty() && entry.steering_in_flight == 0 {
+                queue.entries.remove(&self.key);
+            }
+        }
+        QUEUE_NOTIFY.notify_waiters();
+    }
+}
+
+impl Drop for SteerPromotionGuard {
+    fn drop(&mut self) {
+        self.commit();
+    }
+}
+
+/// Counts `(text_only, media)` queued messages in the caller's own queue without mutating it.
+pub(crate) fn queued_steer_counts(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    project_id: &str,
+) -> (usize, usize) {
+    let key: QueueKey = (
+        hub_key(hub),
+        project_id.to_string(),
+        principal.chat_id,
+        principal.thread_id,
+    );
+    let queue = lock_or_recover(&QUEUE, "tg project queue");
+    let Some(entry) = queue.entries.get(&key) else {
+        return (0, 0);
+    };
+    if !entry_owned_by_caller(entry, principal) {
+        return (0, 0);
+    }
+    let mut text_count = 0usize;
+    let mut media_count = 0usize;
+    for item in &entry.items {
+        if !item_owned_by_caller(item, principal) {
+            continue;
+        }
+        if item.msgs.iter().any(media::has_media) {
+            media_count += 1;
+        } else if !queued_item_steer_text(item).trim().is_empty() {
+            text_count += 1;
+        }
+    }
+    (text_count, media_count)
+}
+
+/// Takes text-only queued messages from the caller's own queue in FIFO order for mid-turn steer
+/// delivery, leaving media messages queued and keeping the waiter synchronized until finished.
+pub(crate) fn take_queued_for_steer(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    project_id: &str,
+) -> (SteerPromotionGuard, usize) {
+    let key: QueueKey = (
+        hub_key(hub),
+        project_id.to_string(),
+        principal.chat_id,
+        principal.thread_id,
+    );
+    let mut queue = lock_or_recover(&QUEUE, "tg project queue");
+    let Some(entry) = queue.entries.get_mut(&key) else {
+        return (
+            SteerPromotionGuard {
+                key,
+                generation: 0,
+                taken_count: 0,
+                active: false,
+                remaining: VecDeque::new(),
+            },
+            0,
+        );
+    };
+    if !entry_owned_by_caller(entry, principal) {
+        return (
+            SteerPromotionGuard {
+                key,
+                generation: entry.generation,
+                taken_count: 0,
+                active: false,
+                remaining: VecDeque::new(),
+            },
+            0,
+        );
+    }
+
+    let mut taken = VecDeque::new();
+    let mut kept = VecDeque::with_capacity(entry.items.len());
+    let mut skipped_attachments = 0usize;
+    while let Some(item) = entry.items.pop_front() {
+        if !item_owned_by_caller(&item, principal) {
+            kept.push_back(item);
+            continue;
+        }
+        if item.msgs.iter().any(media::has_media) {
+            skipped_attachments += 1;
+            kept.push_back(item);
+            continue;
+        }
+        let text = queued_item_steer_text(&item);
+        if text.trim().is_empty() {
+            kept.push_back(item);
+            continue;
+        }
+        taken.push_back(SteerCandidate {
+            seq: item.seq,
+            principal: item.principal,
+            msgs: item.msgs,
+            prompt: item.prompt,
+            text,
+        });
+    }
+    entry.items = kept;
+    let taken_count = taken.len();
+    let generation = entry.generation;
+    if taken_count > 0 {
+        entry.steering_in_flight += 1;
+        entry.in_flight_items += taken_count;
+    } else if entry.items.is_empty() && entry.steering_in_flight == 0 {
+        queue.entries.remove(&key);
+        QUEUE_NOTIFY.notify_waiters();
+    }
+    (
+        SteerPromotionGuard {
+            key,
+            generation,
+            taken_count,
+            active: taken_count > 0,
+            remaining: taken,
+        },
+        skipped_attachments,
+    )
 }
 
 /// `/cancel`: a personal user drops their own queued messages of this chat, an Admin those of
@@ -305,13 +580,17 @@ pub(crate) fn drop_queued(hub: &Arc<TelegramHub>, principal: &TgPrincipal) -> bo
     queue.entries.retain(|key, entry| {
         let same_chat = key.0 == hub && key.2 == principal.chat_id;
         let owned = if personal {
-            entry.principal.user_id == principal.user_id
+            entry.owner_personal_user == Some(principal.user_id)
         } else {
-            key.3 == principal.thread_id && !user_workspace::is_personal(&entry.principal)
+            key.3 == principal.thread_id && entry.owner_personal_user.is_none()
         };
         !(same_chat && owned)
     });
-    queue.entries.len() != before
+    let changed = queue.entries.len() != before;
+    if changed {
+        QUEUE_NOTIFY.notify_waiters();
+    }
+    changed
 }
 
 struct Admitted {
@@ -382,24 +661,63 @@ async fn enter_gate(
         if *shutdown.borrow() || !is_queued(&key, Some(generation)) {
             return None;
         }
-        match gate.acquire(project_id, holder.clone(), GATE_WAIT).await {
-            Ok(guard) => break guard,
-            // Still running, or other chats are ahead: the queue keeps the messages.
-            Err(_) => tokio::time::sleep(QUEUE_POLL).await,
+        let acquire = gate.acquire(project_id, holder.clone(), GATE_WAIT);
+        let dequeued = wait_until_dequeued(&key, generation);
+        tokio::select! {
+            res = acquire => match res {
+                Ok(guard) => break guard,
+                // Still running, or other chats are ahead: the queue keeps the messages.
+                Err(_) => {
+                    let notified = QUEUE_NOTIFY.notified();
+                    if !is_queued(&key, Some(generation)) {
+                        return None;
+                    }
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = tokio::time::sleep(QUEUE_POLL) => {}
+                    }
+                }
+            },
+            _ = dequeued => return None,
         }
     };
-    let queued = take_queued(&key, generation)?;
-    let prompt = queued
-        .prompts
+    let queued = loop {
+        let notified = QUEUE_NOTIFY.notified();
+        match try_take_queued(&key, generation) {
+            TakeQueued::Ready(q) => break q,
+            TakeQueued::EmptyOrGone => return None,
+            TakeQueued::InFlight => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        }
+    };
+    let Some(principal) = queued
+        .items
         .iter()
-        .map(String::as_str)
+        .map(|i| &i.principal)
+        .min_by_key(|p| p.level)
+        .cloned()
+    else {
+        return None;
+    };
+    let prompt = queued
+        .items
+        .iter()
+        .map(|i| i.prompt.as_str())
         .filter(|p| !p.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n");
+    let msgs: Vec<Message> = queued.items.into_iter().flat_map(|i| i.msgs).collect();
     Some(Admitted {
         guard,
-        principal: queued.principal,
-        msgs: queued.msgs,
+        principal,
+        msgs,
         prompt,
     })
 }

@@ -109,7 +109,8 @@ pub fn required_level(method: &str, path: &str) -> AdminLevel {
             "GET" | "HEAD" | "OPTIONS",
             [
                 "overview" | "connections" | "tokens" | "audit" | "events" | "workers" | "tasks"
-                | "runbooks" | "stats" | "settings" | "inventory" | "usage" | "device-owners",
+                | "agents" | "runbooks" | "stats" | "settings" | "inventory" | "usage"
+                | "device-owners",
             ]
             | ["tokens", "presets"]
             | ["tasks", _]
@@ -276,6 +277,7 @@ mod tests {
             ("POST", "/api/jobs"),
             ("POST", "/api/enroll"),
             ("POST", "/api/tasks/t/rerun"),
+            ("GET", "/api/agents"),
             ("GET", "/api/brand-new"),
         ] {
             assert_eq!(scope_rule(m, p), ScopeRule::Deny, "{m} {p}");
@@ -344,6 +346,9 @@ mod tests {
             ("POST", "/api/exec/b-1/other", Admin),
             ("DELETE", "/api/exec/b-1", Admin),
             ("GET", "/api/tasks", Viewer),
+            ("GET", "/api/agents", Viewer),
+            ("GET", "/api/agents/extra", Admin),
+            ("POST", "/api/agents", Admin),
             ("GET", "/api/tasks/t-1", Viewer),
             ("GET", "/api/tasks/t-1/output", Operator),
             ("POST", "/api/tasks/t-1/rerun", Operator),

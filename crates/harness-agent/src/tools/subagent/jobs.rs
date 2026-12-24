@@ -8,7 +8,25 @@ pub(super) static SUBAGENT_SESSIONS: OnceLock<std::sync::Mutex<HashMap<String, S
     OnceLock::new();
 pub(super) static SUBAGENT_JOBS: OnceLock<Mutex<HashMap<String, Arc<BackgroundSubagentJob>>>> =
     OnceLock::new();
+static JOB_TRACKER_NODES: OnceLock<
+    std::sync::Mutex<HashMap<String, crate::tools::agent_tracker::AgentNodeHandle>>,
+> = OnceLock::new();
 pub(super) static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+fn job_tracker_nodes()
+-> &'static std::sync::Mutex<HashMap<String, crate::tools::agent_tracker::AgentNodeHandle>> {
+    JOB_TRACKER_NODES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+struct JobTrackerNodeCleanup {
+    job_id: String,
+}
+
+impl Drop for JobTrackerNodeCleanup {
+    fn drop(&mut self) {
+        lock_or_recover(job_tracker_nodes(), "subagent-job-tracker-nodes").remove(&self.job_id);
+    }
+}
 
 pub(super) fn subagent_sessions() -> &'static std::sync::Mutex<HashMap<String, SessionTurns>> {
     SUBAGENT_SESSIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -170,26 +188,50 @@ pub(super) async fn spawn_background_run(mut prepared: PreparedRun) -> anyhow::R
     let job_for_task = Arc::clone(&job);
     let parent_account = prepared.parent_account.clone();
     let account_policy = prepared.account_policy;
-    let handle = tokio::spawn(crate::accounts::with_parent_account(
-        parent_account,
-        crate::accounts::with_parent_account_policy(account_policy, async move {
-            if let Some(gate) = follower_gate {
-                gate.wait(subagent_pool::STAGGER_TIMEOUT).await;
-            }
-            let result = execute_prepared_run(prepared, Some(Arc::clone(&job_for_task))).await;
-            {
-                let mut status = job_for_task.status.write().await;
-                if matches!(*status, JobStatus::Running) {
-                    *status = match result {
-                        Ok(output) => JobStatus::Completed(output),
-                        Err(err) => JobStatus::Failed(format!("{err:#}")),
-                    };
-                    *lock_or_recover(&job_for_task.finished, "subagent-job-finished") =
-                        Some(Instant::now());
+    let tracker_ctx = prepared.tracker_ctx.clone();
+    let node_guard = if prepared.forward.is_none() {
+        register_node_for_run(&prepared)
+    } else {
+        None
+    };
+    if let Some(ref g) = node_guard {
+        lock_or_recover(job_tracker_nodes(), "subagent-job-tracker-nodes")
+            .insert(job_id.clone(), g.handle());
+    }
+    let handle = tokio::spawn(crate::tools::agent_tracker::with_agent_tracker(
+        tracker_ctx,
+        crate::accounts::with_parent_account(
+            parent_account,
+            crate::accounts::with_parent_account_policy(account_policy, async move {
+                let _node_cleanup = JobTrackerNodeCleanup {
+                    job_id: job_for_task.id.clone(),
+                };
+                if let Some(gate) = follower_gate {
+                    let _wait = node_guard
+                        .as_ref()
+                        .map(crate::tools::agent_tracker::AgentGuard::waiting_guard);
+                    gate.wait(subagent_pool::STAGGER_TIMEOUT).await;
                 }
-            }
-            job_for_task.notify.notify_waiters();
-        }),
+                let result = execute_prepared_run_tracked(
+                    prepared,
+                    Some(Arc::clone(&job_for_task)),
+                    node_guard,
+                )
+                .await;
+                {
+                    let mut status = job_for_task.status.write().await;
+                    if matches!(*status, JobStatus::Running) {
+                        *status = match result {
+                            Ok(output) => JobStatus::Completed(output),
+                            Err(err) => JobStatus::Failed(format!("{err:#}")),
+                        };
+                        *lock_or_recover(&job_for_task.finished, "subagent-job-finished") =
+                            Some(Instant::now());
+                    }
+                }
+                job_for_task.notify.notify_waiters();
+            }),
+        ),
     ));
 
     *lock_or_recover(&job.abort_handle, "subagent-job-abort") = Some(handle.abort_handle());
@@ -390,6 +432,11 @@ pub(super) async fn subagent_cancel(job_id: Option<&str>) -> anyhow::Result<Stri
     };
 
     if was_running {
+        if let Some(node) =
+            lock_or_recover(job_tracker_nodes(), "subagent-job-tracker-nodes").remove(id)
+        {
+            node.finish_failed();
+        }
         if let Some(handle) = lock_or_recover(&job.abort_handle, "subagent-job-abort").take() {
             handle.abort();
         }

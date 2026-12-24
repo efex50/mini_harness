@@ -67,6 +67,7 @@ use harness_core::tools::{GrantOrigin, ScopeAccess, ScopeGrantSpec};
 
 mod admin;
 mod admin_remote;
+mod agents;
 mod approvals;
 mod connection;
 mod ctl;
@@ -83,6 +84,10 @@ mod worker_target;
 use admin::*;
 #[allow(unused_imports)]
 use admin_remote::*;
+pub use agents::{
+    AgentTrackingState, HandoffAgentsNode, LiveAgentNode, LiveAgentsTree, MainAgentNode,
+    STALL_IDLE_THRESHOLD_MS, STALL_TOOL_IDLE_THRESHOLD_MS, TaskAgentsNode,
+};
 #[allow(unused_imports)]
 use approvals::*;
 #[allow(unused_imports)]
@@ -457,6 +462,7 @@ struct TaskEntry {
     done: Option<oneshot::Sender<Value>>,
     dropped: Arc<AtomicU64>,
     project_id: Option<String>,
+    agents: Option<agents::StoredAgentsSnapshot>,
 }
 
 struct ActiveTaskGuard {

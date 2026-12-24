@@ -968,8 +968,9 @@ Result returned by `crate::telegram::TelegramHub::ask`.
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HumanAnswer {
-    pub choice: String,
-    pub choice_index: usize,
+    pub choice: Option<String>,
+    pub choice_index: Option<usize>,
+    pub text: Option<String>,
     pub user_id: i64,
     pub user_name: String,
     pub at_ms: u64,
@@ -1013,7 +1014,7 @@ pub enum InteractionKind {
     MainCancel,
     Confirm { action: PendingAction, summary: String, },
     Cancel { chat_id: i64, thread_id: Option<i64>, },
-    Ask { question: String, options: Vec<String>, reply: oneshot::Sender<HumanAnswer>, },
+    Ask { question: String, options: Vec<String>, allow_text: bool, reply: oneshot::Sender<HumanAnswer>, },
 }
 ```
 

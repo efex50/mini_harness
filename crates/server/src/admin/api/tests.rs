@@ -110,3 +110,134 @@ fn agent_config_payload_reports_per_model_reasoning_levels() {
         .unwrap();
     assert_eq!(gpt_oss["reasoning_levels"], json!([]));
 }
+
+#[tokio::test]
+async fn get_api_agents_permissions_and_payload() {
+    use crate::admin::groups::GroupBinding;
+    use crate::fleet::proto::FleetServerConfig;
+    use crate::fleet::server::FleetState;
+
+    let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+    let core = state.admin_core();
+    let viewer = core
+        .tokens
+        .create_with(
+            "viewer-tok",
+            Role::Admin,
+            CreateTokenOpts {
+                admin_level: Some(AdminLevel::Viewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let operator = core
+        .tokens
+        .create_with(
+            "op-tok",
+            Role::Admin,
+            CreateTokenOpts {
+                admin_level: Some(AdminLevel::Operator),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let admin = core
+        .tokens
+        .create_with(
+            "adm-tok",
+            Role::Admin,
+            CreateTokenOpts {
+                admin_level: Some(AdminLevel::Admin),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let scoped = core
+        .tokens
+        .create_with(
+            "scoped-viewer",
+            Role::Admin,
+            CreateTokenOpts {
+                admin_level: Some(AdminLevel::Viewer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    core.fleet
+        .rmm
+        .groups
+        .add(GroupBinding {
+            id: String::new(),
+            subject: "token:scoped-viewer".into(),
+            role: AdminLevel::Viewer,
+            scope_tags: vec!["env:prod".into()],
+        })
+        .unwrap();
+
+    let (auth, _) = AdminAuth::new(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0",
+        Some("test-admin-token-0123456789abcdef"),
+        &[],
+    )
+    .unwrap();
+    let auth = auth.with_tokens(Arc::clone(&core.tokens));
+    let agent = AdminAgent::new(core.clone(), AdminAgentConfig::default());
+    let app = Arc::new(AdminAppState {
+        core: core.clone(),
+        agent,
+        workers: AdminWorkerHub::new(core.clone()),
+        bulk: BulkExecManager::new(core),
+        auth,
+        rate_limiter: TokenRateLimiter::from_rpm(Some(0)),
+        recordings: RecordingStore::open(None),
+        scheme: "http",
+        fleet_addr: "127.0.0.1:7878".to_string(),
+        fleet_tls: false,
+        role_candidates_path: None,
+    });
+    let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+    let call = |method: &str, path: &str, token: Option<&str>| {
+        let mut req = test_req(method, path, Value::Null);
+        if let Some(tok) = token {
+            req.headers
+                .push(("authorization".into(), format!("Bearer {tok}")));
+        }
+        let app = Arc::clone(&app);
+        async move { dispatch_request(&app, &req, peer).await }
+    };
+
+    // Unauthenticated -> 401.
+    assert_eq!(call("GET", "/api/agents", None).await.status, 401);
+
+    // Viewer, Operator, Admin -> 200.
+    for tok in [&viewer.secret, &operator.secret, &admin.secret] {
+        let resp = call("GET", "/api/agents", Some(tok)).await;
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(body.get("tasks").is_some());
+    }
+
+    // Group-scoped principal -> 403 (same as /api/tasks).
+    assert_eq!(
+        call("GET", "/api/agents", Some(&scoped.secret))
+            .await
+            .status,
+        403
+    );
+
+    // Mutating / unknown subpaths remain Admin-only -> 403 for Viewer/Operator.
+    assert_eq!(
+        call("POST", "/api/agents", Some(&viewer.secret))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        call("GET", "/api/agents/foo", Some(&operator.secret))
+            .await
+            .status,
+        403
+    );
+}

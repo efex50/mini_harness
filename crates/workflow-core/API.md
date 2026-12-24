@@ -184,10 +184,10 @@ pub struct OrchestrationPromptParams {
 #[serde(deny_unknown_fields)]
 pub struct HandoffReport {
     pub status: ReportStatus, pub summary: String,
-    pub changed_files: Vec<String>, pub tests: Value, pub open_questions: Vec<String>,
+    pub changed_files: Vec<String>, pub tests: Value, pub open_questions: Vec<String>, pub question_options: Vec<String>,
 }
 ```
-`changed_files`/`open_questions` default to empty; `tests` is free-form JSON.
+`changed_files`/`open_questions`/`question_options` default to empty; the ask offers `question_options` (at most 6), then "Use your best judgement" and "Cancel"; `tests` is free-form JSON.
 
 ### `enum ReportSource`
 `FencedHandoffReport | FallbackJsonFence | FallbackTrailingJson`.

@@ -62,3 +62,5 @@ The root starts `BrokerServer` on a Unix socket under `XDG_RUNTIME_DIR/mini_harn
 - `token_matches`/socket dirs must stay fail-closed; never log the token.
 - Background job ids, escalation request ids and scope grant ids are harness-assigned; LLM input only names paths/actions.
 - `current_depth_from_env` takes the max of `DEPTH_ENV` and `BROKER_DEPTH_ENV`.
+
+Remote ACP targets may run `research`: the worker serves the read-only tools plus `web_search`/`web_fetch` under its own network policy and the server disables native tools for the role. It is refused with the network off, in confined projects and for `worker` targets. Every run registers a node in `tools/agent_tracker.rs`.

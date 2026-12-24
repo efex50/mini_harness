@@ -1585,6 +1585,9 @@ where
                         entry.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                m if m == harness_core::fleet::proto::METHOD_AGENTS => {
+                    notif_state.record_agents_snapshot(&notif_worker_id, conn_id, notif.params);
+                }
                 "fleet/exec_out" => {
                     notif_state.route_exec_out(&notif_worker_id, conn_id, &notif.params);
                 }

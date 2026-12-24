@@ -225,6 +225,7 @@ impl FleetState {
                 done: Some(done_tx),
                 dropped: Arc::clone(&dropped),
                 project_id: project.as_ref().map(|p| p.project_id.clone()),
+                agents: None,
             },
         );
         if is_main_origin && let Some(hub) = self.main_hub() {
@@ -686,6 +687,7 @@ mod tests {
                 done: Some(done_tx),
                 dropped: Arc::new(AtomicU64::new(0)),
                 project_id: None,
+                agents: None,
             },
         );
     }

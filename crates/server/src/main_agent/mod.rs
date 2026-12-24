@@ -219,6 +219,13 @@ pub enum PromptOutcome {
     },
 }
 
+/// Summary of promoting queued Main Agent inbox items to `Steer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromoteSteerOutcome {
+    pub promoted: usize,
+    pub skipped_attachments: usize,
+}
+
 #[derive(Debug, Clone)]
 struct QueuedTurnMeta {
     principal: AdminPrincipal,
@@ -1327,6 +1334,38 @@ impl MainAgentHub {
         removed
     }
 
+    /// Promotes queued inbox items without attachments or pending interrupts to `Steer`, keeping
+    /// ids, FIFO order, sender, and provenance intact, then persists and publishes the update.
+    pub fn promote_queued_to_steer(&self) -> PromoteSteerOutcome {
+        let mut skipped_attachments = 0usize;
+        let promoted = {
+            let meta_map = lock_or_recover(&self.inbox_meta, "main inbox meta");
+            let interrupt_ids = lock_or_recover(&self.interrupt_ids, "main interrupt ids");
+            self.inbox
+                .promote_queued_where(|msg| {
+                    if interrupt_ids.contains(&msg.id) {
+                        return false;
+                    }
+                    if meta_map
+                        .get(&msg.id)
+                        .is_some_and(|meta| !meta.attachments.is_empty())
+                    {
+                        skipped_attachments += 1;
+                        return false;
+                    }
+                    true
+                })
+                .len()
+        };
+        if promoted > 0 {
+            self.on_inbox_changed();
+        }
+        PromoteSteerOutcome {
+            promoted,
+            skipped_attachments,
+        }
+    }
+
     fn persist_inbox(&self) {
         if !self.persistent {
             return;
@@ -1785,7 +1824,7 @@ impl MainAgentHub {
     ///
     /// MUST only be called from outside `self.turn` (e.g. a detached task spawned after
     /// `turn_done`), preserving the non-reentrant lock invariant.
-    async fn drain_inbox_after_turn(self: &Arc<Self>) {
+    pub(crate) async fn drain_inbox_after_turn(self: &Arc<Self>) {
         if self.agent.status().busy || self.inbox.is_empty() {
             return;
         }
@@ -3366,5 +3405,136 @@ mod tests {
         assert!(hub.run_turn_inbox(&json!({})).is_error);
         assert!(hub.run_turn_inbox(&json!({ "action": "clear" })).is_error);
         hub.agent().set_busy_for_test(false);
+    }
+
+    #[tokio::test]
+    async fn promote_queued_to_steer_keeps_attachments_and_interrupts_and_drains_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("main_agent");
+        let (state, hub) = hub_with_ttl(&root, Some(0));
+        state.set_main_hub(Arc::clone(&hub));
+        hub.agent().set_busy_for_test(true);
+
+        let alice = test_principal("tk_alice", AdminLevel::Admin);
+        hub.agent().set_active_principal_for_test(alice.clone());
+
+        let PromptOutcome::Queued { id: id1, .. } = hub
+            .prompt_from_telegram("first text", Vec::new(), alice.clone(), 1111)
+            .await
+            .unwrap()
+        else {
+            panic!("expected queued");
+        };
+        let PromptOutcome::Queued { id: id2, .. } = hub
+            .prompt_from_telegram(
+                "image prompt",
+                vec![json!({ "type": "image", "data": "abc", "mimeType": "image/png" })],
+                alice.clone(),
+                1111,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected queued");
+        };
+        let PromptOutcome::Queued { id: id3, .. } = hub
+            .prompt_from_telegram("second text", Vec::new(), alice.clone(), 1111)
+            .await
+            .unwrap()
+        else {
+            panic!("expected queued");
+        };
+        let PromptOutcome::Queued { id: id_int, .. } = hub
+            .interrupt("urgent interrupt", alice.clone(), "telegram", Some(1111))
+            .await
+            .unwrap()
+        else {
+            panic!("expected interrupt queued");
+        };
+
+        let (_backlog, mut rx) = hub.subscribe(None);
+        let outcome = hub.promote_queued_to_steer();
+        assert_eq!(
+            outcome,
+            PromoteSteerOutcome {
+                promoted: 2,
+                skipped_attachments: 1,
+            }
+        );
+
+        let ev = rx.try_recv().expect("expected QueueUpdated event");
+        assert_eq!(ev.kind, "queue_updated");
+        assert_eq!(ev.payload["queued"], 4);
+
+        let items = hub.queue_list();
+        assert_eq!(
+            items.iter().map(|m| (m.id, m.kind)).collect::<Vec<_>>(),
+            vec![
+                (id_int, harness_core::inbox::InboxKind::Queued),
+                (id1, harness_core::inbox::InboxKind::Steer),
+                (id2, harness_core::inbox::InboxKind::Queued),
+                (id3, harness_core::inbox::InboxKind::Steer),
+            ]
+        );
+
+        let persisted = harness_core::inbox::AgentInbox::load_from_file(
+            &root.join(INBOX_FILE),
+            harness_core::inbox::InboxLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            persisted
+                .peek()
+                .iter()
+                .map(|m| (m.id, m.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (id_int, harness_core::inbox::InboxKind::Queued),
+                (id1, harness_core::inbox::InboxKind::Steer),
+                (id2, harness_core::inbox::InboxKind::Queued),
+                (id3, harness_core::inbox::InboxKind::Steer),
+            ]
+        );
+
+        // Mid-turn steer drain delivers only promoted steers in order; attachment and interrupt stay.
+        // (The interrupt cancelled the turn, so no tool call can carry them: drain directly.)
+        assert_eq!(
+            hub.drain_turn_steers()
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            vec![id1, id3]
+        );
+
+        let remaining = hub.queue_list();
+        assert_eq!(
+            remaining.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![id_int, id2]
+        );
+
+        // Turn-ended-meanwhile: promote while busy, then end turn before mid-turn drain.
+        let PromptOutcome::Queued { id: id4, .. } = hub
+            .prompt_from_telegram("late text", Vec::new(), alice.clone(), 1111)
+            .await
+            .unwrap()
+        else {
+            panic!("expected queued");
+        };
+        assert_eq!(
+            hub.promote_queued_to_steer(),
+            PromoteSteerOutcome {
+                promoted: 1,
+                skipped_attachments: 1,
+            }
+        );
+        hub.agent().set_busy_for_test(false);
+        let (drained_msgs, drained_metas) = hub.take_authority_batch();
+        assert_eq!(
+            drained_msgs.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![id_int, id2, id4]
+        );
+        assert_eq!(drained_metas[1].attachments.len(), 1);
+        assert!(hub.queue_list().is_empty());
+        assert!(hub.take_authority_batch().0.is_empty());
     }
 }

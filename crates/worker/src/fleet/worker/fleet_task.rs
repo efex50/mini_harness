@@ -932,7 +932,32 @@ async fn execute_fleet_task_inner(
         }
     }
 
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let tracker = harness_agent::tools::agent_tracker::AgentTracker::new(params.task_id.as_str());
+    let manager_guard = tracker.register_manager(
+        "middle_manager",
+        &backend.to_string(),
+        params.model.as_deref(),
+        None,
+    );
+    let _fleet_tracker = harness_agent::tools::agent_tracker::bind_fleet_task(
+        params.task_id.as_str(),
+        Some(rt.guard.root().to_path_buf()),
+        Arc::clone(&tracker),
+    );
+    let manager_ctx = manager_guard.child_context();
+    let manager_handle = manager_guard.handle();
+    let (agents_stop_tx, agents_stop_rx) = watch::channel(false);
+    let agents_task = tokio::spawn(run_agents_reporter(
+        rt.rpc.clone(),
+        Arc::clone(&tracker),
+        agents_stop_rx,
+    ));
+    let agents_guard = AgentsReporterGuard {
+        stop_tx: agents_stop_tx,
+        abort: agents_task.abort_handle(),
+    };
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let pump_rpc = rt.rpc.clone();
     let pump_task_id = params.task_id.clone();
     let pump_log = rt.log.clone();
@@ -942,50 +967,16 @@ async fn execute_fleet_task_inner(
         .clamp(APPROVAL_MIN_TIMEOUT_SECS, APPROVAL_MAX_TIMEOUT_SECS);
     let show_thoughts = params.show_thoughts;
     let interactive = permission == PermissionMode::Ask;
-    let pump_task = tokio::spawn(async move {
-        let mut seq: u64 = 0;
-        while let Some(ev) = ev_rx.recv().await {
-            if matches!(ev, HarnessEvent::ThoughtChunk(_)) && !show_thoughts {
-                continue;
-            }
-            match ev {
-                // The escalation binding makes every session prompt; only `ask` forwards.
-                HarnessEvent::PermissionPrompt(pending) if !interactive => {
-                    let _ = pending.reply.send(PermissionDecision::Reject);
-                }
-                HarnessEvent::PermissionPrompt(pending) => {
-                    let rpc = pump_rpc.clone();
-                    let task_id = pump_task_id.clone();
-                    let log = pump_log.clone();
-                    tokio::spawn(async move {
-                        handle_remote_permission_prompt(
-                            rpc,
-                            log,
-                            task_id,
-                            pending,
-                            approval_timeout_secs,
-                        )
-                        .await;
-                    });
-                }
-                other => {
-                    if let Some(ev_json) = crate::acp::callbacks::event_to_json(&other) {
-                        seq += 1;
-                        let _ = pump_rpc
-                            .notify(
-                                "fleet/event",
-                                json!({
-                                    "task_id": pump_task_id,
-                                    "seq": seq,
-                                    "event": ev_json,
-                                }),
-                            )
-                            .await;
-                    }
-                }
-            }
-        }
-    });
+    let pump_task = tokio::spawn(pump_fleet_events(
+        ev_rx,
+        pump_rpc,
+        pump_task_id,
+        pump_log,
+        show_thoughts,
+        interactive,
+        approval_timeout_secs,
+        manager_handle,
+    ));
 
     // The advisor is reached through `subagent`.
     let advisor = params.advisor.clone().filter(|a| a.enabled && subagents);
@@ -1088,6 +1079,9 @@ async fn execute_fleet_task_inner(
                 Some(format!("task timed out after {secs}s")),
             );
         }
+        if quota_retries > 0 {
+            manager_guard.set_step_starting();
+        }
 
         // Always scoped, so a session never inherits an outer skill index, tg_reply, knowledge, or bug sink.
         // Retry transient `busy` handshakes with short bounded backoff in case teardown of the
@@ -1095,33 +1089,37 @@ async fn execute_fleet_task_inner(
         const BUSY_BACKOFF_MS: &[u64] = &[100, 200, 400, 800];
         let mut busy_attempt = 0usize;
         let mut session = loop {
-            let mut connect_fut = Box::pin(with_escalation_context(
-                Some(escalation.clone()),
-                harness_agent::tools::tg_reply::with_tg_reply(
-                    tg_sink.clone(),
-                    harness_agent::tools::knowledge::with_knowledge_sink(
-                        kb_sink.clone(),
-                        harness_agent::tools::bug_report::with_bug_sink(
-                            bug_sink.clone(),
-                            harness_agent::tools::inbox::with_inbox(
-                                Some(Arc::clone(&task_inbox)),
-                                harness_agent::skills::with_skill_index(
-                                    task_skills.clone(),
-                                    Box::pin(AcpSession::connect_remote_target(
-                                        &target,
-                                        Some(backend),
-                                        &hcfg,
-                                        task_guard.clone(),
-                                        ev_tx.clone(),
-                                        interactive,
-                                        0,
-                                    )),
+            let mut connect_fut =
+                Box::pin(harness_agent::tools::agent_tracker::with_agent_tracker(
+                    Some(manager_ctx.clone()),
+                    with_escalation_context(
+                        Some(escalation.clone()),
+                        harness_agent::tools::tg_reply::with_tg_reply(
+                            tg_sink.clone(),
+                            harness_agent::tools::knowledge::with_knowledge_sink(
+                                kb_sink.clone(),
+                                harness_agent::tools::bug_report::with_bug_sink(
+                                    bug_sink.clone(),
+                                    harness_agent::tools::inbox::with_inbox(
+                                        Some(Arc::clone(&task_inbox)),
+                                        harness_agent::skills::with_skill_index(
+                                            task_skills.clone(),
+                                            Box::pin(AcpSession::connect_remote_target(
+                                                &target,
+                                                Some(backend),
+                                                &hcfg,
+                                                task_guard.clone(),
+                                                ev_tx.clone(),
+                                                interactive,
+                                                0,
+                                            )),
+                                        ),
+                                    ),
                                 ),
                             ),
                         ),
                     ),
-                ),
-            ));
+                ));
             let connect_sleep = async {
                 match deadline {
                     Some(d) => tokio::time::sleep_until(d).await,
@@ -1227,6 +1225,18 @@ async fn execute_fleet_task_inner(
         if let Ok(mut guard) = active_session_id.lock() {
             *guard = Some(session.session_id().to_string());
         }
+        let session_backend = session.backend().to_string();
+        let session_model = {
+            let models = session.models();
+            let guard = models.read().await;
+            guard.current_model.clone().or_else(|| params.model.clone())
+        };
+        manager_guard.set_session_info(
+            Some(&session_backend),
+            session_model.as_deref(),
+            Some(session_account.as_deref()),
+        );
+        manager_guard.set_step_thinking();
 
         session.set_escalation(EscalationBinding::top_level(
             task_guard.clone(),
@@ -1284,9 +1294,12 @@ async fn execute_fleet_task_inner(
             Some(session.handler_weak());
 
         let outcome = {
-            let mut prompt_fut = Box::pin(with_escalation_context(
-                Some(escalation.clone()),
-                Box::pin(session.prompt(&effective_prompt)),
+            let mut prompt_fut = Box::pin(harness_agent::tools::agent_tracker::with_agent_tracker(
+                Some(manager_ctx.clone()),
+                with_escalation_context(
+                    Some(escalation.clone()),
+                    Box::pin(session.prompt(&effective_prompt)),
+                ),
             ));
             let sleep_fut = async {
                 match deadline {
@@ -1338,6 +1351,7 @@ async fn execute_fleet_task_inner(
         total_output = total_output.saturating_add(total.output);
         total_cache_read = total_cache_read.saturating_add(total.cached_read);
         let used_account = session.account().or(session_account);
+        manager_guard.set_account(used_account.as_deref());
         session.shutdown().await;
         drop(session);
 
@@ -1401,7 +1415,191 @@ async fn execute_fleet_task_inner(
     }
     drop(ev_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), pump_task).await;
+    if result.1.is_none() {
+        manager_guard.finish_ok();
+    } else {
+        manager_guard.finish_failed();
+    }
+    agents_guard.stop_and_wait(agents_task).await;
     result
+}
+
+#[cfg(feature = "acp")]
+pub(super) const AGENTS_DEBOUNCE: Duration = Duration::from_secs(2);
+#[cfg(feature = "acp")]
+pub(super) const AGENTS_HEARTBEAT: Duration = Duration::from_secs(15);
+
+#[cfg(feature = "acp")]
+struct AgentsReporterGuard {
+    stop_tx: watch::Sender<bool>,
+    abort: tokio::task::AbortHandle,
+}
+
+#[cfg(feature = "acp")]
+impl AgentsReporterGuard {
+    async fn stop_and_wait(self, task: tokio::task::JoinHandle<()>) {
+        let _ = self.stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+}
+
+#[cfg(feature = "acp")]
+impl Drop for AgentsReporterGuard {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        self.abort.abort();
+    }
+}
+
+#[cfg(feature = "acp")]
+async fn wait_agents_stop(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(feature = "acp")]
+async fn send_agents_snapshot(
+    rpc: &RpcClient,
+    tracker: &harness_agent::tools::agent_tracker::AgentTracker,
+) -> u64 {
+    let (snap_rev, snap) = tracker.agents_snapshot_with_rev();
+    if let Ok(value) = serde_json::to_value(&snap) {
+        let _ = rpc.notify(METHOD_AGENTS, value).await;
+    }
+    snap_rev
+}
+
+#[cfg(feature = "acp")]
+pub(super) async fn run_agents_reporter(
+    rpc: RpcClient,
+    tracker: Arc<harness_agent::tools::agent_tracker::AgentTracker>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    run_agents_reporter_with_intervals(rpc, tracker, stop_rx, AGENTS_DEBOUNCE, AGENTS_HEARTBEAT)
+        .await;
+}
+
+#[cfg(feature = "acp")]
+pub(super) async fn run_agents_reporter_with_intervals(
+    rpc: RpcClient,
+    tracker: Arc<harness_agent::tools::agent_tracker::AgentTracker>,
+    mut stop_rx: watch::Receiver<bool>,
+    debounce: Duration,
+    heartbeat: Duration,
+) {
+    let mut rev_rx = tracker.subscribe();
+    rev_rx.borrow_and_update();
+
+    if *stop_rx.borrow_and_update() {
+        return;
+    }
+
+    let mut last_sent_rev = send_agents_snapshot(&rpc, &tracker).await;
+    let mut last_sent_at = tokio::time::Instant::now();
+    let mut dirty = *rev_rx.borrow_and_update() != last_sent_rev;
+
+    loop {
+        if dirty && tokio::time::Instant::now().saturating_duration_since(last_sent_at) >= debounce
+        {
+            if *stop_rx.borrow_and_update() {
+                return;
+            }
+            last_sent_rev = send_agents_snapshot(&rpc, &tracker).await;
+            last_sent_at = tokio::time::Instant::now();
+            dirty = *rev_rx.borrow_and_update() != last_sent_rev;
+            continue;
+        }
+
+        let next_deadline = if dirty {
+            last_sent_at + debounce
+        } else {
+            last_sent_at + heartbeat
+        };
+        let sleep_fut = tokio::time::sleep_until(next_deadline);
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            _ = wait_agents_stop(&mut stop_rx) => return,
+            _ = &mut sleep_fut => {
+                if *stop_rx.borrow_and_update() {
+                    return;
+                }
+                last_sent_rev = send_agents_snapshot(&rpc, &tracker).await;
+                last_sent_at = tokio::time::Instant::now();
+                dirty = *rev_rx.borrow_and_update() != last_sent_rev;
+            }
+            changed = rev_rx.changed(), if !dirty => {
+                match changed {
+                    Ok(()) => {
+                        dirty = *rev_rx.borrow_and_update() != last_sent_rev;
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "acp")]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn pump_fleet_events(
+    mut ev_rx: mpsc::UnboundedReceiver<HarnessEvent>,
+    rpc: RpcClient,
+    task_id: String,
+    log: WorkerLog,
+    show_thoughts: bool,
+    interactive: bool,
+    approval_timeout_secs: u64,
+    manager: harness_agent::tools::agent_tracker::AgentNodeHandle,
+) {
+    let mut seq: u64 = 0;
+    while let Some(ev) = ev_rx.recv().await {
+        manager.on_event(&ev);
+        if matches!(ev, HarnessEvent::ThoughtChunk(_)) && !show_thoughts {
+            continue;
+        }
+        match ev {
+            // The escalation binding makes every session prompt; only `ask` forwards.
+            HarnessEvent::PermissionPrompt(pending) if !interactive => {
+                let _ = pending.reply.send(PermissionDecision::Reject);
+            }
+            HarnessEvent::PermissionPrompt(pending) => {
+                let rpc = rpc.clone();
+                let task_id = task_id.clone();
+                let log = log.clone();
+                let wait_guard = manager.waiting_guard();
+                tokio::spawn(async move {
+                    let _wait_guard = wait_guard;
+                    handle_remote_permission_prompt(
+                        rpc,
+                        log,
+                        task_id,
+                        pending,
+                        approval_timeout_secs,
+                    )
+                    .await;
+                });
+            }
+            other => {
+                if let Some(ev_json) = crate::acp::callbacks::event_to_json(&other) {
+                    seq += 1;
+                    let _ = rpc
+                        .notify(
+                            "fleet/event",
+                            json!({
+                                "task_id": task_id,
+                                "seq": seq,
+                                "event": ev_json,
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
 }
 
 /// Maps a server `allow`/`deny` decision to a worker-local `PermissionDecision`.

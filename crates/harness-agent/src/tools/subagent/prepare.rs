@@ -36,6 +36,8 @@ pub(super) struct PreparedRun {
     /// The caller's bug sink, tagged with the child's role. Carried here because spawned runs
     /// do not see the caller's task-locals.
     pub(super) bug_sink: Option<Arc<dyn crate::tools::BugSink>>,
+    /// The caller's live agent tracker context, captured before any `tokio::spawn`.
+    pub(super) tracker_ctx: Option<crate::tools::agent_tracker::AgentTrackerContext>,
     /// Parent account inherited by child runs when `CacheRobin` is active.
     pub(super) parent_account: Option<String>,
     /// Parent-account routing policy (`auto`, `parent`, or `spread`).
@@ -435,6 +437,7 @@ pub(super) fn prepare_run_with_allowed(
 
     let bug_sink = crate::tools::bug_report::current_bug_sink()
         .map(|sink| crate::tools::bug_report::with_role(sink, &selection.role));
+    let tracker_ctx = crate::tools::agent_tracker::resolve_caller_tracker(remote.as_ref());
 
     Ok(PreparedRun {
         config,
@@ -462,6 +465,7 @@ pub(super) fn prepare_run_with_allowed(
         // Security invariant: subagents never inherit `telegram_reply` from a parent session.
         tg_reply: None,
         bug_sink,
+        tracker_ctx,
         parent_account,
         account_policy,
         remote_role,

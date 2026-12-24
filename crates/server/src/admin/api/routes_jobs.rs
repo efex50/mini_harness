@@ -175,6 +175,7 @@ pub(super) async fn dispatch(
             }
         }
         ("GET", "/api/tasks") => handle_tasks_query(app, req, identity),
+        ("GET", "/api/agents") => HttpResponse::json(200, &app.core.live_agents_tree()),
         ("GET", p) if p.starts_with("/api/tasks/") && p.ends_with("/output") => {
             let Some(id) = strip_segment(p, "/api/tasks/", "/output") else {
                 return Some(HttpResponse::error_json(404, "not found"));

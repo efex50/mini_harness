@@ -1198,6 +1198,46 @@ pub enum FleetSteerMode {
     Interrupt,
 }
 
+/// Worker -> server notification carrying an [`AgentsSnapshot`].
+pub const METHOD_AGENTS: &str = "fleet/agents";
+/// Most nodes in one [`AgentsSnapshot`].
+pub const MAX_AGENT_NODES: usize = 64;
+
+/// One live agent of a task. Never carries prompts, tool arguments or output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentNode {
+    /// `manager` or `sub-<n>`, unique inside the task.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub role: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_tool: Option<String>,
+    /// Fixed phase word: `starting`, `thinking`, `tool`, `waiting`, `done` or `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    /// Time since the last activity when sent; relative, so clocks need not match.
+    #[serde(default)]
+    pub idle_ms: u64,
+}
+
+/// All agents of one task; replaces the previous snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsSnapshot {
+    pub task_id: String,
+    pub nodes: Vec<AgentNode>,
+}
+
 /// Parameters for a [`METHOD_STEER_TASK`] request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

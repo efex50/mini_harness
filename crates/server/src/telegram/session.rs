@@ -190,6 +190,15 @@ impl SessionPool {
         Ok((msg.id, inbox.len()))
     }
 
+    /// Promotes all `Queued` messages in the chat session's inbox to `Steer`, returning them
+    /// in FIFO order. Returns an empty `Vec` when no session exists or nothing is queued.
+    pub fn promote_queued_for_chat(&self, key: ChatKey) -> Vec<harness_core::inbox::InboxMessage> {
+        let Some(agent) = self.get(key) else {
+            return Vec::new();
+        };
+        agent.inbox().promote_queued_where(|_| true)
+    }
+
     /// Cancels an active turn for `key`, returning `true` if a session existed.
     pub async fn cancel(&self, key: ChatKey) -> bool {
         let agent = {

@@ -71,7 +71,7 @@ Arc<std::sync::RwLock<ManagedWorkerSettings>>`; `lease_state: std::sync::Mutex<L
   are chunked and downloads hashed; writes check offsets.
 * **Tasks**: `ActiveTaskEntry` carries `cancel_tx`, `session_id`, and the task's `ScopeSet`; the
   running-task journal is updated on start/finish and cleared after the server accepts an
-  interrupted-task report. A task runs a ticketed ACP session in its cwd, emits `fleet/event`,
+  interrupted-task report. A task runs a ticketed ACP session in its cwd, emits `fleet/event` and `fleet/agents` (live agent tree, every 2 s on change, else every 15 s),
   forwards `fleet/permission_request` and reports `fleet/task_done`; resumed history over 40 entries
   or 48k chars is `/compact`ed (Claude, 60 s).
 * **Confined tasks** (`RunTaskParams.confined`): `check_confined_task` refuses them without a

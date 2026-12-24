@@ -1416,6 +1416,8 @@ pub struct CancelTaskParams {
 
 `METHOD_STEER_TASK` is `fleet/steer`; it requires `WorkerCaps.task_steer`. An unknown or finished task answers `ERR_TASK_NOT_FOUND`.
 
+`METHOD_AGENTS` (`fleet/agents`, worker to server) carries an `AgentsSnapshot { task_id, nodes }` of at most `MAX_AGENT_NODES` (64) `AgentNode`s: id, parent, role, backend, model, account, current tool, phase, elapsed and idle times; never prompts, arguments or output.
+
 ```rust
 #[serde(rename_all = "snake_case")]
 pub enum FleetSteerMode { Steer, Queue, Interrupt }

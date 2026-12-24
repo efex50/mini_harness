@@ -350,6 +350,24 @@ impl AgentInbox {
         false
     }
 
+    /// Atomically promotes every [`InboxKind::Queued`] message accepted by `predicate` to
+    /// [`InboxKind::Steer`] in place, preserving ids, FIFO order, sender, timestamp, and
+    /// `untrusted_data` marks, and returns the promoted messages.
+    pub fn promote_queued_where(
+        &self,
+        mut predicate: impl FnMut(&InboxMessage) -> bool,
+    ) -> Vec<InboxMessage> {
+        let mut g = lock_or_recover(&self.inner, "agent-inbox");
+        let mut promoted = Vec::new();
+        for msg in &mut g.items {
+            if msg.kind == InboxKind::Queued && predicate(msg) {
+                msg.kind = InboxKind::Steer;
+                promoted.push(msg.clone());
+            }
+        }
+        promoted
+    }
+
     /// Removes all pending messages and returns how many were cleared.
     pub fn clear(&self) -> usize {
         let mut g = lock_or_recover(&self.inner, "agent-inbox");
@@ -756,5 +774,70 @@ mod tests {
             .unwrap();
         let preview = format_redacted_preview(&msg, 80);
         assert!(!preview.contains("sk-secret1234567890abcdef"));
+    }
+
+    #[test]
+    fn promote_queued_where_preserves_order_metadata_and_skips_existing_steers() {
+        let inbox = AgentInbox::with_defaults();
+        let q1 = inbox
+            .push("telegram:alice", InboxKind::Queued, "first")
+            .unwrap();
+        let s1 = inbox
+            .push("user", InboxKind::Steer, "existing steer")
+            .unwrap();
+        let q2 = inbox
+            .push_untrusted("subagent:w1", InboxKind::Queued, "skip me")
+            .unwrap();
+        let q3 = inbox
+            .push_untrusted("telegram:bob", InboxKind::Queued, "second")
+            .unwrap();
+
+        let bytes_before = inbox.total_bytes();
+        let mut skipped = 0usize;
+        let promoted = inbox.promote_queued_where(|m| {
+            if m.id == q2.id {
+                skipped += 1;
+                return false;
+            }
+            true
+        });
+
+        assert_eq!(skipped, 1);
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(promoted[0].id, q1.id);
+        assert_eq!(promoted[0].from, "telegram:alice");
+        assert_eq!(promoted[0].kind, InboxKind::Steer);
+        assert_eq!(promoted[0].ts, q1.ts);
+        assert!(!promoted[0].untrusted_data);
+        assert_eq!(promoted[1].id, q3.id);
+        assert_eq!(promoted[1].from, "telegram:bob");
+        assert_eq!(promoted[1].kind, InboxKind::Steer);
+        assert_eq!(promoted[1].ts, q3.ts);
+        assert!(promoted[1].untrusted_data);
+
+        let peek = inbox.peek();
+        assert_eq!(
+            peek.iter().map(|m| (m.id, m.kind)).collect::<Vec<_>>(),
+            vec![
+                (q1.id, InboxKind::Steer),
+                (s1.id, InboxKind::Steer),
+                (q2.id, InboxKind::Queued),
+                (q3.id, InboxKind::Steer),
+            ]
+        );
+        assert_eq!(inbox.steer_len(), 3);
+        assert_eq!(inbox.queued_len(), 1);
+        assert_eq!(inbox.total_bytes(), bytes_before);
+
+        let steers = inbox.drain_steers();
+        assert_eq!(
+            steers.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![q1.id, s1.id, q3.id]
+        );
+        let rest = inbox.read_all();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].id, q2.id);
+        assert_eq!(rest[0].kind, InboxKind::Queued);
+        assert!(rest[0].untrusted_data);
     }
 }

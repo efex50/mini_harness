@@ -123,7 +123,21 @@ pub async fn run_subagent_with_allowed(
                     Some(ms) => ms.div_ceil(1000).max(1),
                     None => 1800,
                 };
-                return crate::fleet::ctl::call_fleet_prompt(
+                let tracker_guard = crate::tools::agent_tracker::resolve_caller_tracker(
+                    remote.as_ref(),
+                )
+                .map(|ctx| {
+                    let g = ctx.tracker.register_subagent(
+                        ctx.parent_id.as_deref(),
+                        &selection.role,
+                        selection.backend.as_deref().unwrap_or(""),
+                        selection.model.as_deref(),
+                        None,
+                    );
+                    g.set_step_thinking();
+                    g
+                });
+                let res = crate::fleet::ctl::call_fleet_prompt(
                     &target,
                     worker_id,
                     &args.prompt,
@@ -135,6 +149,13 @@ pub async fn run_subagent_with_allowed(
                     child_advisor,
                 )
                 .await;
+                if let Some(ref g) = tracker_guard {
+                    match &res {
+                        Ok(_) => g.finish_ok(),
+                        Err(_) => g.finish_failed(),
+                    }
+                }
+                return res;
             }
             let mut prepared = prepare_run_with_allowed(
                 guard,
@@ -176,10 +197,8 @@ pub(crate) async fn run_forwarded(
     let mut used = crate::acp::TokenUsage::default();
     let broker = subagent_broker::broker();
     // A forwarded run stays attenuated by the task that asked for it.
-    let parent = broker
-        .task(run.task_id)
-        .and_then(|t| t.parent)
-        .and_then(|p| broker.task_binding(p));
+    let parent_task_id = broker.task(run.task_id).and_then(|t| t.parent);
+    let parent = parent_task_id.and_then(|p| broker.task_binding(p));
     let inherited = parent
         .as_ref()
         .and_then(|b| b.guard.as_ref())
@@ -195,6 +214,11 @@ pub(crate) async fn run_forwarded(
     // The broker task that spawned the nested harness lends its bug sink; an unknown caller
     // gets none rather than another task's ticket.
     let bug_sink = parent.as_ref().and_then(|b| b.bug_sink.clone());
+    // Nested subagents whose parent broker task is unknown attach to the root tracker's top node.
+    let tracker_ctx = parent_task_id
+        .and_then(crate::tools::agent_tracker::tracker_for_broker_task)
+        .or_else(crate::tools::agent_tracker::current_agent_tracker)
+        .or_else(|| crate::tools::agent_tracker::tracker_for_unknown_parent(&run.workspace_root));
     let prepared = guard.and_then(|guard| {
         prepare_run_with_allowed(&guard, &run.spec, run.depth, None, run.allowed_tools)
     });
@@ -203,27 +227,58 @@ pub(crate) async fn run_forwarded(
             prepared.parent_task = None;
             prepared.bug_sink = bug_sink
                 .map(|sink| crate::tools::bug_report::with_role(sink, &prepared.selection.role));
+            prepared.tracker_ctx = tracker_ctx;
             if let Some(context) = parent.and_then(|b| b.context) {
                 prepared.context = Some(context);
             }
-            Box::pin(execute_admitted(
+            let node_guard = register_node_for_run(&prepared);
+            let res = Box::pin(execute_admitted(
                 prepared,
                 None,
                 run.task_id,
                 run.progress_tx,
                 &mut used,
+                node_guard.as_ref(),
             ))
-            .await
+            .await;
+            if let Some(ref node) = node_guard {
+                match &res {
+                    Ok(_) => node.finish_ok(),
+                    Err(_) => node.finish_failed(),
+                }
+            }
+            res
         }
         Err(err) => Err(err),
     };
     (result, used)
 }
 
+pub(super) fn register_node_for_run(
+    prepared: &PreparedRun,
+) -> Option<crate::tools::agent_tracker::AgentGuard> {
+    let ctx = prepared.tracker_ctx.as_ref()?;
+    Some(ctx.tracker.register_subagent(
+        ctx.parent_id.as_deref(),
+        &prepared.selection.role,
+        &prepared.backend_label,
+        prepared.requested_model.as_deref(),
+        prepared.config.account.as_deref(),
+    ))
+}
+
 /// Forwards to the root broker when nested, otherwise admits through the local one (C13).
 pub(super) async fn execute_prepared_run(
+    prepared: PreparedRun,
+    bg_job: Option<Arc<BackgroundSubagentJob>>,
+) -> anyhow::Result<String> {
+    execute_prepared_run_tracked(prepared, bg_job, None).await
+}
+
+pub(super) async fn execute_prepared_run_tracked(
     mut prepared: PreparedRun,
     bg_job: Option<Arc<BackgroundSubagentJob>>,
+    node_guard: Option<crate::tools::agent_tracker::AgentGuard>,
 ) -> anyhow::Result<String> {
     if let Some(fwd) = prepared.forward.take() {
         let depth = prepared.next_depth - 1;
@@ -270,9 +325,19 @@ pub(super) async fn execute_prepared_run(
             }
         }
     }
-    let ticket = subagent_broker::broker()
+    let node_guard = node_guard.or_else(|| register_node_for_run(&prepared));
+    let ticket = match subagent_broker::broker()
         .admit(prepared.parent_task, prepared.next_depth - 1)
-        .await?;
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            if let Some(ref node) = node_guard {
+                node.finish_failed();
+            }
+            return Err(err);
+        }
+    };
     let mut used = crate::acp::TokenUsage::default();
     let cancelled = ticket.cancelled();
     let result = tokio::select! {
@@ -282,9 +347,21 @@ pub(super) async fn execute_prepared_run(
             ticket.id(),
             None,
             &mut used,
+            node_guard.as_ref(),
         )) => result,
-        _ = cancelled => bail!("subagent task was cancelled with its parent"),
+        _ = cancelled => {
+            if let Some(ref node) = node_guard {
+                node.finish_failed();
+            }
+            bail!("subagent task was cancelled with its parent");
+        }
     };
+    if let Some(ref node) = node_guard {
+        match &result {
+            Ok(_) => node.finish_ok(),
+            Err(_) => node.finish_failed(),
+        }
+    }
     ticket.finish(used).await;
     result
 }
@@ -297,6 +374,7 @@ pub(super) async fn execute_admitted(
     task_id: u64,
     progress_tx: Option<mpsc::Sender<BrokerProgress>>,
     used: &mut crate::acp::TokenUsage,
+    node: Option<&crate::tools::agent_tracker::AgentGuard>,
 ) -> anyhow::Result<String> {
     let mut seen_accounts: Vec<String> = Vec::new();
     let mut retry_exclude: Vec<String> = Vec::new();
@@ -308,6 +386,16 @@ pub(super) async fn execute_admitted(
         .unwrap_or_else(|| Arc::new(harness_core::inbox::AgentInbox::with_defaults()));
 
     loop {
+        if let Some(node) = node {
+            node.set_session_info(
+                Some(&prepared.backend_label),
+                prepared.requested_model.as_deref(),
+                Some(prepared.config.account.as_deref()),
+            );
+            if attempt > 0 {
+                node.set_step_starting();
+            }
+        }
         let prev_backend = prepared.backend_label.clone();
         let prev_model = prepared.requested_model.clone();
         let prev_pin = prepared.config.account.clone();
@@ -321,6 +409,7 @@ pub(super) async fn execute_admitted(
                 progress_tx.clone(),
                 &mut attempt_used,
                 &job_inbox,
+                node,
             )),
         )
         .await;
@@ -421,6 +510,7 @@ pub(super) async fn execute_admitted(
         next.parent_task = prepared.parent_task;
         next.context = prepared.context.clone();
         next.bug_sink = prepared.bug_sink.clone();
+        next.tracker_ctx = prepared.tracker_ctx.clone();
         // Never bias a quota-failover retry back onto the parent/exhausted account.
         next.parent_account = None;
         next.account_policy = crate::accounts::ParentAccountPolicy::Spread;
@@ -492,10 +582,17 @@ async fn execute_admitted_once(
     progress_tx: Option<mpsc::Sender<BrokerProgress>>,
     used: &mut crate::acp::TokenUsage,
     job_inbox: &Arc<harness_core::inbox::AgentInbox>,
+    node: Option<&crate::tools::agent_tracker::AgentGuard>,
 ) -> anyhow::Result<String> {
     // Releases followers of a stagger gate when this run produced output, ended or was aborted.
     let stagger_gate = prepared.stagger_leader.clone();
     let _gate_guard = stagger_gate.clone().map(GateGuard);
+    let _broker_tracker = node.map(|n| n.bind_broker_task(task_id));
+    let _ws_tracker = if prepared.parent_task.is_none() {
+        node.map(|n| n.bind_workspace_root(prepared.parent_guard.root()))
+    } else {
+        None
+    };
 
     let mut meta = RunMeta {
         role: prepared.selection.role.clone(),
@@ -600,23 +697,26 @@ async fn execute_admitted_once(
             let mut busy_attempt = 0usize;
             const REMOTE_BUSY_BACKOFF_MS: &[u64] = &[100, 200, 400];
             let session = loop {
-                let connect_res = crate::tools::tg_reply::with_tg_reply(
-                    prepared.tg_reply.clone(),
-                    crate::tools::knowledge::with_knowledge_sink(
-                        None,
-                        crate::tools::bug_report::with_bug_sink(
-                            prepared.bug_sink.clone(),
-                            crate::tools::inbox::with_inbox(
-                                Some(Arc::clone(job_inbox)),
-                                Box::pin(AcpSession::connect_remote_target(
-                                    &target,
-                                    prepared.remote_backend_override,
-                                    &prepared.config,
-                                    prepared.sub_guard.clone(),
-                                    sub_events_tx.clone(),
-                                    false,
-                                    prepared.next_depth,
-                                )) as SessionOpen<'_>,
+                let connect_res = crate::tools::agent_tracker::with_agent_tracker(
+                    node.map(crate::tools::agent_tracker::AgentGuard::child_context),
+                    crate::tools::tg_reply::with_tg_reply(
+                        prepared.tg_reply.clone(),
+                        crate::tools::knowledge::with_knowledge_sink(
+                            None,
+                            crate::tools::bug_report::with_bug_sink(
+                                prepared.bug_sink.clone(),
+                                crate::tools::inbox::with_inbox(
+                                    Some(Arc::clone(job_inbox)),
+                                    Box::pin(AcpSession::connect_remote_target(
+                                        &target,
+                                        prepared.remote_backend_override,
+                                        &prepared.config,
+                                        prepared.sub_guard.clone(),
+                                        sub_events_tx.clone(),
+                                        false,
+                                        prepared.next_depth,
+                                    )) as SessionOpen<'_>,
+                                ),
                             ),
                         ),
                     ),
@@ -668,31 +768,34 @@ async fn execute_admitted_once(
             }
             // C11/C12: reuse a warm process when one has a free session slot.
             // Security invariant: prepared.tg_reply is always None so children never inherit it.
-            crate::accounts::with_parent_account(
-                prepared.parent_account.clone(),
-                crate::accounts::with_parent_account_policy(
-                    prepared.account_policy,
-                    crate::tools::tg_reply::with_tg_reply(
-                        prepared.tg_reply.clone(),
-                        crate::tools::knowledge::with_knowledge_sink(
-                            None,
-                            crate::tools::bug_report::with_bug_sink(
-                                prepared.bug_sink.clone(),
-                                crate::tools::inbox::with_inbox(
-                                    Some(Arc::clone(job_inbox)),
-                                    subagent_broker::with_escalation_context(
-                                        prepared.context.clone(),
-                                        crate::skills::with_skill_index(
-                                            prepared.skills.clone(),
-                                            Box::pin(AcpSession::connect_pooled(
-                                                &prepared.config,
-                                                prepared.sub_guard.clone(),
-                                                sub_events_tx,
-                                                &extra_env,
-                                                prepared.advisor.clone(),
-                                                prepared.primer.as_ref(),
-                                            ))
-                                                as SessionOpen<'_>,
+            crate::tools::agent_tracker::with_agent_tracker(
+                node.map(crate::tools::agent_tracker::AgentGuard::child_context),
+                crate::accounts::with_parent_account(
+                    prepared.parent_account.clone(),
+                    crate::accounts::with_parent_account_policy(
+                        prepared.account_policy,
+                        crate::tools::tg_reply::with_tg_reply(
+                            prepared.tg_reply.clone(),
+                            crate::tools::knowledge::with_knowledge_sink(
+                                None,
+                                crate::tools::bug_report::with_bug_sink(
+                                    prepared.bug_sink.clone(),
+                                    crate::tools::inbox::with_inbox(
+                                        Some(Arc::clone(job_inbox)),
+                                        subagent_broker::with_escalation_context(
+                                            prepared.context.clone(),
+                                            crate::skills::with_skill_index(
+                                                prepared.skills.clone(),
+                                                Box::pin(AcpSession::connect_pooled(
+                                                    &prepared.config,
+                                                    prepared.sub_guard.clone(),
+                                                    sub_events_tx,
+                                                    &extra_env,
+                                                    prepared.advisor.clone(),
+                                                    prepared.primer.as_ref(),
+                                                ))
+                                                    as SessionOpen<'_>,
+                                            ),
                                         ),
                                     ),
                                 ),
@@ -823,6 +926,14 @@ async fn execute_admitted_once(
     if active_account.is_some() {
         meta.account = active_account.clone();
     }
+    if let Some(node) = node {
+        node.set_session_info(
+            Some(&backend_label),
+            Some(&active_model),
+            Some(meta.account.as_deref()),
+        );
+        node.set_step_thinking();
+    }
 
     if let Some(job) = &bg_job {
         *harness_core::sync::lock_or_recover(&job.model, "subagent-job-model") =
@@ -875,18 +986,23 @@ async fn execute_admitted_once(
 
     let collected = Arc::new(Mutex::new(CollectedSubagentEvents::default()));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let collector_task = tokio::spawn(collect_events(
+    let node_handle = node.map(crate::tools::agent_tracker::AgentGuard::handle);
+    let collector_task = tokio::spawn(collect_events_tracked(
         sub_events_rx,
         Arc::clone(&collected),
         bg_job.clone(),
         stagger_gate,
         progress,
-        Approvals::new(binding),
+        Approvals::new(binding).with_tracker(node_handle.clone()),
+        node_handle,
         stop_rx,
     ));
 
     let started = Instant::now();
-    let prompt_fut = Box::pin(session.prompt(&effective_prompt));
+    let prompt_fut = Box::pin(crate::tools::agent_tracker::with_agent_tracker(
+        node.map(crate::tools::agent_tracker::AgentGuard::child_context),
+        session.prompt(&effective_prompt),
+    ));
     let prompt_result = match prepared.timeout_ms {
         Some(ms) => tokio::time::timeout(Duration::from_millis(ms), prompt_fut).await,
         None => Ok(prompt_fut.await),
@@ -898,6 +1014,9 @@ async fn execute_admitted_once(
             let _ = session.cancel().await;
             tokio::time::sleep(Duration::from_millis(20)).await;
             meta.account = session.account().or_else(|| meta.account.take());
+            if let Some(node) = node {
+                node.set_account(meta.account.as_deref());
+            }
             if let Some(job) = &bg_job {
                 *harness_core::sync::lock_or_recover(&job.account, "subagent-job-account") =
                     meta.account.clone();
@@ -926,6 +1045,9 @@ async fn execute_admitted_once(
             *used = session.usage_stats().total.since(&usage_before);
             tokio::time::sleep(Duration::from_millis(20)).await;
             meta.account = session.account().or_else(|| meta.account.take());
+            if let Some(node) = node {
+                node.set_account(meta.account.as_deref());
+            }
             if let Some(job) = &bg_job {
                 *harness_core::sync::lock_or_recover(&job.account, "subagent-job-account") =
                     meta.account.clone();
@@ -962,6 +1084,9 @@ async fn execute_admitted_once(
         Ok(Ok(stop_reason)) => {
             tokio::time::sleep(Duration::from_millis(20)).await;
             meta.account = session.account().or_else(|| meta.account.take());
+            if let Some(node) = node {
+                node.set_account(meta.account.as_deref());
+            }
             if let Some(job) = &bg_job {
                 *harness_core::sync::lock_or_recover(&job.account, "subagent-job-account") =
                     meta.account.clone();

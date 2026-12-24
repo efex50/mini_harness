@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harness_core::fleet::proto::FleetSteerMode;
+use harness_core::fleet::proto::{FleetSteerMode, SteerTaskResult};
 use harness_core::fleet::redact::redact_secrets;
 use harness_core::permission::PermissionMode;
 use serde_json::{Value, json};
@@ -18,13 +18,14 @@ use crate::fleet::task_history::TaskQuery;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::{MainAgentHub, MainApprovalMode, MainEvent};
 use crate::project_gate::GateHolder;
-use crate::projects::ProjectPermission;
+use crate::projects::{Project, ProjectPermission};
 use crate::provision::Origin;
 use crate::telegram::TelegramHub;
 use crate::telegram::accounts;
 use crate::telegram::acl::CHANNEL_TOKEN_PREFIX;
 use crate::telegram::acl_cmd;
 use crate::telegram::agent_approvals::{parse_required_level, post_agent_approval_card};
+use crate::telegram::agents_cmd;
 use crate::telegram::album;
 use crate::telegram::auth::TgPrincipal;
 use crate::telegram::bugs_cmd::{self, BugsCmdOutcome, BugsCommand};
@@ -71,6 +72,7 @@ pub enum ParsedCommand {
         group: Option<String>,
     },
     Tasks,
+    Agents,
     Task {
         id: String,
     },
@@ -154,6 +156,7 @@ impl TelegramCommand for ParsedCommand {
             ParsedCommand::Status => CommandKind::Status,
             ParsedCommand::Workers { .. } => CommandKind::Workers,
             ParsedCommand::Tasks => CommandKind::Tasks,
+            ParsedCommand::Agents => CommandKind::Agents,
             ParsedCommand::Task { .. } => CommandKind::Task,
             ParsedCommand::Approvals => CommandKind::Approvals,
             ParsedCommand::Token => CommandKind::Token,
@@ -283,6 +286,7 @@ fn required_level(cmd: &ParsedCommand) -> AdminLevel {
         | ParsedCommand::Status
         | ParsedCommand::Workers { .. }
         | ParsedCommand::Tasks
+        | ParsedCommand::Agents
         | ParsedCommand::Task { .. }
         | ParsedCommand::Token
         | ParsedCommand::Projects { .. } => AdminLevel::Viewer,
@@ -414,6 +418,7 @@ pub fn parse_message_command(
                 group: (!rest.is_empty()).then(|| rest.to_string()),
             },
             Some(CommandKind::Tasks) => ParsedCommand::Tasks,
+            Some(CommandKind::Agents) => ParsedCommand::Agents,
             Some(CommandKind::Task) => ParsedCommand::Task {
                 id: rest.to_string(),
             },
@@ -716,6 +721,7 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
                 )
                 .await;
         }
+        ParsedCommand::Agents => agents_cmd::handle(hub, &principal, reply_to).await,
         ParsedCommand::Tasks => {
             let tasks = hub.core.history.query(&TaskQuery {
                 limit: 10,
@@ -1976,6 +1982,196 @@ fn tg_steer_preview(text: &str) -> String {
     redact_secrets(&clipped)
 }
 
+struct ProjectSteerTarget<'a> {
+    project: &'a Project,
+    task_id: &'a str,
+    cross_holder: Option<&'a Value>,
+}
+
+async fn send_project_steer(
+    hub: &TelegramHub,
+    principal: &TgPrincipal,
+    target: &ProjectSteerTarget<'_>,
+    mode: FleetSteerMode,
+    from: &str,
+    text: &str,
+) -> Result<SteerTaskResult, String> {
+    let res = hub
+        .core
+        .fleet
+        .steer_task(
+            target.task_id,
+            mode,
+            from,
+            text,
+            CancelAuthority::AdminFull,
+            None,
+            Some(&target.project.worker_id),
+            None,
+        )
+        .await
+        .map_err(|(_, err)| redact_secrets(&err))?;
+
+    let preview = tg_steer_preview(text);
+    hub.core.audit.ok(
+        "tg.project.steer",
+        principal.audit_actor(),
+        Some(target.project.id.clone()),
+        json!({
+            "chat_id": principal.chat_id,
+            "thread_id": principal.thread_id,
+            "project_id": target.project.id,
+            "task_id": target.task_id,
+            "worker_id": target.project.worker_id,
+            "mode": tg_steer_mode_str(mode),
+            "effective_mode": tg_steer_mode_str(res.effective_mode),
+            "message_id": res.message_id,
+            "queue_len": res.queue_len,
+            "cross_holder": target.cross_holder.is_some(),
+            "holder": target.cross_holder,
+            "preview": preview,
+        }),
+    );
+    Ok(res)
+}
+
+fn format_promote_steer_reply(
+    hub: &TelegramHub,
+    project_id: Option<&str>,
+    promoted: usize,
+    skipped_attachments: usize,
+    failure: Option<(usize, &str)>,
+) -> String {
+    if let Some((returned, err)) = failure {
+        let err_html = hub.safe_html(err);
+        return match (project_id, promoted > 0, skipped_attachments > 0) {
+            (Some(pid), true, true) => format!(
+                "⚠️ Kuyruktaki {promoted} mesaj proje turuna yönlendirme (steer) olarak iletildi; {returned} mesaj iletilemediği için kuyruğa geri alındı, ekli {skipped_attachments} mesaj kuyrukta bırakıldı (proje: <code>{}</code>): {err_html}",
+                hub.safe_html(pid),
+            ),
+            (Some(pid), true, false) => format!(
+                "⚠️ Kuyruktaki {promoted} mesaj proje turuna yönlendirme (steer) olarak iletildi; {returned} mesaj iletilemediği için kuyruğa geri alındı (proje: <code>{}</code>): {err_html}",
+                hub.safe_html(pid),
+            ),
+            (_, false, true) => format!(
+                "❌ Steer iletilemedi (0 mesaj iletildi, {returned} mesaj kuyrukta kaldı, ekli {skipped_attachments} mesaj kuyrukta bırakıldı): {err_html}"
+            ),
+            (_, false, false) => format!(
+                "❌ Steer iletilemedi (0 mesaj iletildi, {returned} mesaj kuyrukta kaldı): {err_html}"
+            ),
+            (None, true, true) => format!(
+                "⚠️ Kuyruktaki {promoted} mesaj çalışan tura iletildi; {returned} mesaj kuyruğa geri alındı, ekli {skipped_attachments} mesaj kuyrukta bırakıldı: {err_html}"
+            ),
+            (None, true, false) => format!(
+                "⚠️ Kuyruktaki {promoted} mesaj çalışan tura iletildi; {returned} mesaj kuyruğa geri alındı: {err_html}"
+            ),
+        };
+    }
+
+    match (project_id, promoted, skipped_attachments) {
+        (_, 0, 0) => "Kuyrukta bekleyen mesaj yok.".to_string(),
+        (_, 0, skipped) => {
+            format!("📎 0 mesaj yönlendirildi; ekli {skipped} mesaj kuyrukta bırakıldı.")
+        }
+        (Some(pid), count, 0) => format!(
+            "⚡ Kuyruktaki {count} mesaj proje turuna yönlendirme (steer) olarak iletildi (proje: <code>{}</code>).",
+            hub.safe_html(pid),
+        ),
+        (Some(pid), count, skipped) => format!(
+            "⚡ Kuyruktaki {count} mesaj proje turuna yönlendirme (steer) olarak iletildi (proje: <code>{}</code>); ekli {skipped} mesaj kuyrukta bırakıldı.",
+            hub.safe_html(pid),
+        ),
+        (None, count, 0) => {
+            format!("⚡ Kuyruktaki {count} mesaj çalışan tura yönlendirme (steer) olarak iletildi.")
+        }
+        (None, count, skipped) => format!(
+            "⚡ Kuyruktaki {count} mesaj çalışan tura yönlendirme (steer) olarak iletildi; ekli {skipped} mesaj kuyrukta bırakıldı."
+        ),
+    }
+}
+
+async fn steer_queued_project(
+    hub: &Arc<TelegramHub>,
+    principal: &TgPrincipal,
+    reply_to: Option<i64>,
+    project: &Project,
+    target: Option<(&str, Option<&Value>)>,
+    holder_exists: bool,
+) {
+    let html = if let Some((task_id, cross_holder)) = target {
+        let (mut guard, skipped_attachments) =
+            project_route::take_queued_for_steer(hub, principal, &project.id);
+        if guard.is_empty() {
+            format_promote_steer_reply(hub, Some(&project.id), 0, skipped_attachments, None)
+        } else {
+            let steer_target = ProjectSteerTarget {
+                project,
+                task_id,
+                cross_holder,
+            };
+            let mut delivered = 0usize;
+            let mut failure: Option<String> = None;
+            while let Some((sender_principal, text)) = guard.next_candidate() {
+                let from = format!("telegram:{}", sender_principal.user_name);
+                match send_project_steer(
+                    hub,
+                    principal,
+                    &steer_target,
+                    FleetSteerMode::Steer,
+                    &from,
+                    text,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        delivered += 1;
+                        guard.mark_delivered();
+                    }
+                    Err(err) => {
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+            let returned = guard.finish();
+            format_promote_steer_reply(
+                hub,
+                Some(&project.id),
+                delivered,
+                skipped_attachments,
+                failure.as_deref().map(|err| (returned, err)),
+            )
+        }
+    } else {
+        let (text_count, media_count) =
+            project_route::queued_steer_counts(hub, principal, &project.id);
+        if text_count == 0 {
+            format_promote_steer_reply(hub, Some(&project.id), 0, media_count, None)
+        } else if holder_exists {
+            if media_count > 0 {
+                format!(
+                    "⏳ Proje aktif ancak çalışan worker görevi henüz başlamadı; {text_count} mesaj ve ekli {media_count} mesaj kuyrukta bekliyor."
+                )
+            } else {
+                format!(
+                    "⏳ Proje aktif ancak çalışan worker görevi henüz başlamadı; {text_count} mesaj kuyrukta bekliyor."
+                )
+            }
+        } else if media_count > 0 {
+            format!(
+                "❌ Steer iletilemedi: şu an çalışan bir proje turu yok ({text_count} mesaj ve ekli {media_count} mesaj kuyrukta kaldı)."
+            )
+        } else {
+            format!(
+                "❌ Steer iletilemedi: şu an çalışan bir proje turu yok ({text_count} mesaj kuyrukta kaldı)."
+            )
+        }
+    };
+    let _ = hub
+        .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
+        .await;
+}
+
 async fn try_steer_project_route(
     hub: &Arc<TelegramHub>,
     principal: &TgPrincipal,
@@ -1999,6 +2195,18 @@ async fn try_steer_project_route(
     let project_id = if personal {
         let pid = user_workspace::project_id(principal.user_id);
         if hub.core.fleet.projects.get(&pid).is_none() {
+            if trimmed.is_empty() {
+                let _ = hub
+                    .send_html(
+                        principal.chat_id,
+                        principal.thread_id,
+                        reply_to,
+                        "Kuyrukta bekleyen mesaj yok.".to_string(),
+                        None,
+                    )
+                    .await;
+                return ProjectSteerDispatch::Handled;
+            }
             let hub_clone = Arc::clone(hub);
             let principal_clone = principal.clone();
             let msg_clone = msg.clone();
@@ -2083,28 +2291,11 @@ async fn try_steer_project_route(
             && t.owner_chat_key == chat_key
     });
 
-    let (target_task_id, cross_holder) = if let Some(active) = own_active {
-        (active.task_id, None)
-    } else {
-        let Some(holder) = hub.core.fleet.project_gate.holder(&project.id) else {
-            let hub_clone = Arc::clone(hub);
-            let principal_clone = principal.clone();
-            let msg_clone = msg.clone();
-            let prompt_owned = trimmed.to_string();
-            let project_id_owned = project.id.clone();
-            tokio::spawn(async move {
-                project_route::route(
-                    &hub_clone,
-                    principal_clone,
-                    vec![msg_clone],
-                    prompt_owned,
-                    project_id_owned,
-                )
-                .await;
-            });
-            return ProjectSteerDispatch::Handled;
-        };
-
+    let mut holder_exists = own_active.is_some();
+    let resolved_target = if let Some(active) = own_active {
+        Some((active.task_id, None))
+    } else if let Some(holder) = hub.core.fleet.project_gate.holder(&project.id) {
+        holder_exists = true;
         if principal.level < AdminLevel::Admin {
             hub.core.audit.denied(
                 "tg.denied",
@@ -2129,7 +2320,7 @@ async fn try_steer_project_route(
             return ProjectSteerDispatch::Handled;
         }
 
-        let resolved = match &holder {
+        match &holder {
             GateHolder::Telegram { chat_id, thread_id } => hub
                 .active_project_task((*chat_id, *thread_id))
                 .filter(|t| t.project_id == project.id && t.worker_id == project.worker_id)
@@ -2140,11 +2331,11 @@ async fn try_steer_project_route(
                 .map(|t| {
                     (
                         t.task_id,
-                        json!({
+                        Some(json!({
                             "kind": "telegram",
                             "chat_id": chat_id,
                             "thread_id": thread_id,
-                        }),
+                        })),
                     )
                 }),
             GateHolder::MainHandoff { turn_id } => hub
@@ -2156,67 +2347,72 @@ async fn try_steer_project_route(
                 .map(|t| {
                     (
                         t.task_id,
-                        json!({
+                        Some(json!({
                             "kind": "main_handoff",
                             "handoff_id": turn_id,
-                        }),
+                        })),
                     )
                 }),
-        };
-        let Some((task_id, holder_detail)) = resolved else {
-            let _ = hub
-                .send_html(
-                    principal.chat_id,
-                    principal.thread_id,
-                    reply_to,
-                    "⏳ Proje aktif ancak çalışan worker görevi henüz başlamadı; biraz sonra tekrar deneyin.".to_string(),
-                    None,
-                )
-                .await;
-            return ProjectSteerDispatch::Handled;
-        };
-        (task_id, Some(holder_detail))
+        }
+    } else if !trimmed.is_empty() {
+        let hub_clone = Arc::clone(hub);
+        let principal_clone = principal.clone();
+        let msg_clone = msg.clone();
+        let prompt_owned = trimmed.to_string();
+        let project_id_owned = project.id.clone();
+        tokio::spawn(async move {
+            project_route::route(
+                &hub_clone,
+                principal_clone,
+                vec![msg_clone],
+                prompt_owned,
+                project_id_owned,
+            )
+            .await;
+        });
+        return ProjectSteerDispatch::Handled;
+    } else {
+        None
+    };
+
+    if trimmed.is_empty() {
+        let target_ref = resolved_target
+            .as_ref()
+            .map(|(task_id, cross_holder)| (task_id.as_str(), cross_holder.as_ref()));
+        steer_queued_project(
+            hub,
+            principal,
+            reply_to,
+            &project,
+            target_ref,
+            holder_exists,
+        )
+        .await;
+        return ProjectSteerDispatch::Handled;
+    }
+
+    let Some((target_task_id, cross_holder)) = resolved_target else {
+        let _ = hub
+            .send_html(
+                principal.chat_id,
+                principal.thread_id,
+                reply_to,
+                "⏳ Proje aktif ancak çalışan worker görevi henüz başlamadı; biraz sonra tekrar deneyin.".to_string(),
+                None,
+            )
+            .await;
+        return ProjectSteerDispatch::Handled;
     };
 
     let from = format!("telegram:{}", principal.user_name);
-    match hub
-        .core
-        .fleet
-        .steer_task(
-            &target_task_id,
-            mode,
-            &from,
-            trimmed,
-            CancelAuthority::AdminFull,
-            None,
-            Some(&project.worker_id),
-            None,
-        )
-        .await
-    {
+    let steer_target = ProjectSteerTarget {
+        project: &project,
+        task_id: &target_task_id,
+        cross_holder: cross_holder.as_ref(),
+    };
+    let html = match send_project_steer(hub, principal, &steer_target, mode, &from, trimmed).await {
         Ok(res) => {
-            let preview = tg_steer_preview(trimmed);
-            hub.core.audit.ok(
-                "tg.project.steer",
-                principal.audit_actor(),
-                Some(project.id.clone()),
-                json!({
-                    "chat_id": principal.chat_id,
-                    "thread_id": principal.thread_id,
-                    "project_id": project.id,
-                    "task_id": target_task_id,
-                    "worker_id": project.worker_id,
-                    "mode": tg_steer_mode_str(mode),
-                    "effective_mode": tg_steer_mode_str(res.effective_mode),
-                    "message_id": res.message_id,
-                    "queue_len": res.queue_len,
-                    "cross_holder": cross_holder.is_some(),
-                    "holder": cross_holder,
-                    "preview": preview,
-                }),
-            );
-            let html = if mode == FleetSteerMode::Interrupt
-                && res.effective_mode == FleetSteerMode::Interrupt
+            if mode == FleetSteerMode::Interrupt && res.effective_mode == FleetSteerMode::Interrupt
             {
                 format!(
                     "⚡ Proje mesajı en öne alındı, çalışan tur durduruluyor (proje: <code>{}</code>, id=<code>{}</code>).",
@@ -2230,24 +2426,13 @@ async fn try_steer_project_route(
                     res.message_id,
                     res.queue_len,
                 )
-            };
-            let _ = hub
-                .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
-                .await;
+            }
         }
-        Err((_, err)) => {
-            let safe = redact_secrets(&err);
-            let _ = hub
-                .send_html(
-                    principal.chat_id,
-                    principal.thread_id,
-                    reply_to,
-                    format!("❌ Steer iletilemedi: {}", hub.safe_html(&safe)),
-                    None,
-                )
-                .await;
-        }
-    }
+        Err(safe) => format!("❌ Steer iletilemedi: {}", hub.safe_html(&safe)),
+    };
+    let _ = hub
+        .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
+        .await;
     ProjectSteerDispatch::Handled
 }
 
@@ -2259,18 +2444,6 @@ async fn handle_steer(
     text: String,
 ) {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        let _ = hub
-            .send_html(
-                principal.chat_id,
-                principal.thread_id,
-                reply_to,
-                "Usage: <code>/steer &lt;mesaj&gt;</code> — çalışan tura anında yönlendirme mesajı iletir.".to_string(),
-                None,
-            )
-            .await;
-        return;
-    }
     if matches!(
         try_steer_project_route(
             hub,
@@ -2283,6 +2456,53 @@ async fn handle_steer(
         .await,
         ProjectSteerDispatch::Handled
     ) {
+        return;
+    }
+    if trimmed.is_empty() {
+        let html = if let Some(main) = routed_main(hub) {
+            let outcome = main.promote_queued_to_steer();
+            if outcome.promoted > 0 {
+                hub.core.audit.ok(
+                    "tg.agent.steer",
+                    principal.audit_actor(),
+                    None,
+                    json!({
+                        "chat_id": principal.chat_id,
+                        "route": "main",
+                        "outcome": "promoted",
+                        "count": outcome.promoted,
+                        "skipped_attachments": outcome.skipped_attachments,
+                    }),
+                );
+            }
+            format_promote_steer_reply(
+                hub,
+                None,
+                outcome.promoted,
+                outcome.skipped_attachments,
+                None,
+            )
+        } else {
+            let chat_key = (principal.chat_id, principal.thread_id);
+            let promoted = hub.sessions.promote_queued_for_chat(chat_key);
+            if !promoted.is_empty() {
+                hub.core.audit.ok(
+                    "tg.agent.steer",
+                    principal.audit_actor(),
+                    None,
+                    json!({
+                        "chat_id": principal.chat_id,
+                        "route": "session",
+                        "outcome": "promoted",
+                        "count": promoted.len(),
+                    }),
+                );
+            }
+            format_promote_steer_reply(hub, None, promoted.len(), 0, None)
+        };
+        let _ = hub
+            .send_html(principal.chat_id, principal.thread_id, reply_to, html, None)
+            .await;
         return;
     }
     if let Some(main) = routed_main(hub) {

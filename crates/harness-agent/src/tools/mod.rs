@@ -1,3 +1,4 @@
+pub mod agent_tracker;
 pub mod browser;
 pub mod bug_report;
 pub mod container;
@@ -17,6 +18,10 @@ pub mod tg_reply;
 pub mod web;
 
 // The explicit agent catalog and the local `browser` and `web` modules shadow the core glob.
+pub use agent_tracker::{
+    AgentGuard, AgentNodeHandle, AgentStep, AgentTracker, AgentTrackerContext,
+    current_agent_tracker, with_agent_tracker,
+};
 pub use bug_report::{BUG_REPORT_TOOL, BugFuture, BugReport, BugSink};
 pub use descriptor::{
     AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, EXTRA_TOOL_NAMES,

@@ -86,7 +86,7 @@ define_commands! {
     Steer => {
         name: "steer",
         menu: true,
-        description: "Calisan tura aninda yonlendirme mesaji ilet",
+        description: "Calisan tura aninda mesaj ilet (metinsiz: kuyruktaki mesajlari tura aktar)",
     },
     Interrupt => {
         name: "interrupt",
@@ -205,6 +205,11 @@ define_commands! {
         menu: false,
         description: "List active and recent tasks",
     },
+    Agents => {
+        name: "agents",
+        menu: true,
+        description: "Calisan ajanlari, adimlarini ve takilmalari goster",
+    },
     Task => {
         name: "task",
         menu: false,
@@ -312,7 +317,7 @@ mod tests {
     #[test]
     fn menu_commands_pass_bot_command_validation() {
         let menu = menu_commands();
-        assert_eq!(menu.len(), 24);
+        assert_eq!(menu.len(), 25);
         BotCommand::validate_list(&menu).unwrap();
 
         let names: Vec<&str> = menu.iter().map(|c| c.command.as_str()).collect();
@@ -343,6 +348,7 @@ mod tests {
                 "users",
                 "user_token",
                 "user_agent",
+                "agents",
             ]
         );
     }

@@ -8,6 +8,7 @@ mod acl_cmd;
 pub(crate) mod acl_target;
 mod activation;
 pub(crate) mod agent_approvals;
+pub(crate) mod agents_cmd;
 mod album;
 pub mod auth;
 pub(crate) mod bugs_cmd;

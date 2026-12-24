@@ -1142,7 +1142,7 @@
       "name": "schedule"
     },
     {
-      "description": "Read-only server diagnostics: overview and worker health (default when `action` is omitted), a worker's log tail, one handoff's details, or the configured design panels and installed backends.",
+      "description": "Read-only server diagnostics: overview and worker health (default when `action` is omitted), a worker's log tail, one handoff's details, the configured design panels and installed backends, or live running agents.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1151,7 +1151,8 @@
               "overview",
               "worker_logs",
               "handoff_detail",
-              "config"
+              "config",
+              "agents"
             ],
             "type": "string"
           },

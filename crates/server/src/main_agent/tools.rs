@@ -384,11 +384,13 @@ const DIAGNOSTICS_ACTION_OVERVIEW: &str = "overview";
 const DIAGNOSTICS_ACTION_WORKER_LOGS: &str = "worker_logs";
 const DIAGNOSTICS_ACTION_HANDOFF_DETAIL: &str = "handoff_detail";
 const DIAGNOSTICS_ACTION_CONFIG: &str = "config";
+const DIAGNOSTICS_ACTION_AGENTS: &str = "agents";
 pub(crate) const DIAGNOSTICS_ACTIONS: &[&str] = &[
     DIAGNOSTICS_ACTION_OVERVIEW,
     DIAGNOSTICS_ACTION_WORKER_LOGS,
     DIAGNOSTICS_ACTION_HANDOFF_DETAIL,
     DIAGNOSTICS_ACTION_CONFIG,
+    DIAGNOSTICS_ACTION_AGENTS,
 ];
 const DIAGNOSTICS_DEFAULT_LOG_LIMIT: u64 = 50;
 const DIAGNOSTICS_MAX_LOG_LIMIT: u64 = 200;
@@ -686,7 +688,7 @@ pub(crate) fn diagnostics_schema() -> Value {
             schema(
                 "diagnostics",
                 &format!(
-                    "Read-only server diagnostics: {DIAGNOSTICS_ACTION_OVERVIEW} and worker health (default when `action` is omitted), a worker's log tail, one handoff's details, or the configured design panels and installed backends."
+                    "Read-only server diagnostics: {DIAGNOSTICS_ACTION_OVERVIEW} and worker health (default when `action` is omitted), a worker's log tail, one handoff's details, the configured design panels and installed backends, or live running {DIAGNOSTICS_ACTION_AGENTS}."
                 ),
                 DIAGNOSTICS_ACTIONS,
                 json!({
@@ -1909,6 +1911,7 @@ impl MainAgentHub {
                     "telegram": self.core.telegram_hub().is_some(),
                 }))
             }
+            DIAGNOSTICS_ACTION_AGENTS => bounded(&json!(self.core.live_agents_tree())),
             other => bail!(
                 "unknown diagnostics action `{other}`; valid actions: {}",
                 DIAGNOSTICS_ACTIONS.join(", ")
@@ -4019,6 +4022,10 @@ mod tests {
             required_approval("diagnostics", &json!({ "action": "overview" })),
             None
         );
+        assert_eq!(
+            required_approval("diagnostics", &json!({ "action": "agents" })),
+            None
+        );
         assert_eq!(required_approval("skill_read", &json!({})), None);
         assert_eq!(required_approval("ask_human", &json!({})), None);
 
@@ -4490,6 +4497,7 @@ mod tests {
             ..Default::default()
         };
         let hub = MainAgentHub::new(state.admin_core(), cfg, options).unwrap();
+        state.set_main_hub(Arc::clone(&hub));
 
         let secret_mht = "mht_deadbeef00112233445566778899aabb";
         let secret_ghp = "ghp_supersecretgithubtoken1234567890";
@@ -4748,13 +4756,28 @@ mod tests {
                 > 4096
         );
 
+        // `diagnostics` `agents` returns bounded redacted JSON of live agents.
+        let agents_out = hub
+            .call_tool("diagnostics", &json!({ "action": "agents" }), None)
+            .await
+            .unwrap();
+        let agents_json: Value = serde_json::from_str(&agents_out).unwrap();
+        assert_eq!(agents_json["main"]["role"], "main");
+        assert!(agents_json["tasks"].is_array());
+
         // Unknown `diagnostics` action lists all valid actions.
         let bad_diag = hub
             .call_tool("diagnostics", &json!({ "action": "bogus" }), None)
             .await
             .unwrap_err()
             .to_string();
-        for valid in ["overview", "worker_logs", "handoff_detail", "config"] {
+        for valid in [
+            "overview",
+            "worker_logs",
+            "handoff_detail",
+            "config",
+            "agents",
+        ] {
             assert!(bad_diag.contains(valid), "{bad_diag}");
         }
     }

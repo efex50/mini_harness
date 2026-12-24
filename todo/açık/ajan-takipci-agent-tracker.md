@@ -34,9 +34,10 @@ Her düğüm için izlenecek alanlar:
 
 ## Yapılacaklar / Doğrulama
 
-- [ ] Worker → Server telemetri/heartbeat akışında aktif subagent düğümlerinin (`role`, `backend`, `model`, `active_account`, `current_tool`/`step`, `elapsed`, `last_activity_at`, `parent_id`) canlı raporlanması.
-- [ ] Sunucu tarafında `Main Agent → Handoff / Middle Manager → subagents` ağacını ve stall tespitini üreten merkezi snapshot/registry katmanının eklenmesi.
-- [ ] `diagnostics(action="agents")` MCP eyleminin eklenmesi, politika kontrolü ve `tool_schemas.json` şema snapshot testlerinin güncellenmesi.
-- [ ] Telegram `/agents` (veya zenginleştirilmiş `/tasks`) komutunun eklenmesi ve yetkilendirme/redaksiyon kontrollerinin doğrulanması.
-- [ ] Admin API uç noktası ile Neovim Admin TUI (`crates/client/nvim/dashboard/`) üzerinde canlı ajan ağacı görünümünün eklenmesi.
-- [ ] Birim ve entegrasyon testleri (ebeveyn-çocuk ağacı birleştirme, stall tespiti, şema snapshot'ı, gizli bilgi redaksiyonu) ile doğrulama.
+- [x] Worker → Server telemetri/heartbeat akışında aktif subagent düğümlerinin (`role`, `backend`, `model`, `active_account`, `current_tool`/`step`, `elapsed`, `last_activity_at`, `parent_id`) canlı raporlanması.
+- [x] Sunucu tarafında `Main Agent → Handoff / Middle Manager → subagents` ağacını ve stall tespitini üreten merkezi snapshot/registry katmanının eklenmesi.
+- [x] `diagnostics(action="agents")` MCP eyleminin eklenmesi, politika kontrolü ve `tool_schemas.json` şema snapshot testlerinin güncellenmesi.
+- [x] Telegram `/agents` (veya zenginleştirilmiş `/tasks`) komutunun eklenmesi ve yetkilendirme/redaksiyon kontrollerinin doğrulanması.
+- [x] Admin API uç noktası (`GET /api/agents`).
+- [ ] Neovim Admin TUI (`crates/client/nvim/dashboard/`) üzerinde canlı ajan ağacı görünümü.
+- [x] Birim ve entegrasyon testleri (ebeveyn-çocuk ağacı birleştirme, stall tespiti, şema snapshot'ı, gizli bilgi redaksiyonu) ile doğrulama.

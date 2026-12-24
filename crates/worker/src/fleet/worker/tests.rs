@@ -5315,3 +5315,279 @@ fn files_write_with_subdir_cannot_leave_it_through_a_symlink() {
     };
     assert!(msg.contains("without `..`"), "{msg}");
 }
+
+#[test]
+fn agents_snapshot_serde_round_trip_and_missing_optional_fields() {
+    use harness_core::fleet::proto::{AgentNode, AgentsSnapshot, MAX_AGENT_NODES, METHOD_AGENTS};
+
+    assert_eq!(METHOD_AGENTS, "fleet/agents");
+    assert_eq!(MAX_AGENT_NODES, 64);
+
+    let minimal_json = r#"{"id":"manager","role":"middle_manager"}"#;
+    let minimal: AgentNode = serde_json::from_str(minimal_json).unwrap();
+    assert_eq!(minimal.id, "manager");
+    assert_eq!(minimal.parent_id, None);
+    assert_eq!(minimal.role, "middle_manager");
+    assert_eq!(minimal.backend, "");
+    assert_eq!(minimal.model, None);
+    assert_eq!(minimal.account, None);
+    assert_eq!(minimal.current_tool, None);
+    assert_eq!(minimal.step, None);
+    assert!(!minimal.finished);
+    assert_eq!(minimal.elapsed_ms, 0);
+    assert_eq!(minimal.idle_ms, 0);
+
+    let minimal_ser = serde_json::to_value(&minimal).unwrap();
+    assert!(minimal_ser.get("parent_id").is_none());
+    assert!(minimal_ser.get("model").is_none());
+    assert!(minimal_ser.get("account").is_none());
+    assert!(minimal_ser.get("current_tool").is_none());
+    assert!(minimal_ser.get("step").is_none());
+
+    let snap = AgentsSnapshot {
+        task_id: "task-serde".to_string(),
+        nodes: vec![
+            minimal,
+            AgentNode {
+                id: "sub-1".to_string(),
+                parent_id: Some("manager".to_string()),
+                role: "coder".to_string(),
+                backend: "claude".to_string(),
+                model: Some("sonnet".to_string()),
+                account: Some("acct-a".to_string()),
+                current_tool: Some("edit".to_string()),
+                step: Some("tool".to_string()),
+                finished: false,
+                elapsed_ms: 420,
+                idle_ms: 15,
+            },
+        ],
+    };
+    let encoded = serde_json::to_string(&snap).unwrap();
+    let decoded: AgentsSnapshot = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, snap);
+}
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn agents_reporter_debounces_bursts_heartbeats_when_idle_and_stops_cleanly() {
+    use harness_agent::tools::agent_tracker::AgentTracker;
+    use harness_core::fleet::proto::{AgentsSnapshot, METHOD_AGENTS};
+
+    assert_eq!(fleet_task::AGENTS_DEBOUNCE, Duration::from_secs(2));
+    assert_eq!(fleet_task::AGENTS_HEARTBEAT, Duration::from_secs(15));
+
+    let (w_stream, s_stream) = tokio::io::duplex(64 * 1024);
+    let (w_read, w_write) = tokio::io::split(w_stream);
+    let (s_read, s_write) = tokio::io::split(s_stream);
+    let (w_rpc, _w_req, _w_notif) = RpcClient::spawn(w_read, w_write);
+    let (_s_rpc, _s_req, mut s_notif) = RpcClient::spawn(s_read, s_write);
+
+    let tracker = AgentTracker::new("t-rep");
+    let manager =
+        tracker.register_manager("middle_manager", "claude", Some("opus"), Some("acct-1"));
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let reporter_task = tokio::spawn(fleet_task::run_agents_reporter_with_intervals(
+        w_rpc,
+        Arc::clone(&tracker),
+        stop_rx,
+        Duration::from_millis(80),
+        Duration::from_millis(240),
+    ));
+
+    // Initial snapshot arrives immediately on startup.
+    let first = tokio::time::timeout(Duration::from_secs(1), s_notif.recv())
+        .await
+        .expect("initial fleet/agents notification")
+        .expect("notification stream open");
+    assert_eq!(first.method, METHOD_AGENTS);
+    let first_snap: AgentsSnapshot = serde_json::from_value(first.params).unwrap();
+    assert_eq!(first_snap.task_id, "t-rep");
+    assert_eq!(first_snap.nodes.len(), 1);
+    assert_eq!(first_snap.nodes[0].id, "manager");
+    assert_eq!(first_snap.nodes[0].role, "middle_manager");
+    assert_eq!(first_snap.nodes[0].account.as_deref(), Some("acct-1"));
+
+    // Rapid burst of updates within the debounce window coalesces into a single snapshot.
+    manager.set_session_info(Some("claude"), Some("opus-4"), Some(Some("acct-2")));
+    manager.tool_started("subagent");
+    let child =
+        tracker.register_subagent(Some(manager.id()), "coder", "codex", Some("gpt-5"), None);
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), s_notif.recv())
+            .await
+            .is_err(),
+        "debounce must suppress immediate flood notifications"
+    );
+
+    let second = tokio::time::timeout(Duration::from_secs(1), s_notif.recv())
+        .await
+        .expect("debounced fleet/agents notification")
+        .expect("notification stream open");
+    assert_eq!(second.method, METHOD_AGENTS);
+    let second_snap: AgentsSnapshot = serde_json::from_value(second.params).unwrap();
+    assert_eq!(second_snap.nodes.len(), 2);
+    let mgr_node = second_snap
+        .nodes
+        .iter()
+        .find(|n| n.id == "manager")
+        .unwrap();
+    assert_eq!(mgr_node.account.as_deref(), Some("acct-2"));
+    assert_eq!(mgr_node.current_tool.as_deref(), Some("subagent"));
+    assert_eq!(mgr_node.step.as_deref(), Some("tool"));
+    let child_node = second_snap
+        .nodes
+        .iter()
+        .find(|n| n.id == child.id())
+        .unwrap();
+    assert_eq!(child_node.parent_id.as_deref(), Some("manager"));
+    assert_eq!(child_node.role, "coder");
+
+    // When nothing further changes, a heartbeat notification is sent on schedule.
+    let heartbeat = tokio::time::timeout(Duration::from_secs(1), s_notif.recv())
+        .await
+        .expect("idle heartbeat notification")
+        .expect("notification stream open");
+    assert_eq!(heartbeat.method, METHOD_AGENTS);
+    let hb_snap: AgentsSnapshot = serde_json::from_value(heartbeat.params).unwrap();
+    assert_eq!(hb_snap.nodes.len(), 2);
+
+    drop(child);
+    let _ = stop_tx.send(true);
+    tokio::time::timeout(Duration::from_millis(500), reporter_task)
+        .await
+        .expect("reporter stops promptly when signalled")
+        .expect("reporter task must not panic");
+}
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn fleet_event_pump_feeds_manager_node_and_waiting_step() {
+    use harness_agent::tools::agent_tracker::AgentTracker;
+    use tokio::sync::oneshot;
+
+    let (w_stream, s_stream) = tokio::io::duplex(64 * 1024);
+    let (w_read, w_write) = tokio::io::split(w_stream);
+    let (s_read, s_write) = tokio::io::split(s_stream);
+    let (w_rpc, _w_req, _w_notif) = RpcClient::spawn(w_read, w_write);
+    let (_s_rpc, mut s_req, mut s_notif) = RpcClient::spawn(s_read, s_write);
+
+    let tracker = AgentTracker::new("t-pump");
+    let manager = tracker.register_manager("middle_manager", "claude", None, None);
+    let mut rev_rx = tracker.subscribe();
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let pump_task = tokio::spawn(fleet_task::pump_fleet_events(
+        ev_rx,
+        w_rpc,
+        "t-pump".to_string(),
+        WorkerLog::new(),
+        false,
+        true,
+        5,
+        manager.handle(),
+    ));
+
+    // Hidden thought still promotes starting -> thinking without leaking thought text.
+    ev_tx
+        .send(HarnessEvent::ThoughtChunk("private reasoning".to_string()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), rev_rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracker.snapshot()[0].step.as_deref(), Some("thinking"));
+
+    ev_tx
+        .send(HarnessEvent::ToolCall {
+            id: "c1".to_string(),
+            title: "mcp__mini-harness__read(path=\"/secret/file\")".to_string(),
+            status: "in_progress".to_string(),
+        })
+        .unwrap();
+    ev_tx
+        .send(HarnessEvent::Status(
+            "Remote account switched from `acct-old` to `acct-remote` (claude)".to_string(),
+        ))
+        .unwrap();
+    ev_tx
+        .send(HarnessEvent::Status(
+            "Model changed to claude-opus-4-6".to_string(),
+        ))
+        .unwrap();
+
+    // Expect ToolCall -> fleet/event notification (ThoughtChunk was skipped by show_thoughts=false).
+    let tool_notif = tokio::time::timeout(Duration::from_secs(1), s_notif.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool_notif.method, "fleet/event");
+
+    // PermissionPrompt holds step at "waiting" while server request is unanswered.
+    let (reply_tx, reply_rx) = oneshot::channel();
+    ev_tx
+        .send(HarnessEvent::PermissionPrompt(PendingPermission {
+            title: "edit".to_string(),
+            kind: Some("edit".to_string()),
+            summary: "edit file".to_string(),
+            options: vec![PermissionOption {
+                option_id: "opt-1".to_string(),
+                name: "Allow once".to_string(),
+                kind: "allow_once".to_string(),
+            }],
+            input: Value::Null,
+            reply: reply_tx,
+        }))
+        .unwrap();
+
+    let req = tokio::time::timeout(Duration::from_secs(1), s_req.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(req.method, "fleet/permission_request");
+    {
+        let snap = tracker.snapshot();
+        assert_eq!(snap[0].step.as_deref(), Some("waiting"));
+        assert_eq!(snap[0].current_tool.as_deref(), Some("read"));
+        assert_eq!(snap[0].account.as_deref(), Some("acct-remote"));
+        assert_eq!(snap[0].model.as_deref(), Some("claude-opus-4-6"));
+    }
+
+    req.responder
+        .ok(json!({ "decision": "allow" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), reply_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        PermissionDecision::SelectOption("opt-1".to_string())
+    );
+
+    ev_tx
+        .send(HarnessEvent::HarnessToolExecuted {
+            name: "read".to_string(),
+            summary: "secret output".to_string(),
+            is_error: false,
+        })
+        .unwrap();
+    drop(ev_tx);
+    tokio::time::timeout(Duration::from_secs(1), pump_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The spawned approval task drops its WaitingGuard right after sending the reply.
+    while tracker.snapshot()[0].step.as_deref() != Some("thinking") {
+        tokio::time::timeout(Duration::from_secs(1), rev_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let final_snap = tracker.snapshot();
+    assert_eq!(final_snap[0].current_tool, None);
+    assert_eq!(final_snap[0].step.as_deref(), Some("thinking"));
+}

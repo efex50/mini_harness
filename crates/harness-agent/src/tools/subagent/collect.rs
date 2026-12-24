@@ -10,13 +10,28 @@ pub(super) struct CollectedSubagentEvents {
 
 /// Collects subagent events until told to stop, then hands the channel back so a pooled
 /// session can keep using it.
+#[cfg(test)]
 pub(super) async fn collect_events(
+    rx: mpsc::UnboundedReceiver<HarnessEvent>,
+    collected: Arc<Mutex<CollectedSubagentEvents>>,
+    bg: Option<Arc<BackgroundSubagentJob>>,
+    gate: Option<Arc<StaggerGate>>,
+    progress: Option<ProgressEmitter>,
+    approvals: Approvals,
+    stop: tokio::sync::oneshot::Receiver<()>,
+) -> mpsc::UnboundedReceiver<HarnessEvent> {
+    collect_events_tracked(rx, collected, bg, gate, progress, approvals, None, stop).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn collect_events_tracked(
     mut rx: mpsc::UnboundedReceiver<HarnessEvent>,
     collected: Arc<Mutex<CollectedSubagentEvents>>,
     bg: Option<Arc<BackgroundSubagentJob>>,
     gate: Option<Arc<StaggerGate>>,
     mut progress: Option<ProgressEmitter>,
     mut approvals: Approvals,
+    tracker: Option<crate::tools::agent_tracker::AgentNodeHandle>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> mpsc::UnboundedReceiver<HarnessEvent> {
     loop {
@@ -25,12 +40,13 @@ pub(super) async fn collect_events(
             ev = rx.recv() => match ev {
                 Some(HarnessEvent::PermissionPrompt(pending)) => approvals.escalate(pending),
                 Some(event) => {
-                    handle_collected_event(
+                    handle_collected_event_tracked(
                         event,
                         &collected,
                         bg.as_deref(),
                         gate.as_deref(),
                         progress.as_mut(),
+                        tracker.as_ref(),
                     )
                     .await;
                 }
@@ -54,12 +70,13 @@ pub(super) async fn collect_events(
             _ = &mut stop => {
                 while let Ok(event) = rx.try_recv() {
                     // A prompt arriving after the turn is dropped, which rejects it.
-                    handle_collected_event(
+                    handle_collected_event_tracked(
                         event,
                         &collected,
                         bg.as_deref(),
                         gate.as_deref(),
                         progress.as_mut(),
+                        tracker.as_ref(),
                     )
                     .await;
                 }
@@ -78,6 +95,7 @@ pub(super) async fn collect_events(
 pub(super) struct Approvals {
     pub(super) binding: EscalationBinding,
     pub(super) tasks: tokio::task::JoinSet<()>,
+    pub(super) tracker: Option<crate::tools::agent_tracker::AgentNodeHandle>,
 }
 
 impl Approvals {
@@ -85,7 +103,16 @@ impl Approvals {
         Self {
             binding,
             tasks: tokio::task::JoinSet::new(),
+            tracker: None,
         }
+    }
+
+    pub(super) fn with_tracker(
+        mut self,
+        tracker: Option<crate::tools::agent_tracker::AgentNodeHandle>,
+    ) -> Self {
+        self.tracker = tracker;
+        self
     }
 
     pub(super) fn escalate(&mut self, mut pending: PendingPermission) {
@@ -95,7 +122,11 @@ impl Approvals {
             return;
         }
         let binding = self.binding.clone();
+        let tracker = self.tracker.clone();
         self.tasks.spawn(async move {
+            let _waiting = tracker
+                .as_ref()
+                .map(crate::tools::agent_tracker::AgentNodeHandle::waiting_guard);
             let request = EscalationRequest::new(
                 binding.task_id,
                 binding.depth,
@@ -146,13 +177,17 @@ impl Drop for TaskGrants {
     }
 }
 
-pub(super) async fn handle_collected_event(
+pub(super) async fn handle_collected_event_tracked(
     event: HarnessEvent,
     collected: &Mutex<CollectedSubagentEvents>,
     bg: Option<&BackgroundSubagentJob>,
     gate: Option<&StaggerGate>,
     progress: Option<&mut ProgressEmitter>,
+    tracker: Option<&crate::tools::agent_tracker::AgentNodeHandle>,
 ) {
+    if let Some(node) = tracker {
+        node.on_event(&event);
+    }
     match event {
         HarnessEvent::AgentChunk(text) => {
             if let Some(g) = gate {

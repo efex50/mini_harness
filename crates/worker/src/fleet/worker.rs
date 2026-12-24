@@ -52,7 +52,7 @@ use crate::fleet::proto::{
 };
 #[cfg(feature = "acp")]
 use crate::fleet::proto::{
-    ERR_TASK_NOT_FOUND, FleetSteerMode, FleetTicket, RunTaskParams,
+    ERR_TASK_NOT_FOUND, FleetSteerMode, FleetTicket, METHOD_AGENTS, RunTaskParams,
     SESSION_HISTORY_ENTRY_MAX_CHARS, SESSION_HISTORY_FILE_MAX_BYTES, SESSION_HISTORY_MAX_BYTES,
     SESSIONS_LIST_MAX, SteerTaskParams, SteerTaskResult, TgSendParams, validate_session_id,
 };
