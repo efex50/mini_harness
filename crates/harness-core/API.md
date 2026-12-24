@@ -1,4 +1,4 @@
-<!-- synced_at: 9b87114 -->
+<!-- synced_at: 18a5c08 -->
 # harness-core API
 
 The public Rust surface follows the module tree in [src/lib.rs](src/lib.rs). Types show public fields and variant payloads. Method signatures appear under their owning types. The crate declares no feature flags or workspace-crate dependencies. Platform gates are called out where they affect the contract. HTTP server endpoints are owned by consuming crates. Core supplies the HTTP client, Fleet payloads and local tool APIs.

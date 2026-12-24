@@ -1,4 +1,4 @@
-<!-- synced_at: e13b42b -->
+<!-- synced_at: 18a5c08 -->
 # workflow-core — Architecture
 
 **Package:** `workflow-core` 0.1.0, edition 2024, `publish = false`. Library crate, no binary.

@@ -1,4 +1,4 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: 18a5c08 -->
 # harness-core architecture
 
 `harness-core` supplies the shared wire types and local mechanics used by the

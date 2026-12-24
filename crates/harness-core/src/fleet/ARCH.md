@@ -1,4 +1,4 @@
-<!-- synced_at: ed2d2e9 -->
+<!-- synced_at: 18a5c08 -->
 # Fleet internals
 
 `proto.rs` owns the versioned wire types, capability flags, error codes and
