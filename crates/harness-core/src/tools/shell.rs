@@ -135,18 +135,46 @@ pub fn maybe_wrap_with_rtk(command: &str, rtk_bin: Option<&Path>) -> String {
     format!("{} {}", shell_quote_path(&bin.to_string_lossy()), command)
 }
 
-fn effective_shell_command(command: &str) -> String {
-    let rtk_bin = rtk_enabled().then(resolve_rtk_binary).flatten();
+fn guarded_shell_command(
+    guard: &WorkspaceGuard,
+    command: &str,
+    fs_args: Option<&[OsString]>,
+) -> String {
+    let rtk_bin = (!guard.confined() && rtk_enabled())
+        .then(resolve_rtk_binary)
+        .flatten()
+        .and_then(|path| rtk_binary_in_view(&path, fs_args));
     maybe_wrap_with_rtk(command, rtk_bin.as_deref())
 }
 
-/// A confined sandbox does not see the host's rtk binary, so its commands are never wrapped.
-fn guarded_shell_command(guard: &WorkspaceGuard, command: &str) -> String {
-    if guard.confined() {
-        command.to_string()
-    } else {
-        effective_shell_command(command)
+fn rtk_binary_in_view(path: &Path, fs_args: Option<&[OsString]>) -> Option<PathBuf> {
+    let binary = std::fs::canonicalize(path).ok()?;
+    fs_args
+        .is_none_or(|args| sandbox_exposes_path(&binary, args))
+        .then_some(binary)
+}
+
+/// The last mount covering the path determines whether the host file is visible there.
+fn sandbox_exposes_path(path: &Path, mut args: &[OsString]) -> bool {
+    let mut visible = false;
+    while let [flag, rest @ ..] = args {
+        match (flag.to_str(), rest) {
+            (Some("--bind" | "--ro-bind" | "--ro-bind-try"), [source, target, tail @ ..]) => {
+                if let Ok(relative) = path.strip_prefix(target) {
+                    visible = Path::new(source).join(relative) == path;
+                }
+                args = tail;
+            }
+            (Some("--tmpfs" | "--dev" | "--proc"), [target, tail @ ..]) => {
+                if path.starts_with(target) {
+                    visible = false;
+                }
+                args = tail;
+            }
+            _ => args = rest,
+        }
     }
+    visible
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -238,10 +266,8 @@ pub async fn run_shell(guard: &WorkspaceGuard, args: ShellArgs) -> anyhow::Resul
     }
 
     let started = Instant::now();
-    let command = guarded_shell_command(guard, &args.command);
-
     let (mut cmd, sandbox_desc) =
-        build_shell_command(guard, &cwd, &command, args.sandbox, net_mode).await?;
+        build_shell_command(guard, &cwd, &args.command, args.sandbox, net_mode).await?;
 
     let mut child = cmd
         .stdin(Stdio::null())
@@ -530,8 +556,7 @@ async fn run_chain(
                 prepare_host_step(guard, &cwd, &prog, &args, limits.net, deadline).await
             }
             ChainStep::Sandbox(raw) => {
-                let command = effective_shell_command(&raw);
-                build_shell_command(guard, &cwd, &command, limits.sandbox, limits.net)
+                build_shell_command(guard, &cwd, &raw, limits.sandbox, limits.net)
                     .await
                     .map(|(cmd, _)| cmd)
             }
@@ -657,10 +682,8 @@ pub async fn run_shell_streaming(
     );
     let chunk_bytes = chunk_bytes.clamp(512, 1024 * 1024);
     let started = Instant::now();
-    let command = guarded_shell_command(guard, &args.command);
-
     let (mut cmd, sandbox_desc) =
-        build_shell_command(guard, &cwd, &command, args.sandbox, net_mode).await?;
+        build_shell_command(guard, &cwd, &args.command, args.sandbox, net_mode).await?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1815,7 +1838,7 @@ async fn build_sandboxed_command(
             &masked_dirs,
         );
         masked_dirs.extend(secret_masks.dirs);
-        c.args(if confined {
+        let fs_args = if confined {
             build_confined_bwrap_fs_args(guard.root(), &masked_dirs, &secret_masks.files)?
         } else {
             build_bwrap_fs_args(
@@ -1824,12 +1847,14 @@ async fn build_sandboxed_command(
                 &masked_dirs,
                 &secret_masks.files,
             )
-        });
+        };
+        c.args(&fs_args);
         c.arg("--chdir").arg(cwd).arg("--").current_dir(cwd);
         let host_home = std::env::var_os("HOME").map(PathBuf::from);
         match program {
             ShellProgram::Command(command) if confined => {
-                c.args(["sh", "-c"]).arg(command);
+                c.args(["sh", "-c"])
+                    .arg(guarded_shell_command(guard, command, Some(&fs_args)));
                 apply_confined_env(&mut c, guard.root(), "dumb");
             }
             ShellProgram::Interactive if confined => {
@@ -1847,7 +1872,7 @@ async fn build_sandboxed_command(
                     );
                 }
                 c.args(["sh", "-c"])
-                    .arg(command)
+                    .arg(guarded_shell_command(guard, command, Some(&fs_args)))
                     .env("HOME", guard.root())
                     .env("LC_ALL", "C")
                     .env("LANG", "C");
@@ -1870,7 +1895,7 @@ async fn build_sandboxed_command(
     }
 
     let command = match program {
-        ShellProgram::Command(command) => command,
+        ShellProgram::Command(command) => guarded_shell_command(guard, command, None),
         ShellProgram::Interactive => {
             let argv = interactive_shell_argv();
             let mut c = Command::new(argv[0]);
@@ -3110,6 +3135,54 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rtk_binary_must_be_visible_in_the_actual_sandbox_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let host_bin = root.join("host-bin");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&host_bin).unwrap();
+        let visible = workspace.join("rtk");
+        let hidden = host_bin.join("rtk");
+        std::fs::write(&visible, b"").unwrap();
+        std::fs::write(&hidden, b"").unwrap();
+
+        let mounts = build_bwrap_fs_args(&workspace, &[], &[], &[]);
+        assert_eq!(rtk_binary_in_view(&visible, Some(&mounts)), Some(visible));
+        assert_eq!(rtk_binary_in_view(&hidden, Some(&mounts)), None);
+        assert_eq!(rtk_binary_in_view(&hidden, None), Some(hidden.clone()));
+
+        let link = workspace.join("rtk-link");
+        std::os::unix::fs::symlink(&hidden, &link).unwrap();
+        assert_eq!(rtk_binary_in_view(&link, Some(&mounts)), None);
+
+        let grants = [(host_bin, ScopeAccess::Read)];
+        let mounts = build_bwrap_fs_args(&workspace, &grants, &[], &[]);
+        assert_eq!(
+            rtk_binary_in_view(&link, Some(&mounts)),
+            Some(hidden.clone())
+        );
+
+        let mounts = build_bwrap_fs_args(&workspace, &grants, &[], &[hidden]);
+        assert_eq!(rtk_binary_in_view(&link, Some(&mounts)), None);
+    }
+
+    #[test]
+    fn rtk_visibility_uses_system_binds_and_excludes_ephemeral_tmp() {
+        let mounts = system_bind_args();
+        assert!(sandbox_exposes_path(
+            Path::new("/usr/local/bin/rtk"),
+            &mounts
+        ));
+        assert!(!sandbox_exposes_path(Path::new("/tmp/rtk"), &mounts));
+        assert!(!sandbox_exposes_path(
+            Path::new("/usr-local/bin/rtk"),
+            &mounts
+        ));
+    }
+
     #[test]
     fn rtk_wraps_simple_commands() {
         let bin = Path::new("/usr/local/bin/rtk");
@@ -3134,6 +3207,7 @@ mod tests {
             maybe_wrap_with_rtk("rtk bypass   cargo test", Some(bin)),
             "cargo test"
         );
+        assert_eq!(maybe_wrap_with_rtk("rtk bypass ls", None), "ls");
     }
 
     #[test]

@@ -29,11 +29,12 @@ use crate::skills::{SkillIndex, SkillTier};
 #[cfg(all(test, unix))]
 use crate::tools::DESIGN_REVIEW_TOOL;
 use crate::tools::roles::{
-    EXTERNAL_CLI_AGENT_POLICY, const_join_parts, const_parts_len, const_str_eq,
-    required_harness_tool,
+    EXTERNAL_CLI_AGENT_POLICY, ROLE_RESEARCH, const_join_parts, const_parts_len, const_str_eq,
+    required_harness_tool, split_role_spec,
 };
 use crate::tools::subagent_broker;
 use crate::tools::subagent_pool::{self, Lease, Parked, PoolKey, PoolLimits};
+use crate::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
 use crate::tools::{
     AGENT_TOOL_DESCRIPTORS, AgentAccess, AgentOffer, AgentToolDescriptor, BUG_REPORT_TOOL,
     DESIGN_EDIT_TOOL, HARNESS_MCP_SERVER_NAME, HARNESS_TOOL_NAMES, INBOX_TOOL, KNOWLEDGE_TOOL,
@@ -1146,6 +1147,7 @@ impl AcpSession {
         let bug_sink = crate::tools::bug_report::current_bug_sink();
         let inbox = crate::tools::inbox::current_inbox();
         let mut extra_tools = session_extra_tools(config, &[], context.is_some());
+        offer_remote_web_tools(config, &mut extra_tools, &guard, target.role.as_deref());
         offer_tg_reply(config, &mut extra_tools, tg_reply.is_some());
         offer_knowledge(config, &mut extra_tools, knowledge.is_some());
         offer_bug_report(config, &mut extra_tools, bug_sink.is_some());
@@ -2331,6 +2333,39 @@ fn offer_web_tools(
     tools: &mut Vec<&'static str>,
     guard: &WorkspaceGuard,
 ) {
+    offer_session_web_tools(
+        config,
+        tools,
+        guard,
+        &requested_extra_tools(extra_env),
+        true,
+    );
+}
+
+fn offer_remote_web_tools(
+    config: &HarnessConfig,
+    tools: &mut Vec<&'static str>,
+    guard: &WorkspaceGuard,
+    role: Option<&str>,
+) {
+    if guard.confined() {
+        return;
+    }
+    let requested: &[&str] = if role.is_some_and(|role| split_role_spec(role).0 == ROLE_RESEARCH) {
+        &[WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
+    } else {
+        &[]
+    };
+    offer_session_web_tools(config, tools, guard, requested, false);
+}
+
+fn offer_session_web_tools(
+    config: &HarnessConfig,
+    tools: &mut Vec<&'static str>,
+    guard: &WorkspaceGuard,
+    requested: &[&str],
+    offer_browser: bool,
+) {
     let allowed = effective_allowed_tools(config);
     if matches!(allowed.as_deref(), Some([]))
         || is_design_session(tools)
@@ -2338,8 +2373,7 @@ fn offer_web_tools(
     {
         return;
     }
-    let requested = requested_extra_tools(extra_env);
-    let can_execute = allowed.is_none_or(|list| list.iter().any(|t| t == "shell"));
+    let can_execute = allowed.is_none_or(|list| list.iter().any(|t| t == SHELL_TOOL));
     for descriptor in AGENT_TOOL_DESCRIPTORS {
         if !extra_allowed_in_mode(descriptor, config.permission)
             || !(can_execute || requested.contains(&descriptor.name))
@@ -2349,7 +2383,7 @@ fn offer_web_tools(
         match descriptor.offer {
             AgentOffer::LocalWebPolicy => tools.push(descriptor.name),
             AgentOffer::LocalBrowserPolicy
-                if guard.scope().podman_policy() != PodmanPolicy::Off =>
+                if offer_browser && guard.scope().podman_policy() != PodmanPolicy::Off =>
             {
                 let Some(scope) = extra_descriptor_for_offer(AgentOffer::ScopeRequest) else {
                     continue;

@@ -302,25 +302,26 @@ pub(super) fn prepare_run_with_allowed(
             )
         } else {
             let selection = select_role(args, remote.is_some())?;
-            let research = selection.role == roles::ROLE_RESEARCH;
-            if research && remote.is_some() {
-                // A remote target cannot be held to the research tool allowlist.
-                bail!("role `research` is not available for remote subagents");
-            }
-            if research && guard.scope().net_policy() == NetPolicy::Off {
-                bail!(
-                    "research subagent requires network policy ask or on (currently off); enable via --net ask|on, /net ask|on, or /projects net <id> ask|on"
-                );
-            }
             let (backend, custom_cmd) = resolve_backend_and_cmd(args, &selection)?;
             let label = backend.to_string();
             (selection, backend, custom_cmd, None, None, label)
         };
+    let research = selection.role == roles::ROLE_RESEARCH;
+    if research {
+        if guard.confined() {
+            bail!("role `research` is not available in confined projects");
+        }
+        if guard.scope().net_policy() == NetPolicy::Off {
+            bail!(
+                "research subagent requires network policy ask or on (currently off); enable via --net ask|on, /net ask|on, or /projects net <id> ask|on"
+            );
+        }
+    }
+
     let pinned_account = pinned_account.or_else(|| selection.account.clone());
     if let Some(ref pin) = pinned_account {
         validate_subagent_pinned_account(pin, is_remote_acp, backend, remote_backend_override)?;
     }
-    let research = selection.role == roles::ROLE_RESEARCH;
     let permission = parse_permission_mode(args.permission.as_deref())?;
     let background = args.background == Some(true);
     let timeout_ms = resolve_timeout(args.timeout_ms, background, effective_max_timeout_ms());
@@ -558,10 +559,6 @@ fn plan_remote_run(args: &SubagentArgs) -> anyhow::Result<RemotePlan> {
             crate::settings::SUBAGENT_ROLES.join(", ")
         );
     }
-    if role_name == roles::ROLE_RESEARCH {
-        // A remote target cannot be held to the research tool allowlist.
-        bail!("role `research` is not available for remote subagents");
-    }
     if let (Some(a), Some(b)) = (&spec_backend, &backend)
         && !a.eq_ignore_ascii_case(b)
     {
@@ -725,24 +722,72 @@ mod remote_tests {
         assert_eq!(p4.remote_role.as_deref(), Some("advisor"));
         assert_eq!(p4.remote_backend_override, None);
         assert!(p4.prompt.starts_with(roles::advisor_directive()));
+    }
 
-        // `research` stays rejected remotely.
-        for bad_role in ["research", "research/claude"] {
-            let err = prepare_run_with_allowed(
+    #[test]
+    fn remote_research_keeps_the_read_only_intersection_and_disables_native_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        guard.scope().set_net_policy(NetPolicy::Ask);
+        for (role, backend) in [
+            ("research", None),
+            ("research/claude", Some(BackendPreset::Claude)),
+        ] {
+            let prepared = prepare_run_with_allowed(
                 &guard,
                 &SubagentArgs {
-                    role: Some(bad_role.to_string()),
-                    prompt: "search".to_string(),
+                    role: Some(role.into()),
+                    prompt: "search".into(),
+                    allow_agent_tools: Some(true),
                     ..Default::default()
                 },
                 0,
                 Some(RemoteSubagentTarget::default()),
-                None,
+                Some(vec![
+                    "read".into(),
+                    "search".into(),
+                    "edit".into(),
+                    "shell".into(),
+                ]),
             )
-            .err()
             .unwrap();
-            assert!(err.to_string().contains("not available"), "{err}");
+            assert_eq!(prepared.remote_role.as_deref(), Some(roles::ROLE_RESEARCH));
+            assert_eq!(prepared.remote_backend_override, backend);
+            assert_eq!(
+                prepared.config.allowed_tools,
+                Some(vec!["read".into(), "search".into()])
+            );
+            assert!(!prepared.config.allow_agent_tools);
+            assert!(prepared.prompt.starts_with(roles::RESEARCH_DIRECTIVE));
         }
+    }
+
+    #[test]
+    fn remote_research_refuses_net_off_confined_projects_and_custom_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+        let mut args = SubagentArgs {
+            role: Some("research".into()),
+            prompt: "search".into(),
+            ..Default::default()
+        };
+        let remote = Some(RemoteSubagentTarget::default());
+
+        let err = prepare_run(&guard, &args, 0, remote.clone()).err().unwrap();
+        assert!(err.to_string().contains("currently off"), "{err}");
+
+        guard.scope().set_net_policy(NetPolicy::Ask);
+        args.cmd = Some("custom-acp".into());
+        let err = prepare_run(&guard, &args, 0, remote.clone()).err().unwrap();
+        assert!(err.to_string().contains("`cmd` can only be used"), "{err}");
+
+        args.cmd = None;
+        let scope = harness_core::tools::ScopeSet::new();
+        scope.set_confined();
+        scope.set_net_policy(NetPolicy::Ask);
+        let confined = WorkspaceGuard::with_scope(dir.path().to_path_buf(), false, scope).unwrap();
+        let err = prepare_run(&confined, &args, 0, remote).err().unwrap();
+        assert!(err.to_string().contains("confined projects"), "{err}");
     }
 
     #[test]

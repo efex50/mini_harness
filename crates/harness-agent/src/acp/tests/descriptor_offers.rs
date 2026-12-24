@@ -73,6 +73,75 @@ fn project_and_session_offers_keep_their_order_and_plan_rules() {
     assert!(offered(&config).is_empty());
 }
 
+#[tokio::test]
+async fn remote_hello_offers_web_tools_only_with_project_and_session_access() {
+    use NetPolicy::{Ask, Off, On};
+    use Toolset::{Cli, ReadOnly};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let research = Some(ROLE_RESEARCH);
+    for (role, toolset, net, confined, disabled, expect_web) in [
+        (research, ReadOnly, Ask, false, false, true),
+        (None, Cli, On, false, false, true),
+        (None, ReadOnly, On, false, false, false),
+        (research, ReadOnly, Off, false, false, false),
+        (research, ReadOnly, On, true, false, false),
+        (research, ReadOnly, On, false, true, false),
+    ] {
+        let scope = crate::tools::ScopeSet::new();
+        if confined {
+            scope.set_confined();
+        }
+        scope.set_net_policy(net);
+        scope.set_podman_policy(PodmanPolicy::On);
+        let guard = WorkspaceGuard::with_scope(dir.path().to_path_buf(), false, scope).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = RemoteSubagentTarget {
+            server_addr: listener.local_addr().unwrap().to_string(),
+            role: role.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut config = HarnessConfig::default().with_toolset(toolset);
+        config.disable_mcp = disabled;
+        let (events, _event_rx) = mpsc::unbounded_channel();
+        let read_hello = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await.unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let (result, hello) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                AcpSession::connect_remote_target(&target, None, &config, guard, events, false, 0),
+                read_hello
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        let tools = hello["extra_tools"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for name in [WEB_SEARCH_TOOL, WEB_FETCH_TOOL] {
+            assert_eq!(tools.contains(&json!(name)), expect_web, "{hello}");
+        }
+        assert!(!tools.contains(&json!("browser")), "{hello}");
+    }
+}
+
+#[test]
+fn remote_web_offer_excludes_design_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = WorkspaceGuard::new(dir.path().to_path_buf(), false).unwrap();
+    guard.scope().set_net_policy(NetPolicy::On);
+    let config = HarnessConfig::default().with_toolset(Toolset::Cli);
+    let mut tools = vec![DESIGN_REVIEW_TOOL];
+    offer_remote_web_tools(&config, &mut tools, &guard, Some(ROLE_RESEARCH));
+    assert_eq!(tools, [DESIGN_REVIEW_TOOL]);
+}
+
 #[test]
 fn design_extras_suppress_scope_and_session_resources() {
     let config = HarnessConfig::default().with_toolset(Toolset::Cli);

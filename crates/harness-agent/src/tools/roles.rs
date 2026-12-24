@@ -793,7 +793,7 @@ fn manager_role_summary(role: &str) -> &'static str {
         "designer" => "architecture, specs, prompt/UI design",
         "fast" => "quick scans, searches, summaries, mechanical checks",
         ROLE_ADVISOR => "senior review, second opinion, hard trade-offs",
-        ROLE_RESEARCH => "web research when available locally",
+        ROLE_RESEARCH => "read-only web research when the project allows it",
         _ => "specialized tasks",
     }
 }
@@ -843,7 +843,7 @@ pub const RESEARCH_DIRECTIVE: &str = const_concat!(
     RESEARCH_WEB_FETCH_TOOL,
     "`: they are fast and need no approval. Use `",
     RESEARCH_BROWSER_TOOL,
-    "` only when JavaScript rendering, a dynamic page or video/audio inspection (e.g. YouTube through `record_clip`) is genuinely needed, and ask for it first with `",
+    "` when offered, only if JavaScript rendering, a dynamic page or video/audio inspection (e.g. YouTube through `record_clip`) is genuinely needed, and ask for it first with `",
     RESEARCH_SCOPE_REQUEST_TOOL,
     "(kind=\"",
     RESEARCH_BROWSER_TOOL,

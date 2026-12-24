@@ -729,10 +729,9 @@ fn research_role_is_read_only_without_builtin_tools() {
     assert!(!p.config.allow_agent_tools);
     assert!(p.prompt.starts_with(roles::RESEARCH_DIRECTIVE));
 
-    let err = prepare_run(&guard, &args, 0, Some(RemoteSubagentTarget::default()))
-        .err()
-        .unwrap();
-    assert!(err.to_string().contains("not available"), "{err}");
+    let remote = prepare_run(&guard, &args, 0, Some(RemoteSubagentTarget::default())).unwrap();
+    assert_eq!(remote.config.allowed_tools, p.config.allowed_tools);
+    assert!(!remote.config.allow_agent_tools);
 }
 
 #[tokio::test]

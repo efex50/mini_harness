@@ -29,6 +29,7 @@ use crate::tools::roles::{self, ModelSource};
 use harness_agent::accounts::{
     self, AccountBackend, AccountLease, AccountStore, AccountStrategy, LaunchPlan,
 };
+use harness_agent::tools::web::{WEB_FETCH_TOOL, WEB_SEARCH_TOOL};
 use harness_core::fleet::redact::{redact_secrets, redact_secrets_with_extra};
 use serde::Serialize;
 
@@ -96,7 +97,7 @@ struct HelloMessage {
     ticket: Option<String>,
     #[serde(default)]
     tools: Option<Vec<String>>,
-    /// Opt-in tools the client serves; only `scope_request` is honored.
+    /// Opt-in tools served by the client and filtered by the bridge.
     #[serde(default)]
     extra_tools: Vec<String>,
     /// Optional role spec (`coder`, `fast`, `designer`, `research`, or `role/backend`).
@@ -145,6 +146,26 @@ struct RemoteSelection {
     role_note: Option<String>,
     /// Operator-configured account pin from server `settings.role_candidates`, if any.
     candidate_account: Option<String>,
+}
+
+impl RemoteSelection {
+    fn allow_agent_tools(&self, cfg: &ServerConfig) -> bool {
+        cfg.allow_agent_tools && self.role.as_deref() != Some(roles::ROLE_RESEARCH)
+    }
+}
+
+fn honored_extra_tools(requested: &[String]) -> Vec<&'static str> {
+    [
+        harness_agent::tools::SCOPE_REQUEST_TOOL,
+        harness_agent::tools::SKILL_READ_TOOL,
+        harness_agent::tools::INBOX_TOOL,
+        harness_agent::tools::BUG_REPORT_TOOL,
+        WEB_SEARCH_TOOL,
+        WEB_FETCH_TOOL,
+    ]
+    .into_iter()
+    .filter(|name| requested.iter().any(|tool| tool == name))
+    .collect()
 }
 
 fn clean_opt(v: Option<String>) -> Option<String> {
@@ -885,16 +906,7 @@ where
     let (timer_tx, mut timer_rx) = mpsc::unbounded_channel();
     let file_transfers =
         file_transfer::FileTransferStore::new(neutral_dir.join(".file_transfers"))?;
-    // Only these extra tools are honored; anything else a client names is ignored.
-    let extra_tools: Vec<&'static str> = [
-        harness_agent::tools::SCOPE_REQUEST_TOOL,
-        harness_agent::tools::SKILL_READ_TOOL,
-        harness_agent::tools::INBOX_TOOL,
-        harness_agent::tools::BUG_REPORT_TOOL,
-    ]
-    .into_iter()
-    .filter(|name| hello.extra_tools.iter().any(|t| t == name))
-    .collect();
+    let extra_tools = honored_extra_tools(&hello.extra_tools);
     let allowed_tools = validated_tools.as_ref().map(|tools| {
         let mut set = tools.iter().cloned().collect::<HashSet<String>>();
         if !set.is_empty() {
@@ -938,6 +950,7 @@ where
     } else {
         None
     };
+    let allow_agent_tools = selection.allow_agent_tools(&cfg);
     let mut bridge = Bridge {
         launch: Arc::new(AgentLaunch {
             program,
@@ -965,7 +978,7 @@ where
         session_cwd: neutral_dir_str,
         proxy_server,
         allowed_tools,
-        allow_agent_tools: cfg.allow_agent_tools,
+        allow_agent_tools,
         state: ConnState::default(),
         slot: SlotState::Idle,
         last_notified_account: None,
@@ -2471,10 +2484,42 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        HelloMessage, inspect_blocked_permission_request, resolve_neutral_dir,
-        resolve_scoped_neutral_dir, rewrite_blocked_permission_response,
+        HelloMessage, RemoteSelection, ServerConfig, honored_extra_tools,
+        inspect_blocked_permission_request, resolve_neutral_dir, resolve_scoped_neutral_dir,
+        rewrite_blocked_permission_response,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn remote_research_honors_web_extras_and_disables_native_tools() {
+        let hello: HelloMessage = serde_json::from_value(json!({
+            "type": "hello",
+            "role": "research",
+            "extra_tools": ["web_search", "web_fetch", "browser", "container_run"],
+        }))
+        .unwrap();
+        assert_eq!(
+            honored_extra_tools(&hello.extra_tools),
+            ["web_search", "web_fetch"]
+        );
+
+        let config = ServerConfig {
+            allow_agent_tools: true,
+            ..Default::default()
+        };
+        let mut selection = RemoteSelection {
+            backend: config.default_backend,
+            model: None,
+            reasoning: None,
+            role: hello.role,
+            role_fallback: None,
+            role_note: None,
+            candidate_account: None,
+        };
+        assert!(!selection.allow_agent_tools(&config));
+        selection.role = Some("coder".into());
+        assert!(selection.allow_agent_tools(&config));
+    }
 
     #[test]
     fn remote_neutral_dir_is_deterministic_per_client_cwd() {
