@@ -392,6 +392,73 @@ pub fn media_dir(data_dir: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Reads an attachment from the private media directory without following links.
+#[cfg(unix)]
+pub(crate) fn read_stored_attachment(
+    dir: &Path,
+    attachment: &str,
+) -> Result<(String, Vec<u8>), &'static str> {
+    use std::ffi::CString;
+    use std::fs::{File, OpenOptions};
+    use std::io::Read as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let name = match attachment.rsplit_once('/') {
+        None => attachment,
+        Some((parent, name)) if Path::new(parent) == dir => name,
+        Some(_) => return Err("attachment must be directly inside the Telegram media directory"),
+    };
+    if name.is_empty() || matches!(name, "." | "..") || name.contains('\\') {
+        return Err("invalid Telegram attachment name");
+    }
+    let filename = CString::new(name).map_err(|_| "invalid Telegram attachment name")?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|_| "cannot open the Telegram media directory")?;
+    // SAFETY: The descriptor and filename are valid for this call. O_NONBLOCK handles FIFOs.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            filename.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err("cannot open the Telegram attachment");
+    }
+    // SAFETY: openat returned a new, owned file descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot inspect the Telegram attachment")?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err("Telegram attachment must be a regular file with one link");
+    }
+    let limit = MAX_DOWNLOAD_BYTES as u64;
+    if metadata.len() > limit {
+        return Err("Telegram attachment exceeds the media size limit");
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read the Telegram attachment")?;
+    if bytes.len() > MAX_DOWNLOAD_BYTES {
+        return Err("Telegram attachment exceeds the media size limit");
+    }
+    Ok((name.to_string(), bytes))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_stored_attachment(
+    _dir: &Path,
+    _attachment: &str,
+) -> Result<(String, Vec<u8>), &'static str> {
+    Err("secure Telegram attachment reads require Unix")
+}
+
 /// Creates `dir` as an owner-only directory, refusing a symlink in its place.
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -989,6 +1056,64 @@ fn route_attachment(native_supported: bool, has_reader: bool, len: usize) -> Att
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_attachment_accepts_only_the_media_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = media_dir(Some(temp.path()));
+        std::fs::create_dir(&dir).unwrap();
+        let basename = "letter.txt";
+        let inside = dir.join(basename);
+        std::fs::write(&inside, b"inside").unwrap();
+        let outside = temp.path().join(basename);
+        std::fs::write(&outside, b"outside").unwrap();
+
+        for spelling in [basename, inside.to_str().unwrap()] {
+            assert_eq!(
+                read_stored_attachment(&dir, spelling).unwrap(),
+                (basename.to_string(), b"inside".to_vec())
+            );
+        }
+        let traversal = dir.join("../letter.txt");
+        let subdir = dir.join("sub/letter.txt");
+        for rejected in [
+            "../letter.txt",
+            "letter.txt/.",
+            outside.to_str().unwrap(),
+            traversal.to_str().unwrap(),
+            subdir.to_str().unwrap(),
+        ] {
+            let err = read_stored_attachment(&dir, rejected).unwrap_err();
+            assert!(!err.contains(dir.to_str().unwrap()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_attachment_refuses_links_directories_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = media_dir(Some(temp.path()));
+        std::fs::create_dir(&dir).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::write(&outside, b"private").unwrap();
+        symlink(&outside, dir.join("symlink")).unwrap();
+        std::fs::hard_link(&outside, dir.join("hardlink")).unwrap();
+        std::fs::create_dir(dir.join("nested")).unwrap();
+        let oversized = std::fs::File::create(dir.join("oversized")).unwrap();
+        oversized.set_len(MAX_DOWNLOAD_BYTES as u64 + 1).unwrap();
+
+        for name in ["symlink", "hardlink", "nested", "oversized"] {
+            assert!(read_stored_attachment(&dir, name).is_err(), "{name}");
+        }
+
+        let linked_dir = temp.path().join("linked");
+        std::fs::write(temp.path().join("unlinked"), b"private").unwrap();
+        symlink(temp.path(), &linked_dir).unwrap();
+        assert!(read_stored_attachment(&linked_dir, "unlinked").is_err());
+    }
 
     #[test]
     fn attach_routing_is_native_first_with_reader_fallback() {

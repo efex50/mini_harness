@@ -74,7 +74,7 @@ pub(crate) const FLEET_ACTIONS: &[&str] = &[
     FLEET_ACTION_PROMPT,
 ];
 
-pub(crate) const ASK_HUMAN_MIN_OPTIONS: usize = 1;
+pub(crate) const ASK_HUMAN_MIN_OPTIONS: usize = 0;
 pub(crate) const ASK_HUMAN_MAX_OPTIONS: usize = 8;
 pub(crate) const ASK_HUMAN_MIN_TIMEOUT_SECS: u64 = 5;
 pub(crate) const ASK_HUMAN_MAX_TIMEOUT_SECS: u64 = 3600;
@@ -276,10 +276,10 @@ pub(crate) fn admin_ask_human_schema() -> Value {
         .get_or_init(|| {
             json!({
                 "name": ASK_HUMAN_TOOL_NAME,
-                "description": "Ask an authorized Telegram admin a question with explicit button options and wait for their selection.",
+                "description": "Ask an authorized Telegram admin a question and wait for a button choice or a free-text answer.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["question", "options"],
+                    "required": ["question"],
                     "properties": {
                         "question": {
                             "type": "string",
@@ -290,7 +290,7 @@ pub(crate) fn admin_ask_human_schema() -> Value {
                             "items": { "type": "string" },
                             "minItems": ASK_HUMAN_MIN_OPTIONS,
                             "maxItems": ASK_HUMAN_MAX_OPTIONS,
-                            "description": "Clickable answer choices shown as inline buttons."
+                            "description": "Optional button choices. Offer concrete answers that match the question."
                         },
                         "timeout_secs": {
                             "type": "integer",

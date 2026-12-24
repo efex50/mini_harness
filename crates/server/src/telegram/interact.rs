@@ -76,8 +76,9 @@ pub enum PendingAction {
 /// Result returned by [`crate::telegram::TelegramHub::ask`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HumanAnswer {
-    pub choice: String,
-    pub choice_index: usize,
+    pub choice: Option<String>,
+    pub choice_index: Option<usize>,
+    pub text: Option<String>,
     pub user_id: i64,
     pub user_name: String,
     pub at_ms: u64,
@@ -140,6 +141,7 @@ pub enum InteractionKind {
     Ask {
         question: String,
         options: Vec<String>,
+        allow_text: bool,
         reply: oneshot::Sender<HumanAnswer>,
     },
 }
@@ -173,6 +175,12 @@ pub enum TakeOutcome {
     /// `chat_id` or `message_id` did not match. Entry was NOT removed!
     MessageMismatch,
     InvalidData,
+}
+
+pub(super) enum TakeTextOutcome {
+    Taken(PendingInteraction),
+    ButtonsOnly,
+    Ignored,
 }
 
 /// External resolution target for synchronizing Admin API / backend resolutions back to Telegram.
@@ -290,7 +298,7 @@ impl InteractionStore {
         let mut rows = Vec::new();
         let mut row = Vec::new();
         for (idx, label) in options.iter().enumerate() {
-            let short_label: String = label.chars().take(40).collect();
+            let short_label: String = label.chars().take(60).collect();
             row.push(InlineKeyboardButton::callback(
                 short_label,
                 Self::callback_data(nonce, idx),
@@ -368,10 +376,53 @@ impl InteractionStore {
             return TakeOutcome::Unauthorized;
         }
 
+        if let InteractionKind::Ask { options, reply, .. } = &existing.kind {
+            if reply.is_closed() {
+                return TakeOutcome::AlreadyHandled;
+            }
+            if choice_index >= options.len() {
+                return TakeOutcome::InvalidData;
+            }
+        }
+
         let entry = map.remove(nonce).expect("present");
         TakeOutcome::Taken {
             entry,
             choice_index,
+        }
+    }
+
+    pub(super) fn try_take_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        from_id: i64,
+        level: AdminLevel,
+        now: Instant,
+    ) -> TakeTextOutcome {
+        let mut map = self.entries.lock().expect("interact lock poisoned");
+        let Some(entry) = map.values().find(|entry| {
+            entry.chat_id == chat_id
+                && entry.message_id == message_id
+                && matches!(entry.kind, InteractionKind::Ask { .. })
+        }) else {
+            return TakeTextOutcome::Ignored;
+        };
+        if entry.expires_at <= now
+            || !entry.allowed_users.contains(&from_id)
+            || level < entry.min_level
+        {
+            return TakeTextOutcome::Ignored;
+        }
+        match &entry.kind {
+            InteractionKind::Ask { reply, .. } if reply.is_closed() => TakeTextOutcome::Ignored,
+            InteractionKind::Ask {
+                allow_text: false, ..
+            } => TakeTextOutcome::ButtonsOnly,
+            _ => {
+                let nonce = entry.nonce.clone();
+                TakeTextOutcome::Taken(map.remove(&nonce).expect("present"))
+            }
         }
     }
 

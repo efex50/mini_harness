@@ -252,6 +252,11 @@ pub struct ToolAsk {
     pub expires_at: u64,
 }
 
+struct ToolAskReply {
+    choice: Option<usize>,
+    text: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MainStatus {
     pub busy: bool,
@@ -462,7 +467,7 @@ pub struct MainAgentHub {
     /// Frontend of the active turn (`web`, `telegram`, `ctl`).
     source: Mutex<String>,
     replay: Mutex<String>,
-    tool_asks: Mutex<HashMap<String, (ToolAsk, oneshot::Sender<usize>)>>,
+    tool_asks: Mutex<HashMap<String, (ToolAsk, oneshot::Sender<ToolAskReply>)>>,
     /// Telegram chat that submitted the active turn.
     reply_chat: Mutex<Option<i64>>,
     /// Short, redacted notes from direct Telegram Middle Manager turns.
@@ -1941,7 +1946,10 @@ impl MainAgentHub {
         let ask = ToolAsk {
             ask_id: format!("ask-{}", random_hex(8)),
             question: redact_secrets(question),
-            options: options.clone(),
+            options: options
+                .iter()
+                .map(|option| redact_secrets(option))
+                .collect(),
             expires_at: now_unix() + timeout.as_secs(),
         };
         let (tx, rx) = oneshot::channel();
@@ -1965,7 +1973,7 @@ impl MainAgentHub {
             let Some(tg) = telegram else {
                 return std::future::pending().await;
             };
-            let refs: Vec<&str> = options.iter().map(String::as_str).collect();
+            let refs: Vec<&str> = ask.options.iter().map(String::as_str).collect();
             match tg
                 .ask(
                     crate::telegram::Target::ApprovalAdmins,
@@ -1975,12 +1983,16 @@ impl MainAgentHub {
                 )
                 .await
             {
-                Ok(answer) => answer.choice_index,
+                Ok(answer) => ToolAskReply {
+                    choice: answer.choice_index,
+                    text: answer.text,
+                },
                 Err(_) => std::future::pending().await,
             }
         };
-        let choice = tokio::time::timeout(timeout, async {
+        let answer = tokio::time::timeout(timeout, async {
             tokio::select! {
+                biased;
                 web = rx => web.ok(),
                 tg = from_telegram => Some(tg),
             }
@@ -1993,11 +2005,15 @@ impl MainAgentHub {
         self.publish(MainEventBody::AskResolved(AskResolvedPayload {
             ask_id: ask.ask_id.clone(),
         }));
-        let choice = choice
+        let answer = answer
             .ok()
             .flatten()
             .ok_or_else(|| anyhow::anyhow!("no human answered in time"))?;
-        Ok(json!({ "choice_index": choice, "choice": options.get(choice) }))
+        Ok(json!({
+            "choice_index": answer.choice,
+            "choice": answer.choice.and_then(|index| ask.options.get(index)),
+            "text": answer.text,
+        }))
     }
 
     /// Answers a pending `ask_human` or workflow ask.
@@ -2008,21 +2024,31 @@ impl MainAgentHub {
         text: Option<String>,
         actor: AuditActor,
     ) -> bool {
+        let text = text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| redact_secrets(text).chars().take(4000).collect());
         let tool = {
             let mut asks = self.tool_asks.lock().expect("asks lock poisoned");
-            let valid = asks
-                .get(ask_id)
-                .is_some_and(|(a, _)| choice.is_some_and(|c| c < a.options.len()));
-            valid.then(|| asks.remove(ask_id)).flatten()
+            if let Some((ask, _)) = asks.get(ask_id) {
+                let choice = choice.filter(|&index| index < ask.options.len());
+                if ask.expires_at <= now_unix() || (choice.is_none() && text.is_none()) {
+                    return false;
+                }
+                asks.remove(ask_id).map(|(_, reply)| (reply, choice))
+            } else {
+                None
+            }
         };
-        if let (Some((_, reply)), Some(choice)) = (tool, choice) {
+        if let Some((reply, choice)) = tool {
             self.core.audit.ok(
                 "main.ask.answer",
                 actor,
                 None,
                 json!({ "ask_id": ask_id, "choice": choice }),
             );
-            return reply.send(choice).is_ok();
+            return reply.send(ToolAskReply { choice, text }).is_ok();
         }
         self.answer_handoff_ask(ask_id, choice, text, actor)
     }
@@ -2494,6 +2520,32 @@ mod tests {
         };
         let hub = MainAgentHub::new(state.admin_core(), cfg, options).expect("hub");
         (state, hub)
+    }
+
+    #[tokio::test]
+    async fn tool_ask_accepts_text_without_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_state, hub) = hub_with_ttl(dir.path(), None);
+        let (_, mut pending) = hub.subscribe(None);
+        let ask_hub = Arc::clone(&hub);
+        let task = tokio::spawn(async move {
+            ask_hub
+                .ask_human("Which version?", Vec::new(), Duration::from_secs(5))
+                .await
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), pending.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.kind, "ask_human");
+        let ask_id = event.payload["ask"]["ask_id"].as_str().unwrap();
+        let actor = AuditActor::new("test");
+        assert!(!hub.answer_ask(ask_id, None, Some("  ".into()), actor.clone()));
+        assert!(hub.answer_ask(ask_id, None, Some("Version two".into()), actor));
+        assert_eq!(
+            task.await.unwrap().unwrap(),
+            json!({ "choice_index": null, "choice": null, "text": "Version two" })
+        );
     }
 
     /// Writes history directly so the entry keeps its old timestamp.

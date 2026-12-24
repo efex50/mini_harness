@@ -7,7 +7,7 @@ use crate::admin::tools::{
     AdminMcpOptions, admitted_tool_is_read_only, is_telegram_read_action, normalized_action,
 };
 use crate::fleet::tokens::AdminLevel;
-use crate::main_agent::tools::main_raw_action;
+use crate::main_agent::tools::{PROJECT_ACTION_PUT_ATTACHMENT, main_raw_action};
 
 /// Server-side MCP surface on which a [`super::registry::ServerOpDescriptor`] may be exposed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -193,10 +193,11 @@ pub(crate) fn fleet_approval(_surface: ServerSurface, args: &Value) -> Option<Ad
 }
 
 pub(crate) fn project_approval(_surface: ServerSurface, args: &Value) -> Option<AdminLevel> {
-    if main_raw_action(args) == "archive" {
-        Some(AdminLevel::Admin)
-    } else {
-        None
+    match main_raw_action(args) {
+        "archive" => Some(AdminLevel::Admin),
+        // Like worker_edit, attachment uploads require Operator approval outside AutoAll.
+        PROJECT_ACTION_PUT_ATTACHMENT => Some(AdminLevel::Operator),
+        _ => None,
     }
 }
 

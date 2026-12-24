@@ -1203,9 +1203,26 @@ impl TelegramHub {
         options: &[&str],
         ttl: Duration,
     ) -> Result<HumanAnswer, AskError> {
-        if options.is_empty() || options.len() > 8 {
+        self.ask_with_text_policy(target, question, options, ttl, true)
+            .await
+    }
+
+    pub(crate) async fn ask_with_text_policy(
+        &self,
+        target: Target,
+        question: &str,
+        options: &[&str],
+        ttl: Duration,
+        allow_text: bool,
+    ) -> Result<HumanAnswer, AskError> {
+        if options.len() > crate::admin::tools::ASK_HUMAN_MAX_OPTIONS {
             return Err(AskError::Denied(
-                "ask_human requires between 1 and 8 options".to_string(),
+                "ask_human accepts at most 8 options".into(),
+            ));
+        }
+        if options.is_empty() && !allow_text {
+            return Err(AskError::Denied(
+                "button-only questions require options".into(),
             ));
         }
         let cfg = self.config.read().expect("config lock poisoned").clone();
@@ -1233,13 +1250,17 @@ impl TelegramHub {
             ));
         }
 
-        let option_strings: Vec<String> = options.iter().map(|s| (*s).to_string()).collect();
+        let option_strings: Vec<String> = options
+            .iter()
+            .map(|s| render::redact_for_telegram(s, self.token_str()))
+            .collect();
         let nonce = InteractionStore::generate_nonce();
-        let kb = InteractionStore::options_keyboard(&nonce, &option_strings);
-        let html = render::format_ask_html(question, self.token_str());
+        let kb = (!option_strings.is_empty())
+            .then(|| InteractionStore::options_keyboard(&nonce, &option_strings));
+        let html = render::format_ask_html(question, self.token_str(), allow_text);
 
         let sent = self
-            .send_html(chat.id, chat.thread_id, None, html.clone(), Some(kb))
+            .send_html(chat.id, chat.thread_id, None, html.clone(), kb)
             .await
             .map_err(|e| AskError::Unavailable(e.to_string()))?;
 
@@ -1249,6 +1270,7 @@ impl TelegramHub {
             kind: InteractionKind::Ask {
                 question: question.to_string(),
                 options: option_strings,
+                allow_text,
                 reply: tx,
             },
             chat_id: chat.id,

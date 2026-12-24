@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail};
 use harness_core::fleet::proto::{FILE_CHUNK_BYTES, FleetSteerMode, ProbeOutcome, b64_decode};
 use harness_core::fleet::redact::redact_secrets;
+use harness_core::permission::PermissionMode;
 use harness_core::tools::{RemoteSpec, remote_workspace_tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,7 +33,7 @@ use crate::bugs::{
 };
 use crate::fleet::audit::AuditActor;
 use crate::fleet::store_util::now_unix;
-use crate::fleet::tokens::AdminLevel;
+use crate::fleet::tokens::{AdminLevel, Role};
 use crate::knowledge::bootstrap::{
     CRATE_DOC_NAMES, MAX_MODULE_DOC_DEPTH, MAX_MODULE_DOC_DIRS, MODULE_DOC_NAMES, ROOT_DOC_NAME,
     bootstrap_doc_slug, valid_bootstrap_dir_name,
@@ -44,8 +45,9 @@ use crate::knowledge::{
     format_knowledge_page_block, ingest_bootstrap_docs, sanitize_actor_id, validate_project_id,
     validate_slug,
 };
-use crate::projects::{ProjectSpec, ProjectStatus};
+use crate::projects::{Project, ProjectSpec, ProjectStatus, valid_project_id, valid_relative_path};
 use crate::provision::{Profile, ProvisionKind};
+use crate::telegram::{media, project_route, user_workspace};
 
 fn remote_bootstrap_entries(listing: &Value) -> &[Value] {
     listing
@@ -223,6 +225,7 @@ const PROJECT_ACTION_PAUSE: &str = "pause";
 const PROJECT_ACTION_ARCHIVE: &str = "archive";
 const PROJECT_ACTION_ANNOTATE: &str = "annotate";
 const PROJECT_ACTION_APPROVALS_LIST: &str = "approvals_list";
+pub(crate) const PROJECT_ACTION_PUT_ATTACHMENT: &str = "put_attachment";
 pub(crate) const PROJECT_ACTIONS: &[&str] = &[
     PROJECT_ACTION_LIST,
     PROJECT_ACTION_SHOW,
@@ -231,6 +234,7 @@ pub(crate) const PROJECT_ACTIONS: &[&str] = &[
     PROJECT_ACTION_ARCHIVE,
     PROJECT_ACTION_ANNOTATE,
     PROJECT_ACTION_APPROVALS_LIST,
+    PROJECT_ACTION_PUT_ATTACHMENT,
 ];
 
 const HANDOFF_ACTION_LIST: &str = "list";
@@ -409,10 +413,10 @@ pub(crate) fn main_ask_human_schema() -> Value {
         .get_or_init(|| {
             json!({
                 "name": ASK_HUMAN_TOOL_NAME,
-                "description": "Ask a human admin a question with button options and wait for the answer.",
+                "description": "Ask a human admin a question and wait for the answer. Give button options that match the question; the human may answer with free text instead, returned in `text`.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["question", "options"],
+                    "required": ["question"],
                     "properties": {
                         "question": json_string(),
                         "options": {
@@ -491,7 +495,7 @@ pub(crate) fn project_schema() -> Value {
             schema(
                 "project",
                 &format!(
-                    "Inspect and manage projects. Permissions and escape rules are set only by a human through the Admin API. `{PROJECT_ACTION_APPROVALS_LIST}` shows pending approvals with their IDs; `{PROJECT_ACTION_ANNOTATE}` adds your recommendation to a pending worker approval (`ap-*`); you cannot approve it."
+                    "Inspect and manage projects. Permissions and escape rules are set only by a human through the Admin API. `{PROJECT_ACTION_APPROVALS_LIST}` shows pending approvals with their IDs; `{PROJECT_ACTION_ANNOTATE}` adds your recommendation to a pending worker approval (`ap-*`); you cannot approve it. Call `{PROJECT_ACTION_PUT_ATTACHMENT}` before starting a handoff that needs a Telegram file. Set `id` to the project. For `attachment`, prefer the file basename from the manifest. The full manifest path is also accepted. Omit `path` to use the project's upload directory, or set it to a relative file path or a directory ending in `/`. Give the returned relative `path` in the handoff spec."
                 ),
                 PROJECT_ACTIONS,
                 json!({
@@ -500,7 +504,9 @@ pub(crate) fn project_schema() -> Value {
                     "worker_id": json_string(),
                     "subdir": json_string(),
                     "approval_id": json_string(),
-                    "note": json_string()
+                    "note": json_string(),
+                    "attachment": json_string(),
+                    "path": json_string()
                 }),
             )
         })
@@ -854,6 +860,8 @@ struct ProjectArgs {
     subdir: Option<String>,
     approval_id: Option<String>,
     note: Option<String>,
+    attachment: Option<String>,
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1196,6 +1204,12 @@ impl MainAgentHub {
         }
         let a: ProjectArgs = serde_json::from_value(args.clone())?;
         let act = a.action.as_deref().unwrap_or(PROJECT_ACTION_LIST);
+        if !PROJECT_ACTIONS.contains(&act) {
+            bail!(
+                "unknown project action `{act}`; expected {}",
+                PROJECT_ACTIONS.join(", ")
+            );
+        }
         if act == PROJECT_ACTION_CREATE {
             let id = need(&a.id, "id")?;
             let name_str = need(&a.name, "name")?;
@@ -1233,6 +1247,16 @@ impl MainAgentHub {
             if self.core.fleet.projects.get(id).is_some() {
                 bail!("project `{id}` already exists");
             }
+        } else if act == PROJECT_ACTION_PUT_ATTACHMENT {
+            need(&a.attachment, "attachment")?;
+            if let Some(path) = a.path.as_deref() {
+                project_route::validate_attachment_destination(path).map_err(|e| anyhow!(e))?;
+            }
+            let project = self.attachment_target(need(&a.id, "id")?)?;
+            self.authorize_attachment_upload(
+                &project,
+                self.agent().active_principal_snapshot().as_ref(),
+            )?;
         } else if matches!(act, PROJECT_ACTION_PAUSE | PROJECT_ACTION_ARCHIVE) {
             let id = need(&a.id, "id")?;
             if self.core.fleet.projects.get(id).is_none() {
@@ -1251,9 +1275,6 @@ impl MainAgentHub {
         // Unknown fields (notably `permission` and `escape`) are rejected here.
         let a: ProjectArgs = serde_json::from_value(args.clone())?;
         let act = a.action.as_deref().unwrap_or(PROJECT_ACTION_LIST);
-        if !PROJECT_ACTIONS.contains(&act) {
-            bail!("unknown project action `{act}`");
-        }
         let projects = &self.core.fleet.projects;
         let err = |(_, msg): (u16, String)| anyhow!(msg);
         let out = match act {
@@ -1340,7 +1361,15 @@ impl MainAgentHub {
                 json!({ "annotated": ok })
             }
             PROJECT_ACTION_APPROVALS_LIST => self.pending_approvals_view()?,
-            other => bail!("unknown project action `{other}`"),
+            PROJECT_ACTION_PUT_ATTACHMENT => {
+                return self
+                    .put_project_attachment(&a, principal.as_ref(), actor)
+                    .await;
+            }
+            other => bail!(
+                "unknown project action `{other}`; expected {}",
+                PROJECT_ACTIONS.join(", ")
+            ),
         };
         if matches!(
             act,
@@ -1351,6 +1380,134 @@ impl MainAgentHub {
                 .ok(&format!("project.{act}"), actor, a.id, json!({}));
         }
         Ok(out.to_string())
+    }
+
+    fn attachment_target(&self, id: &str) -> anyhow::Result<Project> {
+        if !valid_project_id(id) {
+            bail!("invalid project id");
+        }
+        let fleet = &self.core.fleet;
+        let project = fleet
+            .projects
+            .get(id)
+            .ok_or_else(|| anyhow!("unknown project `{id}`"))?;
+        if project.status != ProjectStatus::Active {
+            bail!("project `{id}` is not active");
+        }
+        if user_workspace::is_personal_project(&project) {
+            bail!("cannot upload to a personal workspace");
+        }
+        if !valid_relative_path(&project.subdir) {
+            bail!("project `{id}` has an invalid relative subdir");
+        }
+        if fleet
+            .projects
+            .effective_task_policies(id, now_unix())
+            .is_some_and(|(permission, ..)| permission == PermissionMode::Plan)
+        {
+            bail!("project `{id}` is in plan mode");
+        }
+        if fleet.worker(&project.worker_id).is_none() {
+            bail!("project `{id}` worker is not online");
+        }
+        Ok(project)
+    }
+
+    fn authorize_attachment_upload(
+        &self,
+        project: &Project,
+        principal: Option<&AdminPrincipal>,
+    ) -> anyhow::Result<()> {
+        let principal = principal
+            .filter(|p| p.level >= AdminLevel::Operator)
+            .ok_or_else(|| anyhow!("uploading an attachment requires an Operator or Admin"))?;
+        let grant = self
+            .core
+            .tokens
+            .verify_principal_token(&principal.token_id)
+            .map_err(|e| anyhow!("caller authorization rejected: {e}"))?;
+        if grant.is_some_and(|grant| {
+            grant.role != Role::Admin || grant.admin_level < Some(AdminLevel::Operator)
+        }) {
+            bail!("caller no longer has Operator access");
+        }
+        let subjects = [
+            format!("user:{}", principal.token_name),
+            format!("token:{}", principal.token_id),
+            format!("token:{}", principal.token_name),
+        ];
+        let bindings = self.core.fleet.rmm.groups.list();
+        if crate::admin::rbac::bindings_for(&bindings, &subjects)
+            .next()
+            .is_some()
+            && self
+                .core
+                .inventory
+                .get(&project.worker_id)
+                .is_none_or(|rec| {
+                    crate::admin::rbac::scope_role(&bindings, &subjects, &rec.extra_tags)
+                        < Some(AdminLevel::Operator)
+                })
+        {
+            bail!("project worker is outside caller group scope");
+        }
+        Ok(())
+    }
+
+    async fn put_project_attachment(
+        &self,
+        args: &ProjectArgs,
+        principal: Option<&AdminPrincipal>,
+        actor: AuditActor,
+    ) -> anyhow::Result<String> {
+        let id = need(&args.id, "id")?;
+        let project = self.attachment_target(id)?;
+        self.authorize_attachment_upload(&project, principal)?;
+        if let Some(path) = args.path.as_deref() {
+            project_route::validate_attachment_destination(path).map_err(|e| anyhow!(e))?;
+        }
+        let attachment = need(&args.attachment, "attachment")?.to_string();
+        let tg = self
+            .core
+            .telegram_hub()
+            .ok_or_else(|| anyhow!("Telegram is not configured"))?;
+        let media_dir = media::media_dir(tg.config().data_dir.as_deref());
+        let dir = media_dir.clone();
+        let (name, bytes) =
+            tokio::task::spawn_blocking(move || media::read_stored_attachment(&dir, &attachment))
+                .await?
+                .map_err(|e| anyhow!(e))?;
+        let current = self.attachment_target(id)?;
+        if current.worker_id != project.worker_id || current.subdir != project.subdir {
+            bail!("project location changed while reading the attachment");
+        }
+        self.authorize_attachment_upload(&current, principal)?;
+        let (path, sha256) = project_route::put_attachment(
+            &self.core,
+            &current,
+            args.path.as_deref(),
+            &name,
+            &bytes,
+        )
+        .await
+        .map_err(|message| {
+            anyhow!(redact_secrets(
+                &message.replace(media_dir.to_string_lossy().as_ref(), "(server file)")
+            ))
+        })?;
+        let result = redact_json(&json!({
+            "project_id": id,
+            "path": path,
+            "bytes": bytes.len(),
+            "sha256": sha256,
+        }));
+        self.core.audit.ok(
+            "project.put_attachment",
+            actor,
+            Some(id.to_string()),
+            result.clone(),
+        );
+        Ok(result.to_string())
     }
 
     async fn handoff_tool(
@@ -3051,6 +3208,248 @@ mod tests {
         assert_eq!(escape.net_policy, NetPolicy::Off);
         assert_eq!(escape.podman_policy, PodmanPolicy::Off);
         assert_eq!(escape.git_policy, GitPolicy::Off);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_put_attachment_uploads_chunks_and_numbers_directory_collisions() {
+        use harness_core::fleet::proto::{
+            ERR_TARGET_EXISTS, FLEET_PROTO_VERSION, FileWriteParams, Welcome, WorkerCaps,
+            WorkerHello,
+        };
+        use tokio::io::AsyncBufReadExt as _;
+
+        use crate::admin::agent::AdminAgentConfig;
+        use crate::admin::auth::CLI_ADMIN_TOKEN_ID;
+        use crate::config::BackendPreset;
+        use crate::fleet::audit::AuditQuery;
+        use crate::fleet::proto::FleetServerConfig;
+        use crate::fleet::server::FleetState;
+        use crate::main_agent::MainAgentOptions;
+        use crate::telegram::{TelegramHub, config::TelegramConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(FleetState::new(FleetServerConfig::default(), None));
+        let core = state.admin_core();
+        let cfg = AdminAgentConfig {
+            default_backend: BackendPreset::Custom,
+            custom_cmd: Some("false".into()),
+            fleet_addr: "127.0.0.1:1".into(),
+            fleet_tls: None,
+            ..Default::default()
+        };
+        let hub = MainAgentHub::new(
+            core.clone(),
+            cfg.clone(),
+            MainAgentOptions {
+                root: Some(dir.path().join("main_agent")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tg = TelegramHub::spawn(
+            TelegramConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            core.clone(),
+            cfg,
+            None,
+        )
+        .unwrap();
+        core.set_telegram_hub(Some(tg.clone()));
+        let media_dir = media::media_dir(Some(dir.path()));
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let attachment = media_dir.join("Quarterly report.txt");
+        let data = vec![b'x'; FILE_CHUNK_BYTES + 3];
+        std::fs::write(&attachment, &data).unwrap();
+        core.fleet
+            .projects
+            .create(
+                ProjectSpec {
+                    id: "app".into(),
+                    name: "App".into(),
+                    worker_id: "w-files".into(),
+                    subdir: "apps/app".into(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .unwrap();
+
+        let (server_io, worker_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let (wr, ww) = tokio::io::split(worker_io);
+        let worker = tokio::spawn(crate::fleet::server::handle_worker(
+            sr,
+            sw,
+            "127.0.0.1:40002".parse().unwrap(),
+            state.clone(),
+            WorkerHello {
+                msg_type: "worker_hello".into(),
+                proto: FLEET_PROTO_VERSION,
+                token: None,
+                id: "w-files".into(),
+                nonce: "nonce-w-files".into(),
+                version: "0.1.0".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                hostname: "host".into(),
+                cwd: "/srv/work".into(),
+                tags: vec![],
+                permission: "ask".into(),
+                allow_outside_workspace: false,
+                caps: WorkerCaps {
+                    subdir: true,
+                    confined: true,
+                    upload: true,
+                    ..Default::default()
+                },
+                auth_mode: None,
+                pubkey: None,
+                new_pubkey: None,
+                worker_name: None,
+            },
+        ));
+        let mut reader = tokio::io::BufReader::new(wr);
+        let mut welcome = String::new();
+        reader.read_line(&mut welcome).await.unwrap();
+        assert!(serde_json::from_str::<Welcome>(&welcome).unwrap().ok);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.worker("w-files").is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (_rpc, mut requests, _notifications) = crate::rpc::RpcClient::spawn(reader, ww);
+        let responder = tokio::spawn(async move {
+            let mut writes = Vec::new();
+            while let Some(req) = requests.recv().await {
+                if req.method != "files/write" {
+                    req.responder.ok(json!({})).await.unwrap();
+                    continue;
+                }
+                let params: FileWriteParams = serde_json::from_value(req.params).unwrap();
+                if matches!(
+                    params.path.as_str(),
+                    "uploads/Quarterly_report.txt" | "taken.txt"
+                ) {
+                    req.responder
+                        .err(ERR_TARGET_EXISTS, "target exists")
+                        .await
+                        .unwrap();
+                } else {
+                    req.responder.ok(json!({})).await.unwrap();
+                }
+                writes.push(params);
+                if writes.len() == 4 {
+                    break;
+                }
+            }
+            writes
+        });
+
+        let mut args = json!({
+            "action": "put_attachment",
+            "id": "app",
+            "attachment": attachment,
+        });
+        let mut principal = AdminPrincipal {
+            level: AdminLevel::Viewer,
+            token_id: CLI_ADMIN_TOKEN_ID.to_string(),
+            token_name: "admin".into(),
+        };
+        assert!(
+            hub.call_tool("project", &args, Some(principal.clone()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("requires an Operator")
+        );
+        principal.level = AdminLevel::Admin;
+        core.fleet
+            .projects
+            .create(
+                ProjectSpec::confined(
+                    "u42",
+                    "Personal",
+                    "w-files",
+                    &user_workspace::subdir(42),
+                    "codex",
+                ),
+                "test",
+            )
+            .unwrap();
+        args["id"] = json!("u42");
+        assert!(
+            hub.call_tool("project", &args, Some(principal.clone()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("personal workspace")
+        );
+        args["id"] = json!("app");
+        let output = hub
+            .call_tool("project", &args, Some(principal.clone()))
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&output).unwrap();
+        let sha256 = workflow_core::sha256_hex(&data);
+        assert_eq!(
+            result,
+            json!({
+                "project_id": "app",
+                "path": "uploads/Quarterly_report-2.txt",
+                "bytes": data.len(),
+                "sha256": sha256,
+            })
+        );
+
+        args["path"] = json!("taken.txt");
+        let error = hub
+            .call_tool("project", &args, Some(principal))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("target exists"));
+        assert!(!error.contains(media_dir.to_str().unwrap()));
+
+        let writes = responder.await.unwrap();
+        assert_eq!(writes.len(), 4);
+        assert!(
+            writes
+                .iter()
+                .all(|p| { p.subdir.as_deref() == Some("apps/app") && !p.overwrite && p.mkdir })
+        );
+        assert_eq!(writes[0].path, "uploads/Quarterly_report.txt");
+        assert_eq!(writes[1].path, result["path"].as_str().unwrap());
+        assert_eq!(writes[1].path, writes[2].path);
+        assert_eq!(writes[1].upload_id, writes[2].upload_id);
+        assert_eq!(writes[1].offset, 0);
+        assert_eq!(
+            b64_decode(&writes[1].b64).unwrap().as_slice(),
+            &data[..FILE_CHUNK_BYTES]
+        );
+        assert!(!writes[1].final_chunk);
+        assert_eq!(writes[2].offset, FILE_CHUNK_BYTES as u64);
+        assert_eq!(b64_decode(&writes[2].b64).unwrap().as_slice(), b"xxx");
+        assert!(writes[2].final_chunk);
+        assert_eq!(writes[2].total_size, Some(data.len() as u64));
+        assert_eq!(writes[2].sha256.as_deref(), Some(sha256.as_str()));
+        assert_eq!(writes[3].path, "taken.txt");
+
+        let event = core
+            .audit
+            .recent(&AuditQuery::default())
+            .into_iter()
+            .find(|event| event.action == "project.put_attachment")
+            .unwrap();
+        assert_eq!(event.detail, result);
+
+        worker.abort();
+        tg.shutdown().await;
+        core.set_telegram_hub(None);
     }
 
     #[tokio::test]

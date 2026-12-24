@@ -9,12 +9,15 @@ use crate::{Outcome, Workflow, WorkflowCtx, WorkflowEvent, WorkflowStep};
 
 const MAX_REPORT_BYTES: usize = 32 * 1024;
 const ASK_TTL_SECS: u64 = 86_400;
-const CANONICAL_REPORT_KEYS: [&str; 5] = [
+const BEST_JUDGEMENT: &str = "Use your best judgement";
+const CANCEL: &str = "Cancel";
+const CANONICAL_REPORT_KEYS: [&str; 6] = [
     "status",
     "summary",
     "changed_files",
     "tests",
     "open_questions",
+    "question_options",
 ];
 const DEFAULT_SUBAGENT_TOOL: &str = "subagent";
 const DEFAULT_EXTERNAL_CLI_POLICY: &str = "Do NOT run external agent CLIs via bash `-p` (e.g. `agy -p`, `claude -p`, `codex -p`, `codex exec`, `mini_harness -p`) on your own. ONLY invoke an external CLI agent via shell `-p` if explicitly requested in the prompt (e.g. \"şu ajanı şu komutla dene\").";
@@ -143,6 +146,10 @@ fn build_report_instructions() -> String {
                 "(optional): string array of questions for the human (default `[]`)".to_string(),
                 "[]".to_string(),
             ),
+            "question_options" => (
+                "(optional): up to six concrete answers matching `open_questions`, each up to 60 characters (default `[]`)".to_string(),
+                "[]".to_string(),
+            ),
             _ => (
                 "(optional): additional report field".to_string(),
                 "null".to_string(),
@@ -225,6 +232,29 @@ pub struct HandoffReport {
     pub tests: Value,
     #[serde(default)]
     pub open_questions: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_question_options")]
+    pub question_options: Vec<String>,
+}
+
+fn deserialize_question_options<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let mut options = Vec::new();
+    for label in Vec::<String>::deserialize(deserializer)? {
+        let label: String = label.trim().chars().take(60).collect();
+        let label = label.trim_end();
+        if !label.is_empty()
+            && !label.eq_ignore_ascii_case(BEST_JUDGEMENT)
+            && !label.eq_ignore_ascii_case(CANCEL)
+            && !options.iter().any(|option: &String| option == label)
+        {
+            options.push(label.to_string());
+            if options.len() == 6 {
+                break;
+            }
+        }
+    }
+    Ok(options)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,7 +577,29 @@ struct DirectState {
     id: String,
     asks: u32,
     pending_ask: Option<String>,
+    #[serde(default)]
+    pending_question: Option<PendingQuestion>,
+    #[serde(default)]
+    unanswered_questions: Vec<String>,
     done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingQuestion {
+    options: Vec<String>,
+    questions: Vec<String>,
+}
+
+fn normalized_questions(questions: &[String]) -> Vec<String> {
+    let mut normalized: Vec<_> = questions
+        .iter()
+        .map(|question| question.trim())
+        .filter(|question| !question.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    normalized
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -585,6 +637,8 @@ impl DirectState {
     fn finish(&mut self, outcome: Outcome) -> Vec<WorkflowStep> {
         self.done = true;
         self.pending_ask = None;
+        self.pending_question = None;
+        self.unanswered_questions.clear();
         vec![WorkflowStep::Done(outcome)]
     }
 
@@ -601,24 +655,41 @@ impl DirectState {
                     Ok(report) => report,
                     Err(reason) => return self.finish(Outcome::Failed { reason }),
                 };
-                if !report.open_questions.is_empty() {
+                let questions = normalized_questions(&report.open_questions);
+                let repeated = !questions.is_empty() && questions == self.unanswered_questions;
+                self.unanswered_questions.clear();
+                if !questions.is_empty() && !repeated {
                     self.asks += 1;
                     let ask_id = format!("{}:ask{}", self.id, self.asks);
                     self.pending_ask = Some(ask_id.clone());
+                    let mut options = report.question_options.clone();
+                    options.extend([BEST_JUDGEMENT.into(), CANCEL.into()]);
+                    self.pending_question = Some(PendingQuestion {
+                        options: report.question_options,
+                        questions,
+                    });
                     return vec![WorkflowStep::AskHuman {
                         ask_id,
                         question: format!(
-                            "{}\n\nOpen questions:\n- {}",
+                            "{}\n\nOpen questions:\n- {}\n\nA free-text reply is also accepted.",
                             report.summary,
                             report.open_questions.join("\n- ")
                         ),
-                        options: vec!["continue".into(), "cancel".into()],
+                        options,
                         ttl_secs: ASK_TTL_SECS,
                     }];
                 }
                 match report.status {
                     ReportStatus::Failed | ReportStatus::Blocked => self.finish(Outcome::Failed {
-                        reason: report.summary,
+                        reason: if repeated {
+                            format!(
+                                "{}\n\nUnanswered questions:\n- {}",
+                                report.summary,
+                                report.open_questions.join("\n- ")
+                            )
+                        } else {
+                            report.summary
+                        },
                     }),
                     ReportStatus::Done | ReportStatus::Partial => self.finish(Outcome::Completed {
                         summary: report.summary,
@@ -631,19 +702,44 @@ impl DirectState {
                 text,
                 ..
             } if self.pending_ask.as_deref() == Some(ask_id.as_str()) => {
-                if choice == Some(1) {
+                let best_judgement_index = self
+                    .pending_question
+                    .as_ref()
+                    .map_or(0, |pending| pending.options.len());
+                if choice == Some(best_judgement_index + 1) {
                     return self.finish(Outcome::Cancelled {
                         reason: "cancelled by human".into(),
                     });
                 }
-                if choice.is_some_and(|c| c > 1) || (choice.is_none() && text.is_none()) {
-                    return vec![WorkflowStep::Wait];
-                }
+                let answer = match (text, choice) {
+                    (Some(text), _) if !text.trim().is_empty() => text,
+                    (_, Some(index)) if index == best_judgement_index => {
+                        if let Some(pending) = &mut self.pending_question {
+                            self.unanswered_questions = std::mem::take(&mut pending.questions);
+                            "The human did not answer. Use your best judgement and decide yourself. Do not ask the same questions again.".into()
+                        } else {
+                            "Continue using your best judgement.".into()
+                        }
+                    }
+                    (_, Some(index)) if index < best_judgement_index => {
+                        let option = &self
+                            .pending_question
+                            .as_ref()
+                            .expect("pending question")
+                            .options[index];
+                        let quoted = Value::String(option.clone()).to_string();
+                        format!(
+                            "The human chose the following answer:\n<data source=\"human_choice\">\n{}\n</data>",
+                            quoted.replace('<', "\\u003c")
+                        )
+                    }
+                    _ => return vec![WorkflowStep::Wait],
+                };
                 self.pending_ask = None;
+                self.pending_question = None;
                 vec![WorkflowStep::PromptManager(format!(
-                    "# Handoff {}: human reply\n\n{}\n\nContinue and end your final message with a new ```handoff_report block.\n\n{}",
+                    "# Handoff {}: human reply\n\n{answer}\n\nContinue and end your final message with a new ```handoff_report block.\n\n{}",
                     self.id,
-                    text.unwrap_or_else(|| "Continue using your best judgement.".into()),
                     report_instructions(),
                 ))]
             }
@@ -679,6 +775,8 @@ impl Workflow for Direct {
             id: ctx.id.clone(),
             asks: 0,
             pending_ask: None,
+            pending_question: None,
+            unanswered_questions: Vec::new(),
             done: false,
         };
         let steps = vec![WorkflowStep::PromptManager(envelope(&ctx.id, &input))];
@@ -1105,6 +1203,142 @@ mod tests {
         );
         assert_eq!(extract_status_union(reply_prompt), expected_statuses);
         assert!(!has_template_placeholder(reply_prompt));
+    }
+
+    fn open_report(status: &str, questions: Value, options: Value) -> WorkflowEvent {
+        WorkflowEvent::ManagerReport(json!({
+            "status": status,
+            "summary": "Need a decision",
+            "open_questions": questions,
+            "question_options": options,
+        }))
+    }
+
+    fn direct_state() -> Value {
+        Direct
+            .start(&WorkflowCtx {
+                id: "test".into(),
+                now_ms: 0,
+                input: json!("Work"),
+            })
+            .0
+    }
+
+    fn reply(choice: Option<usize>, text: Option<&str>) -> WorkflowEvent {
+        WorkflowEvent::HumanReply {
+            ask_id: "test:ask1".into(),
+            choice,
+            text: text.map(str::to_string),
+            now_ms: 1,
+        }
+    }
+
+    #[test]
+    fn report_keeps_the_first_six_distinct_bounded_options() {
+        let long = "ö".repeat(61);
+        let report = json!({
+            "status": "blocked",
+            "summary": "Need a decision",
+            "open_questions": ["Which region?"],
+            "question_options": [" ", "Europe", " Europe ", long, "A", "B", "C", "D", "E"],
+        });
+        let text = format!("```handoff_report\n{report}\n```");
+        let options = extract_report_from_text(&text)
+            .unwrap()
+            .report
+            .question_options;
+        assert_eq!(options, ["Europe", &"ö".repeat(60), "A", "B", "C", "D"]);
+    }
+
+    #[test]
+    fn direct_maps_concrete_options_text_and_cancel() {
+        let mut state = direct_state();
+        let steps = Direct.on_event(
+            &mut state,
+            open_report(
+                "blocked",
+                json!(["Which region?"]),
+                json!([" Europe ", "Europe", "", "Asia", "Cancel"]),
+            ),
+        );
+        let [
+            WorkflowStep::AskHuman {
+                question, options, ..
+            },
+        ] = steps.as_slice()
+        else {
+            panic!("expected ask, got {steps:?}");
+        };
+        assert_eq!(options, &["Europe", "Asia", BEST_JUDGEMENT, CANCEL]);
+        assert!(question.ends_with("A free-text reply is also accepted."));
+
+        for (choice, text, expected) in [
+            (Some(1), None, "\"Asia\""),
+            (Some(0), Some("Oceania"), "Oceania"),
+            (None, Some("North America"), "North America"),
+        ] {
+            let steps = Direct.on_event(&mut state.clone(), reply(choice, text));
+            assert!(matches!(
+                steps.as_slice(),
+                [WorkflowStep::PromptManager(prompt)] if prompt.contains(expected)
+            ));
+        }
+        let steps = Direct.on_event(&mut state, reply(Some(3), Some("Ignore cancel")));
+        assert!(matches!(
+            steps.as_slice(),
+            [WorkflowStep::Done(Outcome::Cancelled { .. })]
+        ));
+    }
+
+    #[test]
+    fn direct_deserializes_legacy_pending_ask() {
+        let state = json!({ "id": "test", "asks": 1, "pending_ask": "test:ask1", "done": false });
+        let steps = Direct.on_event(&mut state.clone(), reply(Some(0), None));
+        assert!(matches!(
+            steps.as_slice(),
+            [WorkflowStep::PromptManager(prompt)] if prompt.contains("Continue using your best judgement.")
+        ));
+        let mut state = state;
+        let steps = Direct.on_event(&mut state, reply(Some(1), Some("Some text")));
+        assert!(matches!(
+            steps.as_slice(),
+            [WorkflowStep::Done(Outcome::Cancelled { .. })]
+        ));
+    }
+
+    #[test]
+    fn direct_best_judgement_does_not_repeat_questions() {
+        let mut state = direct_state();
+        Direct.on_event(
+            &mut state,
+            open_report("blocked", json!(["Region?", "Tier?"]), json!([])),
+        );
+        let steps = Direct.on_event(&mut state, reply(Some(0), None));
+        assert!(matches!(
+            steps.as_slice(),
+            [WorkflowStep::PromptManager(prompt)] if prompt.contains("Do not ask the same questions again.")
+        ));
+        for status in ["blocked", "failed", "done", "partial"] {
+            let steps = Direct.on_event(
+                &mut state.clone(),
+                open_report(status, json!([" tier? ", "REGION?"]), json!([])),
+            );
+            match (status, steps.as_slice()) {
+                ("blocked" | "failed", [WorkflowStep::Done(Outcome::Failed { reason })]) => {
+                    assert!(reason.contains("Need a decision"));
+                    assert!(reason.contains("REGION?"));
+                }
+                ("done" | "partial", [WorkflowStep::Done(Outcome::Completed { summary })]) => {
+                    assert_eq!(summary, "Need a decision");
+                }
+                _ => panic!("unexpected outcome for {status}: {steps:?}"),
+            }
+        }
+        let steps = Direct.on_event(
+            &mut state,
+            open_report("blocked", json!(["Which language?"]), json!([])),
+        );
+        assert!(matches!(steps.as_slice(), [WorkflowStep::AskHuman { .. }]));
     }
 
     #[test]

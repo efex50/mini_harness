@@ -28,12 +28,12 @@ use harness_core::permission::PermissionMode;
 use harness_core::sync::lock_or_recover;
 use serde_json::{Value, json};
 
-use crate::fleet::server::{PromptRequest, TaskOwner, TaskProject};
+use crate::fleet::server::{AdminCore, PromptRequest, TaskOwner, TaskProject};
 use crate::fleet::store_util::now_unix;
 use crate::fleet::tokens::AdminLevel;
 use crate::main_agent::project_notes::{NoteOutcome, ProjectNote};
 use crate::project_gate::{GateBusy, GateGuard, GateHolder};
-use crate::projects::{Project, ProjectStatus};
+use crate::projects::{Project, ProjectStatus, valid_relative_path};
 use crate::telegram::TelegramHub;
 use crate::telegram::acl::ChatCap;
 use crate::telegram::album;
@@ -417,19 +417,19 @@ fn numbered_name(name: &str, n: u32) -> String {
 
 /// Writes `bytes` to `rel` inside the project, never overwriting.
 async fn write_file(
-    hub: &TelegramHub,
+    core: &AdminCore,
     project: &Project,
     rel: &str,
     bytes: &[u8],
-) -> Result<(), String> {
-    // Only a worker advertising `confined` is known to honor `subdir`; an older one would ignore
-    // it and write relative to its root, so it gets the full path instead.
-    let jailed = hub
-        .core
-        .fleet
-        .worker(&project.worker_id)
-        .is_some_and(|w| w.caps().confined);
-    let (path, subdir) = if jailed {
+    require_scope: bool,
+) -> Result<String, String> {
+    // Direct Telegram routing supports legacy workers via a root-relative path.
+    let scoped = require_scope
+        || core
+            .fleet
+            .worker(&project.worker_id)
+            .is_some_and(|w| w.caps().confined);
+    let (path, subdir) = if scoped {
         (rel.to_string(), Some(project.subdir.clone()))
     } else {
         (format!("{}/{rel}", project.subdir), None)
@@ -440,49 +440,88 @@ async fn write_file(
     loop {
         let end = bytes.len().min(offset + FILE_CHUNK_BYTES);
         let last = end == bytes.len();
-        hub.core
-            .worker_file_write(
-                &project.worker_id,
-                FileWriteParams {
-                    upload_id: upload_id.clone(),
-                    path: path.clone(),
-                    offset: offset as u64,
-                    b64: b64_encode(&bytes[offset..end]),
-                    final_chunk: last,
-                    sha256: last.then(|| sha.clone()),
-                    total_size: last.then_some(bytes.len() as u64),
-                    overwrite: false,
-                    mkdir: true,
-                    mode: None,
-                    subdir: subdir.clone(),
-                },
-            )
-            .await
-            .map_err(|(_, message)| message)?;
+        core.worker_file_write(
+            &project.worker_id,
+            FileWriteParams {
+                upload_id: upload_id.clone(),
+                path: path.clone(),
+                offset: offset as u64,
+                b64: b64_encode(&bytes[offset..end]),
+                final_chunk: last,
+                sha256: last.then(|| sha.clone()),
+                total_size: last.then_some(bytes.len() as u64),
+                overwrite: false,
+                mkdir: true,
+                mode: None,
+                subdir: subdir.clone(),
+            },
+        )
+        .await
+        .map_err(|(_, message)| message)?;
         if last {
-            return Ok(());
+            return Ok(sha);
         }
         offset = end;
     }
 }
 
-/// Stores one attachment under `dir`, numbering the name on collision; returns the relative path.
+/// Stores an attachment under `dir`, numbering the sanitized name on collision.
 async fn upload(
-    hub: &TelegramHub,
+    core: &AdminCore,
     project: &Project,
     dir: &str,
-    original: &media::Original,
-) -> Result<String, String> {
-    let name = media::upload_file_name(&original.name);
+    name: &str,
+    bytes: &[u8],
+    require_scope: bool,
+) -> Result<(String, String), String> {
+    let name = media::upload_file_name(name);
     for n in 1..=MAX_NAME_ATTEMPTS {
-        let rel = format!("{dir}/{}", numbered_name(&name, n));
-        match write_file(hub, project, &rel, &original.bytes).await {
-            Ok(()) => return Ok(rel),
+        let filename = numbered_name(&name, n);
+        let rel = if dir.is_empty() {
+            filename
+        } else {
+            format!("{dir}/{filename}")
+        };
+        match write_file(core, project, &rel, bytes, require_scope).await {
+            Ok(sha) => return Ok((rel, sha)),
             Err(message) if message.contains("target exists") => {}
             Err(message) => return Err(message),
         }
     }
     Err("too many files with this name".to_string())
+}
+
+pub(crate) fn validate_attachment_destination(path: &str) -> Result<(), &'static str> {
+    let relative = path.trim_start_matches("./");
+    let drive_prefix = matches!(relative.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]);
+    if (relative.is_empty() && path.ends_with('/'))
+        || (valid_relative_path(relative) && !drive_prefix)
+    {
+        Ok(())
+    } else {
+        Err("destination must be a project-relative path without `..`")
+    }
+}
+
+pub(crate) async fn put_attachment(
+    core: &AdminCore,
+    project: &Project,
+    path: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    if let Some(path) = path {
+        validate_attachment_destination(path)?;
+        let relative = path.trim_start_matches("./");
+        if !path.ends_with('/') {
+            let sha = write_file(core, project, relative, bytes, true).await?;
+            return Ok((relative.to_string(), sha));
+        }
+        let dir = relative.trim_end_matches('/');
+        return upload(core, project, dir, name, bytes, true).await;
+    }
+    let dir = user_workspace::upload_dir(project, now_unix());
+    upload(core, project, &dir, name, bytes, true).await
 }
 
 /// Replaces every remaining path below the server's media directory.
@@ -520,8 +559,17 @@ async fn attach_to_project(
             .filter(|c| !c.is_control())
             .take(200)
             .collect();
-        match upload(hub, project, &dir, original).await {
-            Ok(rel) => {
+        match upload(
+            &hub.core,
+            project,
+            &dir,
+            &original.name,
+            &original.bytes,
+            false,
+        )
+        .await
+        {
+            Ok((rel, _)) => {
                 if let Some(path) = &attachment.server_path {
                     text = text.replace(&path.display().to_string(), &rel);
                 }
@@ -931,6 +979,24 @@ mod tests {
     use harness_agent::settings::SUBAGENT_ROLES;
     use harness_agent::tools::HARNESS_TOOL_NAMES;
     use harness_agent::tools::roles::{EXTERNAL_CLI_AGENT_POLICY, ROLE_CUSTOM, manager_directive};
+
+    #[test]
+    fn attachment_destination_stays_relative_to_the_project() {
+        for path in [
+            "",
+            "/file.txt",
+            "/",
+            "../file",
+            "nested/../",
+            "C:/abs",
+            "\\abs",
+        ] {
+            assert!(validate_attachment_destination(path).is_err(), "{path:?}");
+        }
+        for path in ["file.txt", "nested/file.txt", "nested/", "./"] {
+            assert!(validate_attachment_destination(path).is_ok(), "{path:?}");
+        }
+    }
 
     fn backtick_spans(text: &str) -> Vec<&str> {
         let mut out = Vec::new();

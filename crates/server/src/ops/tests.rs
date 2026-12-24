@@ -494,6 +494,7 @@ fn read_only_classification_parity() {
         ("worker_search", json!({}), true),
         ("worker_search", json!({ "action": 7 }), true),
         ("worker_edit", json!({}), false),
+        ("project", json!({ "action": "put_attachment" }), false),
         ("worker_shell", json!({}), false),
         ("read", json!({}), false),
         ("WORKER_READ", json!({}), false),
@@ -594,6 +595,11 @@ fn approval_classification_parity() {
             "project",
             json!({ "action": "archive" }),
             Some(AdminLevel::Admin),
+        ),
+        (
+            "project",
+            json!({ "action": "put_attachment" }),
+            Some(AdminLevel::Operator),
         ),
         ("project", json!({ "action": "ARCHIVE" }), None),
         ("project", json!({ "action": "create" }), None),
@@ -926,6 +932,13 @@ fn main_approval_mode_parity_and_default_auto_all_coverage() {
             true,
         ),
         ("project", json!({ "action": "archive" }), false, true, true),
+        (
+            "project",
+            json!({ "action": "put_attachment" }),
+            false,
+            true,
+            true,
+        ),
         ("project", json!({ "action": "unknown" }), false, true, true),
         ("project", json!({ "action": 7 }), true, true, true),
         ("handoff", json!({}), true, true, true),
@@ -1701,6 +1714,8 @@ fn schema_action_enums_and_descriptions_match_registries() {
     let project_desc = main_map["project"]["description"].as_str().unwrap();
     assert!(project_desc.contains("`approvals_list`"));
     assert!(project_desc.contains("`annotate`"));
+    assert!(project_desc.contains("`put_attachment` before starting a handoff"));
+    assert!(project_desc.contains("returned relative `path` in the handoff spec"));
 
     let handoff = &main_map["handoff"];
     assert_eq!(

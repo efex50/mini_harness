@@ -651,7 +651,7 @@ pub fn fallback_plain_html_chunks(failed_html: &str, max_chars: usize) -> Vec<St
 /// Formats an interactive human-input (`Ask`) prompt for Telegram `parse_mode=HTML`.
 ///
 /// Always redacts secrets first!
-pub fn format_ask_html(question: &str, bot_token: Option<&str>) -> String {
+pub fn format_ask_html(question: &str, bot_token: Option<&str>, allow_text: bool) -> String {
     let redacted = redact_for_telegram(question, bot_token);
     let body = markdown_to_telegram_html(&redacted);
     let html = if body.is_empty() {
@@ -659,14 +659,21 @@ pub fn format_ask_html(question: &str, bot_token: Option<&str>) -> String {
     } else {
         format!("❓ <b>Human Input Requested</b>\n\n{body}")
     };
-    if html.chars().count() > MAX_CHUNK_CHARS {
-        split_html_preserving_pre(&html, MAX_CHUNK_CHARS)
+    let hint = if allow_text {
+        "\n\nBu mesaja metinle de yanıt verebilirsiniz."
+    } else {
+        ""
+    };
+    let budget = MAX_CHUNK_CHARS - hint.chars().count();
+    let clipped = if html.chars().count() > budget {
+        split_html_preserving_pre(&html, budget)
             .into_iter()
             .next()
             .unwrap_or_default()
     } else {
         html
-    }
+    };
+    format!("{clipped}{hint}")
 }
 
 #[cfg(test)]
@@ -1016,20 +1023,22 @@ mod tests {
     #[test]
     fn format_ask_html_redacts_renders_and_clips() {
         assert_eq!(
-            format_ask_html("   \n\t ", None),
+            format_ask_html("   \n\t ", None, false),
             "❓ <b>Human Input Requested</b>"
         );
 
         let ask = format_ask_html(
             "Approve token `tok_secret_value_123` for **deploy**?",
             Some("tok_secret_value_123"),
+            true,
         );
+        assert!(ask.ends_with("Bu mesaja metinle de yanıt verebilirsiniz."));
         assert!(ask.starts_with("❓ <b>Human Input Requested</b>\n\n"));
         assert!(!ask.contains("tok_secret_value_123"));
         assert!(ask.contains("<b>deploy</b>"));
 
         let long_q = format!("**{}**", "x".repeat(MAX_CHUNK_CHARS + 500));
-        let clipped = format_ask_html(&long_q, None);
+        let clipped = format_ask_html(&long_q, None, false);
         assert!(clipped.chars().count() <= MAX_CHUNK_CHARS);
         assert!(clipped.starts_with("❓ <b>Human Input Requested</b>\n\n<b>"));
         assert!(clipped.ends_with("</b>"));

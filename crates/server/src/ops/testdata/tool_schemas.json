@@ -316,7 +316,7 @@
       "name": "fleet"
     },
     {
-      "description": "Ask an authorized Telegram admin a question with explicit button options and wait for their selection.",
+      "description": "Ask an authorized Telegram admin a question and wait for a button choice or a free-text answer.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -325,12 +325,12 @@
             "type": "integer"
           },
           "options": {
-            "description": "Clickable answer choices shown as inline buttons.",
+            "description": "Optional button choices. Offer concrete answers that match the question.",
             "items": {
               "type": "string"
             },
             "maxItems": 8,
-            "minItems": 1,
+            "minItems": 0,
             "type": "array"
           },
           "question": {
@@ -345,8 +345,7 @@
           }
         },
         "required": [
-          "question",
-          "options"
+          "question"
         ],
         "type": "object"
       },
@@ -597,7 +596,7 @@
       "name": "fleet"
     },
     {
-      "description": "Ask a human admin a question with button options and wait for the answer.",
+      "description": "Ask a human admin a question and wait for the answer. Give button options that match the question; the human may answer with free text instead, returned in `text`.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -606,7 +605,7 @@
               "type": "string"
             },
             "maxItems": 8,
-            "minItems": 1,
+            "minItems": 0,
             "type": "array"
           },
           "question": {
@@ -619,8 +618,7 @@
           }
         },
         "required": [
-          "question",
-          "options"
+          "question"
         ],
         "type": "object"
       },
@@ -745,7 +743,7 @@
       "name": "update_request"
     },
     {
-      "description": "Inspect and manage projects. Permissions and escape rules are set only by a human through the Admin API. `approvals_list` shows pending approvals with their IDs; `annotate` adds your recommendation to a pending worker approval (`ap-*`); you cannot approve it.",
+      "description": "Inspect and manage projects. Permissions and escape rules are set only by a human through the Admin API. `approvals_list` shows pending approvals with their IDs; `annotate` adds your recommendation to a pending worker approval (`ap-*`); you cannot approve it. Call `put_attachment` before starting a handoff that needs a Telegram file. Set `id` to the project. For `attachment`, prefer the file basename from the manifest. The full manifest path is also accepted. Omit `path` to use the project's upload directory, or set it to a relative file path or a directory ending in `/`. Give the returned relative `path` in the handoff spec.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -757,11 +755,15 @@
               "pause",
               "archive",
               "annotate",
-              "approvals_list"
+              "approvals_list",
+              "put_attachment"
             ],
             "type": "string"
           },
           "approval_id": {
+            "type": "string"
+          },
+          "attachment": {
             "type": "string"
           },
           "id": {
@@ -771,6 +773,9 @@
             "type": "string"
           },
           "note": {
+            "type": "string"
+          },
+          "path": {
             "type": "string"
           },
           "subdir": {

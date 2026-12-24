@@ -24,7 +24,7 @@ use crate::telegram::config::{
 use crate::telegram::dispatch::{ParsedCommand, parse_message_command};
 use crate::telegram::interact::{
     ExternalTarget, InteractionKind, InteractionStore, PendingAction, PendingInteraction,
-    TakeOutcome,
+    TakeOutcome, TakeTextOutcome,
 };
 use crate::telegram::notify::{
     AlertCoalescer, CoalesceKey, chat_allows_approval_buttons, format_fleet_event_html,
@@ -3683,6 +3683,150 @@ fn bug005_hub(
     hub.set_bot_identity(999_999, Some("mh_bot".to_string()));
     hub.attach_main_agent(Arc::clone(main));
     hub
+}
+
+#[tokio::test]
+async fn telegram_ask_accepts_a_text_reply_without_buttons() {
+    let fx = bug005_fixture(None).await;
+    let hub = Arc::clone(&fx.hub);
+    let asker = tokio::spawn(async move {
+        hub.ask(
+            super::Target::ApprovalAdmins,
+            "Which release?",
+            &[],
+            BUG005_TIMEOUT,
+        )
+        .await
+    });
+    tokio::time::timeout(BUG005_TIMEOUT, async {
+        while fx.hub.interactions.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ask card must become pending");
+
+    let token = fx.hub.token_str().unwrap();
+    let mut msg = make_message(1111, "private", Some(make_user(1111, false)), "Release <2>");
+    let mut card = make_message(
+        1111,
+        "private",
+        Some(make_user(999_999, true)),
+        "Which release?",
+    );
+    card.message_id = 1;
+    msg.reply_to_message = Some(Box::new(card));
+    msg.text = Some("/status".into());
+    fx.hub
+        .process_inbound_update(Update {
+            update_id: 100,
+            message: Some(msg.clone()),
+            edited_message: None,
+            channel_post: None,
+            edited_channel_post: None,
+            callback_query: None,
+        })
+        .await;
+    assert_eq!(fx.hub.interactions.len(), 1);
+
+    msg.text = Some(format!("Release <2> {token}"));
+    fx.hub
+        .process_inbound_update(Update {
+            update_id: 101,
+            message: Some(msg),
+            edited_message: None,
+            channel_post: None,
+            edited_channel_post: None,
+            callback_query: None,
+        })
+        .await;
+    let answer = asker.await.unwrap().unwrap();
+    let expected = super::render::redact_for_telegram(&format!("Release <2> {token}"), Some(token));
+    assert_eq!(answer.choice_index, None);
+    assert_eq!(answer.text.as_deref(), Some(expected.as_str()));
+    assert!(fx.hub.interactions.is_empty());
+
+    let calls = fx.calls.lock().unwrap();
+    assert!(calls.iter().any(|(method, body)| {
+        method == "sendMessage"
+            && body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("metinle"))
+            && body["reply_markup"].is_null()
+    }));
+    assert!(calls.iter().any(|(method, body)| {
+        method == "editMessageText"
+            && body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Release &lt;2&gt;") && !text.contains(token))
+    }));
+    let audits = fx.hub.core.audit.recent(&AuditQuery {
+        action_prefix: Some("tg.ask.answer".into()),
+        limit: 5,
+        ..Default::default()
+    });
+    assert_eq!(audits.len(), 1);
+    assert!(!serde_json::to_string(&audits).unwrap().contains(token));
+}
+
+#[test]
+fn telegram_ask_text_rejects_unauthorized_and_button_only_replies() {
+    let store = InteractionStore::new();
+    let now = Instant::now();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let nonce = InteractionStore::generate_nonce();
+    store.insert(PendingInteraction {
+        nonce: nonce.clone(),
+        kind: InteractionKind::Ask {
+            question: "Choose an action".into(),
+            options: vec!["Continue".into()],
+            allow_text: false,
+            reply: tx,
+        },
+        chat_id: 1111,
+        message_id: 100,
+        allowed_users: vec![1111],
+        min_level: AdminLevel::Admin,
+        expires_at: now + Duration::from_secs(60),
+        base_html: "Question".into(),
+    });
+    for (chat_id, message_id, user_id, level) in [
+        (1111, 100, 2222, AdminLevel::Admin),
+        (1111, 100, 1111, AdminLevel::Operator),
+        (2222, 100, 1111, AdminLevel::Admin),
+        (1111, 101, 1111, AdminLevel::Admin),
+    ] {
+        assert!(matches!(
+            store.try_take_text(chat_id, message_id, user_id, level, now),
+            TakeTextOutcome::Ignored
+        ));
+        assert_eq!(store.len(), 1);
+    }
+    assert!(matches!(
+        store.try_take_text(
+            1111,
+            100,
+            1111,
+            AdminLevel::Admin,
+            now + Duration::from_secs(60)
+        ),
+        TakeTextOutcome::Ignored
+    ));
+    assert!(matches!(
+        store.try_take_text(1111, 100, 1111, AdminLevel::Admin, now),
+        TakeTextOutcome::ButtonsOnly
+    ));
+    assert!(matches!(
+        store.try_take(
+            &InteractionStore::callback_data(&nonce, 0),
+            1111,
+            100,
+            1111,
+            AdminLevel::Admin,
+            now
+        ),
+        TakeOutcome::Taken { .. }
+    ));
 }
 
 /// Starts a Main Agent `fleet` tool call in a task; the task stays blocked until resolved.

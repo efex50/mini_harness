@@ -27,7 +27,8 @@ use harness_wire::main_events::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workflow_core::design_loop::{
-    Budget, DesignLoopInput, DesignPromptConfig, LoopCfg, PanelistSpec,
+    AwaitReason, Budget, DesignLoopInput, DesignPromptConfig, HumanAction, LoopCfg, PanelistSpec,
+    PendingAsk as DesignPendingAsk, Phase,
 };
 use workflow_core::direct::{DirectInput, OrchestrationPromptParams};
 use workflow_core::{
@@ -780,6 +781,32 @@ fn direct_orchestration_params() -> &'static OrchestrationPromptParams {
     })
 }
 
+fn design_accepts_text(state: &Value, ask_id: &str) -> bool {
+    #[derive(Deserialize)]
+    struct AskState {
+        phase: Phase,
+        ask: Option<DesignPendingAsk>,
+    }
+
+    let Ok(AskState {
+        phase,
+        ask: Some(ask),
+    }) = AskState::deserialize(state)
+    else {
+        return false;
+    };
+    let Phase::AwaitHuman { reason, .. } = phase else {
+        return false;
+    };
+    // Match the design workflow's text-only actions.
+    ask.ask_id == ask_id
+        && match reason {
+            AwaitReason::Issue { .. } => true,
+            AwaitReason::Stalled { .. } => ask.actions.contains(&HumanAction::Continue),
+            _ => false,
+        }
+}
+
 impl MainAgentHub {
     pub fn list_handoffs(&self) -> Vec<Handoff> {
         self.handoffs
@@ -1065,7 +1092,10 @@ impl MainAgentHub {
                     let ask = PendingAsk {
                         ask_id: ask_id.clone(),
                         question: redact_secrets(&question),
-                        options: options.clone(),
+                        options: options
+                            .iter()
+                            .map(|option| redact_secrets(option))
+                            .collect(),
                         expires_at: now_unix() + ttl_secs,
                     };
                     self.update(id, |h| {
@@ -1463,24 +1493,31 @@ impl MainAgentHub {
         text: Option<String>,
         actor: AuditActor,
     ) -> bool {
-        let id = {
+        let text = text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| redact_secrets(text).chars().take(4000).collect());
+        let (id, choice) = {
             let mut map = self.handoffs.lock().expect("handoffs lock poisoned");
-            let Some(h) = map
-                .values_mut()
-                .find(|h| h.asks.iter().any(|a| a.ask_id == ask_id))
-            else {
+            let Some((h, ask_index)) = map.values_mut().find_map(|h| {
+                let index = h.asks.iter().position(|ask| ask.ask_id == ask_id)?;
+                Some((h, index))
+            }) else {
                 return false;
             };
-            let valid = h
-                .asks
-                .iter()
-                .any(|a| a.ask_id == ask_id && choice.is_none_or(|c| c < a.options.len().max(1)));
-            if !valid || (choice.is_none() && text.is_none()) {
+            let valid_choice = choice.filter(|&index| index < h.asks[ask_index].options.len());
+            let is_design = h.workflow == workflow_core::DesignLoop.name();
+            if valid_choice.is_none()
+                && (text.is_none()
+                    || (is_design
+                        && (choice.is_some() || !design_accepts_text(&h.workflow_state, ask_id))))
+            {
                 return false;
             }
-            h.asks.retain(|a| a.ask_id != ask_id);
+            h.asks.remove(ask_index);
             h.state = HandoffState::Running;
-            h.id.clone()
+            (h.id.clone(), valid_choice)
         };
         self.core.audit.ok(
             "main.ask.answer",
@@ -1506,25 +1543,31 @@ impl MainAgentHub {
     /// Mirrors the ask to Telegram approval chats and arms its expiry.
     fn spawn_ask(self: &Arc<Self>, handoff_id: String, ask: PendingAsk) {
         let hub = Arc::clone(self);
+        let allow_text = self.handoff(&handoff_id).is_some_and(|h| {
+            h.workflow != workflow_core::DesignLoop.name()
+                || design_accepts_text(&h.workflow_state, &ask.ask_id)
+        });
         let ttl = Duration::from_secs(ask.expires_at.saturating_sub(now_unix()).max(1));
         tokio::spawn(async move {
             let expiry = tokio::time::sleep(ttl);
             tokio::pin!(expiry);
             let telegram = hub.core.telegram_hub();
-            if let Some(tg) = telegram.filter(|_| !ask.options.is_empty()) {
+            if let Some(tg) = telegram {
                 let options: Vec<&str> = ask.options.iter().map(String::as_str).collect();
-                let answer = tg.ask(
+                let answer = tg.ask_with_text_policy(
                     crate::telegram::Target::ApprovalAdmins,
                     &ask.question,
                     &options,
                     ttl.min(Duration::from_secs(3600)),
+                    allow_text,
                 );
                 tokio::select! {
                     res = answer => if let Ok(a) = res {
                         let actor = AuditActor::new("telegram")
                             .token(format!("tg:{}", a.user_id), a.user_name);
-                        hub.answer_handoff_ask(&ask.ask_id, Some(a.choice_index), None, actor);
-                        return;
+                        if hub.answer_handoff_ask(&ask.ask_id, a.choice_index, a.text, actor) {
+                            return;
+                        }
                     },
                     () = &mut expiry => {}
                 }
@@ -2425,6 +2468,48 @@ fn settle_outstanding(h: &mut Handoff, event: &WorkflowEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn design_text_requires_a_text_action() {
+        use workflow_core::design_loop::Resume;
+
+        for (reason, actions, expected) in [
+            (
+                AwaitReason::Issue {
+                    issue_id: "i1".into(),
+                },
+                vec![HumanAction::Decide],
+                true,
+            ),
+            (
+                AwaitReason::Stalled {
+                    why: "round limit".into(),
+                },
+                vec![HumanAction::Continue],
+                true,
+            ),
+            (
+                AwaitReason::Stalled {
+                    why: "round limit".into(),
+                },
+                vec![HumanAction::FinalizeDraft],
+                false,
+            ),
+            (AwaitReason::Budget, vec![HumanAction::Continue], false),
+        ] {
+            let state = json!({
+                "phase": Phase::AwaitHuman { ask_id: "a1".into(), reason, resume: Resume::Draft },
+                "ask": DesignPendingAsk {
+                    ask_id: "a1".into(),
+                    deadline_ms: 1,
+                    options: vec!["Action".into()],
+                    actions,
+                },
+            });
+            assert_eq!(design_accepts_text(&state, "a1"), expected);
+            assert!(!design_accepts_text(&state, "a2"));
+        }
+    }
 
     #[test]
     fn typed_workflow_payloads_match_frozen_json() {

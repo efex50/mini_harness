@@ -682,18 +682,18 @@ impl AdminAgent {
 
     pub(super) async fn exec_ask_human(&self, args: &Value) -> Result<String> {
         let question = require_nonempty_str(args, "question", "ask_human")?;
-        let options_val = args
+        let options = args
             .get("options")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("ask_human requires non-empty 'options' array"))?;
-        let options: Vec<String> = options_val
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if options.is_empty() || options.len() > 8 {
-            bail!("ask_human requires 1..=8 non-empty string options");
+            .cloned()
+            .map(serde_json::from_value::<Vec<String>>)
+            .transpose()
+            .context("ask_human options must be an array of strings")?
+            .unwrap_or_default();
+        let options: Vec<&str> = options.iter().map(|s| s.trim()).collect();
+        if options.len() > crate::admin::tools::ASK_HUMAN_MAX_OPTIONS
+            || options.iter().any(|s| s.is_empty())
+        {
+            bail!("ask_human accepts up to 8 non-empty string options");
         }
         let timeout_secs = args
             .get("timeout_secs")
@@ -711,12 +711,11 @@ impl AdminAgent {
             .admin
             .telegram_hub()
             .ok_or_else(|| anyhow!("Telegram bridge is not active on this server"))?;
-        let opt_refs: Vec<&str> = options.iter().map(String::as_str).collect();
         let ans = hub
             .ask(
                 target,
                 question,
-                &opt_refs,
+                &options,
                 Duration::from_secs(timeout_secs),
             )
             .await

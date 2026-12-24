@@ -32,15 +32,16 @@ use crate::telegram::commands::{self, CommandKind, CommandSpec, TelegramCommand}
 use crate::telegram::config::TelegramRoute;
 use crate::telegram::interact::{
     ExternalTarget, HumanAnswer, InteractionKind, InteractionStore, PendingAction,
-    PendingInteraction, STEP_UP_CONFIRM_TTL, TakeOutcome, format_resolved_card_html, now_ms,
+    PendingInteraction, STEP_UP_CONFIRM_TTL, TakeOutcome, TakeTextOutcome,
+    format_resolved_card_html, now_ms,
 };
 use crate::telegram::media;
 use crate::telegram::project_cmd;
 use crate::telegram::project_route;
 use crate::telegram::projects_cmd;
 use crate::telegram::render::{
-    AgentTextJoiner, RenderedOutput, escape_html, redact_for_telegram, render_progress_html,
-    render_text, safe_html,
+    AgentTextJoiner, MAX_CHUNK_CHARS, RenderedOutput, escape_html, redact_for_telegram,
+    render_progress_html, render_text, safe_html, split_html_preserving_pre,
 };
 use crate::telegram::role_cmd;
 use crate::telegram::settings_cmd;
@@ -51,6 +52,7 @@ use crate::telegram::user_agent_cmd;
 use crate::telegram::user_workspace;
 use crate::telegram::yolo_cmd;
 
+const MAX_ASK_REPLY_CHARS: usize = 4000;
 const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(1500);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 const EXEC_TIMEOUT_MS: u64 = 60_000;
@@ -548,6 +550,9 @@ async fn handle_message(hub: &Arc<TelegramHub>, msg: Message, principal: TgPrinc
     // A pending `/accounts add` login consumes the next plain-text message as its code, so
     // the code never reaches the agent. Runs after authorization and before command parsing.
     if accounts::try_feed_login_code(hub, &msg, &principal).await {
+        return;
+    }
+    if boxed(|| handle_ask_text_reply(hub, &msg, &principal)).await {
         return;
     }
     let bot_username = hub.bot_username();
@@ -3008,6 +3013,87 @@ pub(crate) fn log_reply_failure<T, E: std::fmt::Display>(hub: &TelegramHub, resu
     }
 }
 
+async fn handle_ask_text_reply(hub: &TelegramHub, msg: &Message, principal: &TgPrincipal) -> bool {
+    let Some(text) = msg.text.as_deref().map(str::trim) else {
+        return false;
+    };
+    let Some(card) = msg.reply_to_message.as_deref() else {
+        return false;
+    };
+    if text.is_empty()
+        || text.starts_with('/')
+        || card.chat.id != msg.chat.id
+        || user_workspace::is_personal(principal)
+    {
+        return false;
+    }
+
+    let entry = match hub.interactions.try_take_text(
+        msg.chat.id,
+        card.message_id,
+        principal.user_id,
+        principal.level,
+        Instant::now(),
+    ) {
+        TakeTextOutcome::Ignored => return false,
+        TakeTextOutcome::ButtonsOnly => {
+            let _ = hub
+                .send_html(
+                    msg.chat.id,
+                    principal.thread_id,
+                    Some(msg.message_id),
+                    "Lütfen karttaki seçeneklerden birini kullanın.".into(),
+                    None,
+                )
+                .await;
+            return true;
+        }
+        TakeTextOutcome::Taken(entry) => entry,
+    };
+    let InteractionKind::Ask { reply, .. } = entry.kind else {
+        return false;
+    };
+    let text: String = redact_for_telegram(text, hub.token_str())
+        .chars()
+        .take(MAX_ASK_REPLY_CHARS)
+        .collect();
+    let preview: String = text.chars().take(120).collect();
+    let suffix = if preview.len() < text.len() {
+        "…"
+    } else {
+        ""
+    };
+    let status = format!("✅ Yanıt: <b>{}{suffix}</b>", escape_html(&preview));
+    hub.core.audit.ok(
+        "tg.ask.answer",
+        principal.audit_actor(),
+        Some(format!("msg:{}", entry.message_id)),
+        json!({ "text": text }),
+    );
+    let _ = reply.send(HumanAnswer {
+        choice: None,
+        choice_index: None,
+        text: Some(text),
+        user_id: principal.user_id,
+        user_name: principal.user_name.clone(),
+        at_ms: now_ms(),
+    });
+    let budget = MAX_CHUNK_CHARS - status.chars().count() - 2;
+    let base = split_html_preserving_pre(&entry.base_html, budget)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let _ = hub
+        .edit_html(
+            entry.chat_id,
+            entry.message_id,
+            format!("{base}\n\n{status}"),
+            Some(InlineKeyboardMarkup::empty()),
+        )
+        .await;
+    true
+}
+
 async fn handle_callback_query(hub: &Arc<TelegramHub>, cb: CallbackQuery, principal: TgPrincipal) {
     let Some(msg) = cb.message.as_ref() else {
         let _ = hub
@@ -3606,11 +3692,7 @@ async fn resolve_taken_interaction(
                 )
                 .await;
         }
-        InteractionKind::Ask {
-            question: _,
-            options,
-            reply,
-        } => {
+        InteractionKind::Ask { options, reply, .. } => {
             let Some(choice) = options.get(choice_index).cloned() else {
                 let _ = hub
                     .answer_callback(callback_id, Some("Invalid option".to_string()), false)
@@ -3633,8 +3715,9 @@ async fn resolve_taken_interaction(
                 )
                 .await;
             let _ = reply.send(HumanAnswer {
-                choice,
-                choice_index,
+                choice: Some(choice),
+                choice_index: Some(choice_index),
+                text: None,
                 user_id: principal.user_id,
                 user_name: principal.user_name,
                 at_ms: now_ms(),

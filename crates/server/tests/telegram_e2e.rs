@@ -637,8 +637,9 @@ async fn admin_api_approval_race_sync_and_ask_human_roundtrip() {
     assert_eq!(res, server::telegram::WebhookIngestResult::Accepted);
 
     let answer = ask_task.await.unwrap().unwrap();
-    assert_eq!(answer.choice, "Yes");
-    assert_eq!(answer.choice_index, 0);
+    assert_eq!(answer.choice.as_deref(), Some("Yes"));
+    assert_eq!(answer.choice_index, Some(0));
+    assert_eq!(answer.text, None);
     assert_eq!(answer.user_id, 1111);
     assert_eq!(answer.user_name, "alice");
 
