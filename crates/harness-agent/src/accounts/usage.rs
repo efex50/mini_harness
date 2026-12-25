@@ -762,12 +762,13 @@ pub fn quota_windows(buckets: &[QuotaBucket], model_hint: Option<&str>) -> Quota
 
 /// Maps a model hint to its AGY quota bucket group (`"gemini"` or `"claude/gpt"`).
 ///
-/// Gemini-family short names (`hydrogen`, `neon`, `flash`, `carbon`, `argon`) map to `"gemini"`
+/// Gemini-family short names (`helium`, `hydrogen`, `neon`, `flash`, `carbon`, `argon`) map to `"gemini"`
 /// alongside full `gemini-*` ids; Claude/GPT models (including `sonnet`, `opus`, `gpt-*`) and
 /// empty hints map to `"claude/gpt"`.
 pub fn agy_quota_group_for_model(model_hint: Option<&str>) -> &'static str {
     let hint = model_hint.unwrap_or("").to_ascii_lowercase();
     if hint.contains("gemini")
+        || hint.contains("helium")
         || hint.contains("hydrogen")
         || hint.contains("neon")
         || hint.contains("flash")

@@ -4002,7 +4002,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rerouted.backend, BackendPreset::Agy);
-        assert_eq!(rerouted.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert_eq!(rerouted.model.as_deref(), Some("gemini-helium"));
         assert!(
             rerouted
                 .note

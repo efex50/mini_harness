@@ -23,6 +23,12 @@ pub const GEMINI_MODELS: &[CatalogModel] = &[
         reasoning_levels: GEMINI_XHIGH_REASONING_LEVELS,
     },
     CatalogModel {
+        id: "gemini-helium",
+        name: "Gemini Helium",
+        description: "Default coder and fast-role model",
+        reasoning_levels: GEMINI_XHIGH_REASONING_LEVELS,
+    },
+    CatalogModel {
         id: "gemini-4-hydrogen",
         name: "Gemini 4 Hydrogen",
         description: "Fast, lightweight coding model",

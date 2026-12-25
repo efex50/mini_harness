@@ -1561,6 +1561,7 @@ fn cache_robin_fnv1a_model_class_and_key_helpers() {
     assert_eq!(model_class(Some("claude-sonnet-4-6")), "sonnet");
     assert_eq!(model_class(Some("claude-haiku-4-5-20251001")), "haiku");
     assert_eq!(model_class(Some("gemini-4-neon")), "neon");
+    assert_eq!(model_class(Some("gemini-helium")), "helium");
     assert_eq!(model_class(Some("gemini-4-hydrogen")), "hydrogen");
     assert_eq!(model_class(Some("gemini-3.8-flash")), "flash");
 

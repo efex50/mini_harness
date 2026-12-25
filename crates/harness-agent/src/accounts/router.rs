@@ -326,6 +326,8 @@ pub fn model_class(model: Option<&str>) -> &'static str {
         "haiku"
     } else if lower.contains("neon") {
         "neon"
+    } else if lower.contains("helium") {
+        "helium"
     } else if lower.contains("hydrogen") {
         "hydrogen"
     } else if lower.contains("flash") {

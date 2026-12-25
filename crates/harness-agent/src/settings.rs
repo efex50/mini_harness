@@ -76,7 +76,7 @@ pub struct HarnessSettings {
     #[serde(default)]
     pub subagent_roles: BTreeMap<String, BTreeMap<String, RoleModel>>,
     /// Ordered per-role candidate lists (`<backend>[@<account>]/<model>[-<reasoning>]`), e.g.
-    /// `{"coder": ["agy/sonnet-high", "agy/hydrogen-xhigh", "codex/sol-high", "claude/sonnet-high"]}`.
+    /// `{"coder": ["agy/sonnet-high", "agy/helium-xhigh", "codex/sol-high", "claude/sonnet-high"]}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_candidates: BTreeMap<String, Vec<String>>,
     /// Idle TTL (seconds) of the subagent session pool. `0` disables pooling.

@@ -1679,11 +1679,11 @@ mod tests {
     #[test]
     fn default_table_resolution() {
         let cases = [
-            ("coder", "agy", "gemini-4-hydrogen", "xhigh"),
+            ("coder", "agy", "gemini-helium", "xhigh"),
             ("coder", "claude", "sonnet", "high"),
             ("designer", "agy", "gemini-4-neon", "high"),
             ("designer", "claude", "opus", "high"),
-            ("fast", "agy", "gemini-4-hydrogen", "low"),
+            ("fast", "agy", "gemini-helium", "low"),
             ("fast", "claude", "haiku", "medium"),
         ];
         for (role, be, model, reasoning) in cases {
@@ -2284,6 +2284,10 @@ mod tests {
             FamilyHealth::Exhausted
         );
         assert_eq!(
+            family_health_for_model(&store, AccountBackend::Agy, Some("helium")),
+            FamilyHealth::Exhausted
+        );
+        assert_eq!(
             family_health_for_model(&store, AccountBackend::Agy, Some("sonnet")),
             FamilyHealth::Ready
         );
@@ -2585,7 +2589,7 @@ mod tests {
         let loaded = LoadedRoleCandidates::default();
         for (role, gemini, claude) in [
             (MAIN_ROLE, ("gemini-4-neon", "high"), ("sonnet", "high")),
-            ("coder", ("gemini-4-hydrogen", "xhigh"), ("sonnet", "high")),
+            ("coder", ("gemini-helium", "xhigh"), ("sonnet", "high")),
             ("designer", ("gemini-4-neon", "high"), ("opus", "high")),
             (ROLE_ADVISOR, ("gemini-4-neon", "high"), ("opus", "high")),
             (

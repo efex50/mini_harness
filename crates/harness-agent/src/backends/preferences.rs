@@ -9,6 +9,7 @@ use crate::config::BackendPreset;
 use crate::config::BackendPreset::*;
 
 const GEMINI_NEON: &str = catalog_id(GEMINI_MODELS, "gemini-4-neon");
+const GEMINI_HELIUM: &str = catalog_id(GEMINI_MODELS, "gemini-helium");
 const GEMINI_HYDROGEN: &str = catalog_id(GEMINI_MODELS, "gemini-4-hydrogen");
 const CLAUDE_SONNET: &str = catalog_id(CLAUDE_MODELS, "sonnet");
 const CLAUDE_OPUS: &str = catalog_id(CLAUDE_MODELS, "opus");
@@ -42,8 +43,8 @@ const fn catalog_id(mut models: &[CatalogModel], id: &str) -> &'static str {
 pub fn role_default(role: &str, preset: BackendPreset) -> Option<(&'static str, &'static str)> {
     Some(match (role, preset) {
         ("main" | "designer" | "advisor", Agy) => (GEMINI_NEON, "high"),
-        ("coder", Agy) => (GEMINI_HYDROGEN, "xhigh"),
-        ("fast", Agy) => (GEMINI_HYDROGEN, "low"),
+        ("coder", Agy) => (GEMINI_HELIUM, "xhigh"),
+        ("fast", Agy) => (GEMINI_HELIUM, "low"),
         ("research", Agy) => (GEMINI_HYDROGEN, "medium"),
 
         ("main" | "coder", Claude) => (CLAUDE_SONNET, "high"),
@@ -82,9 +83,18 @@ pub fn fallback_fragments(
     preset: BackendPreset,
 ) -> &'static [(&'static str, Option<&'static str>)] {
     match (role.trim().to_ascii_lowercase().as_str(), preset) {
-        ("fast", Agy) => &[("flash", None), ("hydrogen", Some("low"))],
+        ("fast", Agy) => &[
+            ("helium", Some("low")),
+            ("flash", None),
+            ("hydrogen", Some("low")),
+        ],
         ("fast", Claude) => &[("haiku", None), ("sonnet", Some("low"))],
-        ("coder", Agy) => &[("hydrogen", None), ("sonnet", None), ("pro", None)],
+        ("coder", Agy) => &[
+            ("helium", None),
+            ("hydrogen", None),
+            ("sonnet", None),
+            ("pro", None),
+        ],
         ("coder" | "research", Claude) => &[("sonnet", None), ("opus", None)],
         ("designer" | "advisor", Agy) => &[("neon", None), ("pro", None), ("hydrogen", None)],
         ("designer" | "advisor", Claude) => &[("opus", None), ("sonnet", None)],
@@ -109,10 +119,10 @@ mod tests {
                 Agy,
                 [
                     ("gemini-4-neon", "high"),
-                    ("gemini-4-hydrogen", "xhigh"),
+                    ("gemini-helium", "xhigh"),
                     ("gemini-4-neon", "high"),
                     ("gemini-4-neon", "high"),
-                    ("gemini-4-hydrogen", "low"),
+                    ("gemini-helium", "low"),
                     ("gemini-4-hydrogen", "medium"),
                 ],
             ),
@@ -190,7 +200,11 @@ mod tests {
     fn fallback_preserves_fragment_order_and_reasoning_overrides() {
         assert_eq!(
             fallback_fragments(" FAST ", Agy),
-            &[("flash", None), ("hydrogen", Some("low"))]
+            &[
+                ("helium", Some("low")),
+                ("flash", None),
+                ("hydrogen", Some("low"))
+            ]
         );
         assert_eq!(
             fallback_fragments("fast", Claude),

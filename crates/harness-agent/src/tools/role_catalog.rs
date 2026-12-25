@@ -114,6 +114,11 @@ mod tests {
             model("gemini-3-flash-preview", "Gemini 3 Flash"),
             model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
         ];
+        let agy_with_helium = vec![
+            model("gemini-3-flash-preview", "Gemini 3 Flash"),
+            model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            model("gemini-helium", "Gemini Helium"),
+        ];
         let claude_no_haiku = vec![
             model("claude-opus-4-6", "Opus 4.6"),
             model("claude-sonnet-4-6", "Sonnet 4.6"),
@@ -185,6 +190,26 @@ mod tests {
                 available: &agy_no_flash,
                 current: None,
                 expected: Some(("gemini-4-hydrogen", Some("low"))),
+            },
+            Case {
+                name: "fast/agy prefers helium with low reasoning",
+                role: "fast",
+                backend: "agy",
+                preferred: "missing-fast-model",
+                reasoning: Some("medium"),
+                available: &agy_with_helium,
+                current: None,
+                expected: Some(("gemini-helium", Some("low"))),
+            },
+            Case {
+                name: "coder/agy prefers helium over hydrogen",
+                role: "coder",
+                backend: "agy",
+                preferred: "missing-coder-model",
+                reasoning: Some("xhigh"),
+                available: &agy_with_helium,
+                current: None,
+                expected: Some(("gemini-helium", Some("xhigh"))),
             },
             Case {
                 name: "fast/claude without haiku picks sonnet with low reasoning",
