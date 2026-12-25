@@ -1,4 +1,4 @@
-<!-- synced_at: 18a5c08 -->
+<!-- synced_at: fe3d51f -->
 # harness-agent — Public API
 
 Verified from `src/lib.rs` and the `pub` item tree. Public modules: `accounts`, `acp`, `agy_store`, `backends`, `capabilities`, `config`, `fleet`, `history`, `mcp`, `oneshot`, `primer`, `settings`, `skills`, `tools`, `usage`; plus re-exports `pub use harness_core::{permission, rpc, tls}`.

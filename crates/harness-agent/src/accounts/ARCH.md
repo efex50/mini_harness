@@ -1,4 +1,4 @@
-<!-- synced_at: 7461fc4 -->
+<!-- synced_at: fe3d51f -->
 # accounts — Internal ARCH
 
 Owns the named-account registry, routing, quota snapshots, per-account isolation and launch planning. Public contract: [`../../API.md`](../../API.md). Detailed rationale below is moved from the old crate overview.

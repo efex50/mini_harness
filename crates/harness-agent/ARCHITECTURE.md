@@ -1,4 +1,4 @@
-<!-- synced_at: 18a5c08 -->
+<!-- synced_at: fe3d51f -->
 # harness-agent — Architecture
 
 **Crate:** `crates/harness-agent` (`0.1.0`, edition 2024, library). Public API: [`API.md`](API.md).
